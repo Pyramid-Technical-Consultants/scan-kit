@@ -6,7 +6,7 @@ use scan_kit_core::{
     dvh, gamma_index_norm, index, rbe, resample_linear, DataTable, McJob, McResult, Panel,
     PatientRequest, PlotScene, RbeModel, Volume, DEFAULT_ALPHA_BETA, RBE_CONSTANT,
 };
-use scan_kit_dicom::{inside_structure, load_study, write_rtdose, PatientStudy};
+use scan_kit_dicom::{load_study, structure_mask, write_rtdose, PatientStudy};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -171,7 +171,7 @@ pub fn patient_inputs(
     let shown = text(options, "bdl", "");
     let registered_hit = registered_bdls
         .iter()
-        .find(|(label, file)| label == &shown || file == &shown);
+        .find(|(label, file)| *label == shown || *file == shown);
     let custom_file = if !shown.is_empty() && !matches!(shown, "un_rs" | "un" | "dn_rs" | "dn") {
         Some(
             registered_hit
@@ -592,13 +592,7 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
         if !structure_on(options, id, &structure.name) {
             continue;
         }
-        let mut mask = vec![false; nvox];
-        for index in 0..nvox {
-            let x = index % nx;
-            let y = (index / nx) % ny;
-            let z = index / (nx * ny);
-            mask[index] = inside_structure(study, structure, x, y, z);
-        }
+        let mask = structure_mask(study, structure);
         if !mask.iter().any(|keep| *keep) {
             continue;
         }
@@ -1965,6 +1959,43 @@ fn verdict(passed: bool, detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_leo_scene() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        for case in ["LEO-32", "LEO-42"] {
+            let study_path = base.join(case);
+            if !study_path.is_dir() {
+                continue;
+            }
+            let options = serde_json::json!({ "study": study_path.to_string_lossy() });
+            match super::patient_inputs(&study_path, &[], &options) {
+                Err(err) => eprintln!("{case}: inputs ERR {err}"),
+                Ok(inputs) => {
+                    eprintln!(
+                        "{case}: inputs OK beams={} spots={} fractions={}",
+                        inputs.study.beams.len(),
+                        inputs
+                            .study
+                            .beams
+                            .iter()
+                            .map(|b| b.spots.len())
+                            .sum::<usize>(),
+                        inputs.study.fractions
+                    );
+                    match super::patient_request(&inputs) {
+                        Err(err) => eprintln!("{case}: request ERR {err}"),
+                        Ok(req) => eprintln!(
+                            "{case}: request OK spots={} protons={:.3e} shape={:?}",
+                            req.spots.len() / 40,
+                            req.protons.iter().sum::<f32>(),
+                            req.shape
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     use scan_kit_core::RbeModel;
 
     use super::{apply_rbe, dose_corner, group_fractions, tps_per_fraction, Dvh, Goal};

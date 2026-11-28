@@ -1581,6 +1581,146 @@ pub fn inside_structure(
     false
 }
 
+/// Whole-volume mask for one structure. `inside_structure` ray-casts every
+/// contour per voxel — correct for one query, but a volume loop is voxels x
+/// contour points: hours on a clinical CT. This scan-converts each contour
+/// plane once, so the whole structure costs about what one slice of the old
+/// loop did. Semantics match `inside_structure`: even-odd parity pooled
+/// across coplanar contours, union across planes landing on one slice, and
+/// slices without a plane inside the contour z extent inherit the nearest
+/// plane.
+pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> {
+    let ct = &study.ct;
+    let [nx, ny, nz] = ct.shape;
+    let mut mask = vec![false; nx * ny * nz];
+    let tol = ct.spacing[2] * 0.1;
+
+    // Group contours into planes in first-seen order, mirroring the
+    // tolerance bucketing inside inside_structure.
+    let mut planes: Vec<(f32, Vec<&Vec<[f32; 3]>>)> = Vec::new();
+    let mut plane_lo = f32::INFINITY;
+    let mut plane_hi = f32::NEG_INFINITY;
+    for contour in &structure.contour {
+        let Some(z0) = contour.first().map(|point| point[2]) else {
+            continue;
+        };
+        let (z_lo, z_hi) = contour
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[2]), hi.max(p[2]))
+            });
+        if !z0.is_finite() || z_hi - z_lo > tol {
+            continue;
+        }
+        plane_lo = plane_lo.min(z0);
+        plane_hi = plane_hi.max(z0);
+        match planes.iter_mut().find(|(z, _)| (z0 - *z).abs() <= tol) {
+            Some((_, group)) => group.push(contour),
+            None => planes.push((z0, vec![contour])),
+        }
+    }
+    if planes.is_empty() {
+        return mask;
+    }
+
+    // Rasterize each plane once: pool every coplanar contour's row
+    // intersections, sort, and fill alternating spans — even-odd parity
+    // across the whole group. A voxel is inside a span when its center x is
+    // in [lo, hi), the fill rule the ray-cast parity implies.
+    let xy = nx * ny;
+    let rasterize = |group: &[&Vec<[f32; 3]>]| -> Vec<bool> {
+        let mut hits: Vec<Vec<f32>> = vec![Vec::new(); ny];
+        for contour in group {
+            let n = contour.len();
+            for i in 0..n {
+                let a = contour[i];
+                let b = contour[(i + 1) % n];
+                let ylo = a[1].min(b[1]);
+                let yhi = a[1].max(b[1]);
+                if yhi <= ylo {
+                    continue;
+                }
+                // The wide row range only limits work — the exact straddle
+                // test inside decides, so padding here is harmless.
+                let row0 = ((ylo - ct.origin[1]) / ct.spacing[1]).floor() as isize - 1;
+                let row1 = ((yhi - ct.origin[1]) / ct.spacing[1]).ceil() as isize + 1;
+                for y in row0.max(0)..=row1.min(ny as isize - 1) {
+                    let yc = ct.origin[1] + y as f32 * ct.spacing[1];
+                    if (a[1] > yc) != (b[1] > yc) {
+                        let t = (yc - a[1]) / (b[1] - a[1]);
+                        hits[y as usize].push(a[0] + t * (b[0] - a[0]));
+                    }
+                }
+            }
+        }
+        let mut rows = vec![false; xy];
+        for (y, xs) in hits.iter_mut().enumerate() {
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(f32::total_cmp);
+            for [lo, hi] in xs.as_chunks::<2>().0.iter().copied() {
+                if hi <= lo {
+                    continue;
+                }
+                let x0 = ((lo - ct.origin[0]) / ct.spacing[0]).floor() as isize - 1;
+                let x1 = ((hi - ct.origin[0]) / ct.spacing[0]).ceil() as isize + 1;
+                for x in x0.max(0)..=x1.min(nx as isize - 1) {
+                    let cx = ct.origin[0] + x as f32 * ct.spacing[0];
+                    if cx >= lo && cx < hi {
+                        rows[y * nx + x as usize] = true;
+                    }
+                }
+            }
+        }
+        rows
+    };
+    let plane_rows: Vec<Vec<bool>> = planes.iter().map(|(_, g)| rasterize(g)).collect();
+
+    // Stamp each plane onto the slice its z rounds to — union across planes
+    // sharing a slice, matching the any-odd test in inside_structure.
+    for (plane_index, (z0, _)) in planes.iter().enumerate() {
+        let zi = ((z0 - ct.origin[2]) / ct.spacing[2]).round() as i64;
+        if zi < 0 || zi >= nz as i64 {
+            continue;
+        }
+        let rows = &plane_rows[plane_index];
+        let base = zi as usize * xy;
+        for i in 0..xy {
+            mask[base + i] |= rows[i];
+        }
+    }
+
+    // Slices with no plane of their own, inside the contour z extent,
+    // inherit the nearest plane — the nearest-neighbour interpolation the
+    // per-voxel test performs, never extrapolation beyond the extent.
+    for zi in 0..nz {
+        let center_z = ct.origin[2] + zi as f32 * ct.spacing[2];
+        if center_z < plane_lo || center_z > plane_hi {
+            continue;
+        }
+        let stamped = planes
+            .iter()
+            .any(|(z0, _)| ((z0 - ct.origin[2]) / ct.spacing[2]).round() as i64 == zi as i64);
+        if stamped {
+            continue;
+        }
+        let Some((nearest, _)) = planes.iter().enumerate().min_by(|a, b| {
+            (a.1 .0 - center_z)
+                .abs()
+                .total_cmp(&(b.1 .0 - center_z).abs())
+        }) else {
+            continue;
+        };
+        let rows = &plane_rows[nearest];
+        let base = zi * xy;
+        for i in 0..xy {
+            mask[base + i] |= rows[i];
+        }
+    }
+    mask
+}
+
 /// Column sign, then row sign, for an axial image. Missing orientation is the
 /// identity used by files written before the tag was filled in.
 /// Two's-complement sign extension from `high_bit` (zero-indexed). A word
@@ -1929,7 +2069,7 @@ fn text_tag(elems: &[Elem], tag: u32) -> String {
 /// present-but-empty, which DICOM reads as "unknown", the same as absent.
 /// The absent-vs-corrupt splits key on this so an empty optional element
 /// takes the default instead of erroring as corrupt.
-fn valued<'a>(elems: &'a [Elem], tag: u32) -> Option<&'a Elem> {
+fn valued(elems: &[Elem], tag: u32) -> Option<&Elem> {
     elem(elems, tag).filter(|item| !item.bytes.is_empty())
 }
 
@@ -2844,6 +2984,133 @@ mod tests {
         assert!(inside_structure(&study, &structure, 1, 1, 2));
         assert!(inside_structure(&study, &structure, 1, 1, 3));
         assert!(!inside_structure(&study, &structure, 1, 1, 4));
+    }
+
+    fn mask_study(shape: [usize; 3], spacing: [f32; 3]) -> PatientStudy {
+        PatientStudy {
+            frame: String::new(),
+            ct: CtVolume {
+                frame: String::new(),
+                origin: [0.0, 0.0, 0.0],
+                spacing,
+                shape,
+                hu: vec![0.0; shape.iter().product()],
+                position: "HFS".into(),
+                dose_type: String::new(),
+                summation: String::new(),
+                patient_id: String::new(),
+                patient_name: String::new(),
+                study_uid: String::new(),
+                series_uid: String::new(),
+                sop_uids: Vec::new(),
+            },
+            beams: Vec::new(),
+            fractions: 1,
+            structures: Vec::new(),
+            tps: None,
+            prescription: f32::NAN,
+            plan_uid: String::new(),
+            plan_label: String::new(),
+            structures_uid: String::new(),
+        }
+    }
+
+    fn assert_mask_matches(study: &PatientStudy, structure: &Structure, label: &str) {
+        let [nx, ny, nz] = study.ct.shape;
+        let mask = structure_mask(study, structure);
+        assert_eq!(mask.len(), nx * ny * nz);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let index = z * nx * ny + y * nx + x;
+                    assert_eq!(
+                        mask[index],
+                        inside_structure(study, structure, x, y, z),
+                        "{label} voxel ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structure_mask_matches_the_per_voxel_test() {
+        let study = mask_study([8, 8, 6], [1.0, 1.0, 1.0]);
+        let square = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32| {
+            vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        };
+        // One plane: the simple case.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "one".into(),
+                contour: vec![square(0.0, 0.0, 4.0, 4.0, 2.0)],
+            },
+            "one plane",
+        );
+        // A ring: two coplanar contours — even-odd must pool, not union.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "ring".into(),
+                contour: vec![
+                    square(0.0, 0.0, 6.0, 6.0, 1.0),
+                    square(2.0, 2.0, 4.0, 4.0, 1.0),
+                ],
+            },
+            "ring",
+        );
+        // Several planes with gaps: interior slices inherit the nearest.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "gaps".into(),
+                contour: vec![
+                    square(0.0, 0.0, 4.0, 4.0, 0.0),
+                    square(1.0, 1.0, 5.0, 5.0, 4.0),
+                ],
+            },
+            "gaps",
+        );
+        // A rotated triangle off the grid axes, plus non-integer plane z.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "skew".into(),
+                contour: vec![vec![[1.3, 0.7, 2.4], [6.1, 2.9, 2.4], [2.2, 6.4, 2.4]]],
+            },
+            "skew",
+        );
+        // A contour straddling slices is skipped, not stamped.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "straddle".into(),
+                contour: vec![
+                    square(0.0, 0.0, 4.0, 4.0, 3.0),
+                    vec![
+                        [0.0, 0.0, 1.0],
+                        [4.0, 0.0, 1.5],
+                        [4.0, 4.0, 1.0],
+                        [0.0, 4.0, 1.0],
+                    ],
+                ],
+            },
+            "straddle",
+        );
+        // Spacing that leaves contours between slices, on a coarser pitch.
+        let coarse = mask_study([6, 6, 8], [2.5, 1.5, 0.7]);
+        assert_mask_matches(
+            &coarse,
+            &Structure {
+                name: "coarse".into(),
+                contour: vec![
+                    square(1.0, 0.5, 9.0, 5.5, 1.4),
+                    square(2.0, 1.5, 8.0, 4.5, 2.8),
+                ],
+            },
+            "coarse",
+        );
     }
 
     #[test]
