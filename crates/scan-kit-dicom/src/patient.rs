@@ -1589,11 +1589,16 @@ pub fn inside_structure(
 /// across coplanar contours, union across planes landing on one slice, and
 /// slices without a plane inside the contour z extent inherit the nearest
 /// plane.
-pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> {
+pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     let ct = &study.ct;
     let [nx, ny, nz] = ct.shape;
     let mut mask = vec![false; nx * ny * nz];
     let tol = ct.spacing[2] * 0.1;
+    // Half-open voxel bounds of the filled region — the DVH/LET loops scan
+    // only this box instead of the whole volume. `high` stays zero until a
+    // bit is written, so an empty mask reads as an empty box.
+    let mut lo = [usize::MAX; 3];
+    let mut hi = [0usize; 3];
 
     // Group contours into planes in first-seen order, mirroring the
     // tolerance bucketing inside inside_structure.
@@ -1620,7 +1625,11 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
         }
     }
     if planes.is_empty() {
-        return mask;
+        return Mask {
+            voxels: mask,
+            lo,
+            hi,
+        };
     }
 
     // Rasterize each plane once: pool every coplanar contour's row
@@ -1628,7 +1637,7 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
     // across the whole group. A voxel is inside a span when its center x is
     // in [lo, hi), the fill rule the ray-cast parity implies.
     let xy = nx * ny;
-    let rasterize = |group: &[&Vec<[f32; 3]>]| -> Vec<bool> {
+    let rasterize = |group: &[&Vec<[f32; 3]>]| -> (Vec<bool>, Option<([usize; 2], [usize; 2])>) {
         let mut hits: Vec<Vec<f32>> = vec![Vec::new(); ny];
         for contour in group {
             let n = contour.len();
@@ -1654,6 +1663,8 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
             }
         }
         let mut rows = vec![false; xy];
+        let mut xy_lo = [usize::MAX; 2];
+        let mut xy_hi = [0usize; 2];
         for (y, xs) in hits.iter_mut().enumerate() {
             if xs.len() < 2 {
                 continue;
@@ -1669,13 +1680,19 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
                     let cx = ct.origin[0] + x as f32 * ct.spacing[0];
                     if cx >= lo && cx < hi {
                         rows[y * nx + x as usize] = true;
+                        xy_lo[0] = xy_lo[0].min(x as usize);
+                        xy_hi[0] = xy_hi[0].max(x as usize + 1);
+                        xy_lo[1] = xy_lo[1].min(y);
+                        xy_hi[1] = xy_hi[1].max(y + 1);
                     }
                 }
             }
         }
-        rows
+        let bbox = (xy_hi[0] > 0).then_some((xy_lo, xy_hi));
+        (rows, bbox)
     };
-    let plane_rows: Vec<Vec<bool>> = planes.iter().map(|(_, g)| rasterize(g)).collect();
+    let plane_rows: Vec<(Vec<bool>, Option<([usize; 2], [usize; 2])>)> =
+        planes.iter().map(|(_, g)| rasterize(g)).collect();
 
     // Stamp each plane onto the slice its z rounds to — union across planes
     // sharing a slice, matching the any-odd test in inside_structure.
@@ -1684,10 +1701,18 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
         if zi < 0 || zi >= nz as i64 {
             continue;
         }
-        let rows = &plane_rows[plane_index];
+        let (rows, bbox) = &plane_rows[plane_index];
         let base = zi as usize * xy;
         for i in 0..xy {
             mask[base + i] |= rows[i];
+        }
+        if let Some((xy_lo, xy_hi)) = bbox {
+            lo[0] = lo[0].min(xy_lo[0]);
+            hi[0] = hi[0].max(xy_hi[0]);
+            lo[1] = lo[1].min(xy_lo[1]);
+            hi[1] = hi[1].max(xy_hi[1]);
+            lo[2] = lo[2].min(zi as usize);
+            hi[2] = hi[2].max(zi as usize + 1);
         }
     }
 
@@ -1712,13 +1737,34 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Vec<bool> 
         }) else {
             continue;
         };
-        let rows = &plane_rows[nearest];
+        let (rows, bbox) = &plane_rows[nearest];
         let base = zi * xy;
         for i in 0..xy {
             mask[base + i] |= rows[i];
         }
+        if let Some((xy_lo, xy_hi)) = bbox {
+            lo[0] = lo[0].min(xy_lo[0]);
+            hi[0] = hi[0].max(xy_hi[0]);
+            lo[1] = lo[1].min(xy_lo[1]);
+            hi[1] = hi[1].max(xy_hi[1]);
+            lo[2] = lo[2].min(zi);
+            hi[2] = hi[2].max(zi + 1);
+        }
     }
-    mask
+    Mask {
+        voxels: mask,
+        lo,
+        hi,
+    }
+}
+
+/// A rasterized structure mask with the half-open voxel bounds of its filled
+/// region. The box is conservative — never smaller than the fill — so scans
+/// may restrict themselves to it; an empty fill leaves `hi` at zero.
+pub struct Mask {
+    pub voxels: Vec<bool>,
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
 }
 
 /// Column sign, then row sign, for an axial image. Missing orientation is the
@@ -3017,7 +3063,7 @@ mod tests {
 
     fn assert_mask_matches(study: &PatientStudy, structure: &Structure, label: &str) {
         let [nx, ny, nz] = study.ct.shape;
-        let mask = structure_mask(study, structure);
+        let mask = structure_mask(study, structure).voxels;
         assert_eq!(mask.len(), nx * ny * nz);
         for z in 0..nz {
             for y in 0..ny {

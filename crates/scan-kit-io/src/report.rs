@@ -836,6 +836,8 @@ mod tests {
                 id: 0,
                 name: "PTV".into(),
                 mask: vec![true; 8],
+                lo: [0, 0, 0],
+                hi: [8, 1, 1],
                 dvh,
                 goals: vec![(goal, Ok((2.0, true)))],
                 let_stats: Some((4.2, 1.14)),

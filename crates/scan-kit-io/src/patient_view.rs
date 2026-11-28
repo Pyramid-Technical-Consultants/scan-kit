@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use scan_kit_core::{
-    dvh, gamma_index_norm, index, rbe, resample_linear, DataTable, McJob, McResult, Panel,
+    gamma_index_norm, index, rbe, resample_linear, DataTable, McJob, McResult, Panel,
     PatientRequest, PlotScene, RbeModel, Volume, DEFAULT_ALPHA_BETA, RBE_CONSTANT,
 };
 use scan_kit_dicom::{load_study, structure_mask, write_rtdose, PatientStudy};
@@ -539,6 +539,10 @@ pub struct StructureMetric {
     pub id: usize,
     pub name: String,
     pub mask: Vec<bool>,
+    /// Half-open voxel bounds of the mask's filled region — scans restrict
+    /// themselves to the box instead of walking the whole volume.
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
     pub dvh: Dvh,
     /// Parsed goal and its `(measured, passed)` outcome or the check error.
     pub goals: Vec<(Goal, Result<(f32, bool), String>)>,
@@ -587,13 +591,32 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
         .as_ref()
         .map(|result| result.let_d.as_slice())
         .filter(|letd| letd.len() == nvox);
+    // The histogram ceiling is structure-independent — one scan for the
+    // whole loop instead of one per structure.
+    let dose_peak = dose
+        .values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0f32, f32::max);
+    let dose_hi = if dose_peak > 0.0 {
+        (dose_peak * (1.0 + 1e-6)).min(f32::MAX)
+    } else {
+        1.0
+    };
     let mut structures = Vec::new();
     for (id, structure) in study.structures.iter().enumerate() {
         if !structure_on(options, id, &structure.name) {
             continue;
         }
-        let mask = structure_mask(study, structure);
-        if !mask.iter().any(|keep| *keep) {
+        let scan_kit_dicom::Mask {
+            voxels: mask,
+            lo,
+            hi,
+        } = structure_mask(study, structure);
+        // An empty fill leaves hi at zero — the same skip the full scan
+        // used to answer, without scanning anything.
+        if hi[2] <= lo[2] {
             continue;
         }
         // The dose result lives on its own lattice — a short volume must not
@@ -601,7 +624,7 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
         if dose.values.len() != nvox {
             continue;
         }
-        let structure_dvh = Dvh::of(&dose.values, &mask, voxel_cc);
+        let structure_dvh = Dvh::of_in(&dose.values, &mask, voxel_cc, dose_hi, [nx, ny], lo, hi);
         // The DVH is per-fraction; the prescription is the whole course.
         // A % goal must compare against the same fraction basis.
         let rx_fx = study.prescription / study.fractions.max(1) as f32;
@@ -653,12 +676,18 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
                 let mut dep = 0.0f64;
                 let mut del = 0.0f64;
                 let mut deff = 0.0f64;
-                for index in 0..nvox {
-                    if mask[index] {
-                        let d = f64::from(phys[index]);
-                        dep += d;
-                        del += d * f64::from(letd[index]);
-                        deff += f64::from(dose.values[index]);
+                for z in lo[2]..hi[2] {
+                    for y in lo[1]..hi[1] {
+                        let base = z * nx * ny + y * nx;
+                        for x in lo[0]..hi[0] {
+                            let index = base + x;
+                            if mask[index] {
+                                let d = f64::from(phys[index]);
+                                dep += d;
+                                del += d * f64::from(letd[index]);
+                                deff += f64::from(dose.values[index]);
+                            }
+                        }
                     }
                 }
                 (dep > 0.0).then_some((del / dep, deff / dep))
@@ -672,6 +701,8 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
             id,
             name: structure.name.clone(),
             mask,
+            lo,
+            hi,
             dvh: structure_dvh,
             goals,
             let_stats,
@@ -900,15 +931,28 @@ pub(crate) fn scene(
         // study with 255+ structures shares mark 255 — still distinct from
         // background. Widening means a wire + GPU format change.
         let mark = u8::try_from(structure.id + 1).unwrap_or(u8::MAX);
-        for index in 0..nvox {
-            if structure.mask[index] && labels[index] == 0 {
-                labels[index] = mark;
+        for z in structure.lo[2]..structure.hi[2] {
+            for y in structure.lo[1]..structure.hi[1] {
+                let base = z * nx * ny + y * nx;
+                for x in structure.lo[0]..structure.hi[0] {
+                    let index = base + x;
+                    if structure.mask[index] && labels[index] == 0 {
+                        labels[index] = mark;
+                    }
+                }
             }
         }
         if dose.values.len() != structure.mask.len() {
             continue;
         }
-        let (edges, curve) = dvh(&dose.values, &structure.mask, 16);
+        let (edges, curve) = dvh_in(
+            &dose.values,
+            &structure.mask,
+            16,
+            [nx, ny],
+            structure.lo,
+            structure.hi,
+        );
         let xs = edges.iter().take(curve.len()).copied().collect();
         dvh_lines.push(scan_kit_core::Series::Polyline {
             xs,
@@ -1615,6 +1659,42 @@ const DVH_BINS: usize = 4096;
 
 /// Cumulative dose-volume histogram for one structure: `counts[i]` voxels sit
 /// in `edges[i]..edges[i+1]` Gy, `voxel_cc` is one voxel's volume.
+/// `scan_kit_core::dvh` restricted to the mask's filled box — same selection
+/// and cumulative rules, without walking the whole volume per structure.
+fn dvh_in(
+    dose: &[f32],
+    mask: &[bool],
+    bins: usize,
+    shape: [usize; 2],
+    lo: [usize; 3],
+    hi: [usize; 3],
+) -> (Vec<f32>, Vec<f32>) {
+    let [nx, ny] = shape;
+    let mut selected = Vec::new();
+    for z in lo[2]..hi[2] {
+        for y in lo[1]..hi[1] {
+            let base = z * nx * ny + y * nx;
+            for x in lo[0]..hi[0] {
+                let index = base + x;
+                if let (Some(&value), Some(&keep)) = (dose.get(index), mask.get(index)) {
+                    if keep && value.is_finite() && value >= 0.0 {
+                        selected.push(value);
+                    }
+                }
+            }
+        }
+    }
+    let (edges, counts) = scan_kit_core::histogram(&selected, bins);
+    let total = counts.iter().sum::<f32>();
+    let mut cumulative = Vec::with_capacity(counts.len());
+    let mut above = total;
+    for count in &counts {
+        cumulative.push(if total == 0.0 { 0.0 } else { above / total });
+        above -= count;
+    }
+    (edges, cumulative)
+}
+
 pub struct Dvh {
     pub edges: Vec<f32>,
     counts: Vec<f64>,
@@ -1625,6 +1705,8 @@ pub struct Dvh {
 
 impl Dvh {
     /// Histogram of `dose` inside `mask`, bins up to the whole-volume peak.
+    /// Test-facing convenience — production scans the mask's fill box.
+    #[cfg(test)]
     pub(crate) fn of(dose: &[f32], mask: &[bool], voxel_cc: f32) -> Dvh {
         // The binning loop skips non-finite voxels — the ceiling must too,
         // or an inf voxel produces NaN edges and identical curves report
@@ -1641,24 +1723,53 @@ impl Dvh {
         } else {
             1.0
         };
+        // A whole-volume scan is the one-row box covering every voxel the
+        // zip visited — shorter operands stop the count either way.
+        let n = dose.len().min(mask.len());
+        Self::of_in(dose, mask, voxel_cc, hi, [n, 1], [0, 0, 0], [n, 1, 1])
+    }
+
+    /// `of` restricted to the half-open voxel box — the structure's fill
+    /// bounds instead of the whole volume. `shape` carries the row width and
+    /// height so the box maps onto flat indices; `hi` is the precomputed
+    /// whole-volume ceiling.
+    pub(crate) fn of_in(
+        dose: &[f32],
+        mask: &[bool],
+        voxel_cc: f32,
+        hi: f32,
+        shape: [usize; 2],
+        lo: [usize; 3],
+        hi_vox: [usize; 3],
+    ) -> Dvh {
+        let [nx, ny] = shape;
         let edges: Vec<f32> = (0..=DVH_BINS)
             .map(|i| hi * i as f32 / DVH_BINS as f32)
             .collect();
         let mut counts = vec![0.0f64; DVH_BINS];
         let mut dmax = 0.0f32;
         let mut dmin = f32::NAN;
-        for (value, keep) in dose.iter().zip(mask) {
-            if !keep || !value.is_finite() || *value < 0.0 {
-                continue;
+        for z in lo[2]..hi_vox[2] {
+            for y in lo[1]..hi_vox[1] {
+                let base = z * nx * ny + y * nx;
+                for x in lo[0]..hi_vox[0] {
+                    let index = base + x;
+                    let (Some(&value), Some(&keep)) = (dose.get(index), mask.get(index)) else {
+                        continue;
+                    };
+                    if !keep || !value.is_finite() || value < 0.0 {
+                        continue;
+                    }
+                    let bin = ((value / hi * DVH_BINS as f32) as usize).min(DVH_BINS - 1);
+                    counts[bin] += 1.0;
+                    dmax = dmax.max(value);
+                    dmin = if dmin.is_nan() {
+                        value
+                    } else {
+                        dmin.min(value)
+                    };
+                }
             }
-            let bin = ((*value / hi * DVH_BINS as f32) as usize).min(DVH_BINS - 1);
-            counts[bin] += 1.0;
-            dmax = dmax.max(*value);
-            dmin = if dmin.is_nan() {
-                *value
-            } else {
-                dmin.min(*value)
-            };
         }
         Dvh {
             edges,
@@ -1999,6 +2110,56 @@ mod tests {
     use scan_kit_core::RbeModel;
 
     use super::{apply_rbe, dose_corner, group_fractions, tps_per_fraction, Dvh, Goal};
+
+    #[test]
+    #[ignore]
+    fn probe_leo_metrics_breakdown() {
+        use std::time::Instant;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        let study_path = base.join("LEO-32");
+        if !study_path.is_dir() {
+            return;
+        }
+        let options = serde_json::json!({ "study": study_path.to_string_lossy() });
+        let inputs = super::patient_inputs(&study_path, &[], &options).expect("inputs");
+        let study = &inputs.study;
+        let nvox: usize = study.ct.shape.iter().product();
+        let dose = vec![1.0f32; nvox];
+        eprintln!(
+            "structures={} nvox={} contour_pts={}",
+            study.structures.len(),
+            nvox,
+            study
+                .structures
+                .iter()
+                .map(|st| st.contour.iter().map(Vec::len).sum::<usize>())
+                .sum::<usize>()
+        );
+        let t_raster = Instant::now();
+        let mut masks = Vec::new();
+        for structure in &study.structures {
+            masks.push(scan_kit_dicom::structure_mask(study, structure).voxels);
+        }
+        eprintln!("rasterize all: {:?}", t_raster.elapsed());
+        let t_dvh = Instant::now();
+        let mut total = 0.0f64;
+        for mask in &masks {
+            let dvh = Dvh::of(&dose, mask, 1.0);
+            total += f64::from(dvh.volume_cc());
+        }
+        eprintln!(
+            "dvh all (legacy full-scan): {:?} (total {total})",
+            t_dvh.elapsed()
+        );
+        let run = super::transport(&inputs, None).expect("transport");
+        let t_metrics = Instant::now();
+        let metrics = super::metrics(&inputs, &run, &serde_json::json!({}));
+        eprintln!(
+            "production metrics: {:?} structures={}",
+            t_metrics.elapsed(),
+            metrics.structures.len()
+        );
+    }
 
     #[test]
     fn a_ct_voxel_center_is_the_dose_voxel_center() {
