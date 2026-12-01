@@ -1219,6 +1219,91 @@ pub struct Delivery {
 
 const ENERGY_TOL: f32 = 0.5;
 
+/// Association gate: a delivered spot counts as explained only when the
+/// nearest planned spot in its energy layer sits within this distance.
+/// Commanded positions reproduce the plan exactly and delivery accuracy is
+/// sub-millimetre, while another patient's spot pattern lands tens of
+/// millimetres away — the discrimination margin is wide either side of 2 mm.
+const POSITION_TOL: f32 = 2.0;
+
+/// How one session's delivered spots score against one plan beam.
+pub struct AssociationScore {
+    pub beam: usize,
+    /// Usable delivered spots (finite position and positive MU).
+    pub spots: usize,
+    /// Spots a layer's energy reaches whose position lands within
+    /// `POSITION_TOL` of a planned spot.
+    pub explained: usize,
+    /// RMS nearest-position distance over the explained spots.
+    pub position_rms: f32,
+}
+
+/// Score a session's spot columns against every beam of the study — the
+/// association guess. Energy snapping matches `match_delivery`, but a spot
+/// only explains when its position also lands near a planned spot: a correct
+/// session reproduces the plan's pattern almost exactly, and another
+/// patient's plan effectively never does.
+pub fn score_session(
+    beams: &[scan_kit_dicom::Beam],
+    energy: &[f32],
+    x: &[f32],
+    y: &[f32],
+    mu: &[f32],
+) -> Vec<AssociationScore> {
+    beams
+        .iter()
+        .enumerate()
+        .map(|(beam_index, beam)| {
+            let layers = energy_layers(beam);
+            let mut spots = 0usize;
+            let mut explained = 0usize;
+            let mut misses = Vec::new();
+            for index in 0..energy.len() {
+                let (mx, my, mm) = (
+                    x.get(index).copied().unwrap_or(f32::NAN),
+                    y.get(index).copied().unwrap_or(f32::NAN),
+                    mu.get(index).copied().unwrap_or(f32::NAN),
+                );
+                if !(mx.is_finite() && my.is_finite() && mm.is_finite() && mm > 0.0) {
+                    continue;
+                }
+                spots += 1;
+                let Some((layer, _)) = layers
+                    .iter()
+                    .enumerate()
+                    .map(|(layer, (e, _))| (layer, (energy[index] - e).abs()))
+                    .filter(|(_, gap)| *gap <= ENERGY_TOL)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    continue;
+                };
+                let nearest = layers[layer]
+                    .1
+                    .iter()
+                    .map(|&spot| {
+                        let planned = &beam.spots[spot];
+                        (planned.x - mx).hypot(planned.y - my)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if nearest <= POSITION_TOL {
+                    explained += 1;
+                    misses.push(nearest);
+                }
+            }
+            AssociationScore {
+                beam: beam_index,
+                spots,
+                explained,
+                position_rms: if misses.is_empty() {
+                    f32::NAN
+                } else {
+                    (misses.iter().map(|d| d * d).sum::<f32>() / misses.len() as f32).sqrt()
+                },
+            }
+        })
+        .collect()
+}
+
 /// Plan spots at one nominal energy, in plan order. Control points that share
 /// an energy (split or repainted layers) join one group; the measured spot
 /// then finds its nearest planned spot inside it.
@@ -1236,6 +1321,145 @@ fn energy_layers(beam: &scan_kit_dicom::Beam) -> Vec<(f32, Vec<usize>)> {
     layers
 }
 
+/// One session's spot columns in the shape matching and association both
+/// consume — energy, isocenter-plane positions, delivered MU, and whether
+/// chamber positions actually measured anything.
+struct SpotColumns {
+    energy: Vec<f32>,
+    x: Vec<f32>,
+    y: Vec<f32>,
+    mu: Vec<f32>,
+    has_ic: bool,
+}
+
+fn spot_columns(root: &Path, session: &str) -> Option<SpotColumns> {
+    let table = spot_table(root, session);
+    let energy = table.get("energy").cloned().unwrap_or_default();
+    if energy.is_empty() {
+        return None;
+    }
+    // Measured positions on the IC2 -> IC1 ray at the isocenter plane.
+    // iso_positions falls back to the commanded plan positions when
+    // the chamber columns are absent - fine for transport, but the
+    // position-accuracy metric must not report a fabricated 0 mm.
+    let has_ic = ["ic1_x", "ic1_y", "ic2_x", "ic2_y"].iter().all(|key| {
+        table
+            .get(*key)
+            .is_some_and(|col| col.iter().any(|v| v.is_finite()))
+    });
+    let (x, y) = super::volumetric::iso_positions(&table);
+    // Prefer the chamber with more finite readings — a single live
+    // ic1 value must not suppress a complete ic2 column.
+    let ic1 = table.get("ic1_dose").cloned().unwrap_or_default();
+    let ic2 = table.get("ic2_dose").cloned().unwrap_or_default();
+    // Count usable readings like pick_beam does — a column of
+    // finite-but-nonpositive sentinels must not outrank a shorter
+    // all-positive column.
+    let n1 = ic1.iter().filter(|v| v.is_finite() && **v > 0.0).count();
+    let n2 = ic2.iter().filter(|v| v.is_finite() && **v > 0.0).count();
+    let mu = if n2 > n1 { ic2 } else { ic1 };
+    Some(SpotColumns {
+        energy,
+        x,
+        y,
+        mu,
+        has_ic,
+    })
+}
+
+/// One scored session: the beam its spots best explain, and how many.
+pub struct AssociationRow {
+    pub session_id: String,
+    /// Best-matching beam index into `study.beams`.
+    pub beam: usize,
+    pub explained: usize,
+    pub spots: usize,
+    pub position_rms: f32,
+}
+
+/// Score library sessions against the study's beams — the association
+/// guess. Reads sessions in parallel; the parse dominates and scales with
+/// core count. Rows come back best-first by explained count, so a correct
+/// delivery (nearly every spot explained) outranks a coincidental overlap
+/// of a few spots, and machine QA sessions sink to the bottom.
+pub fn associate(root: &Path, study: &PatientStudy, sessions: &[String]) -> Vec<AssociationRow> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(sessions.len());
+    let mut rows: Vec<AssociationRow> = if threads <= 1 {
+        sessions
+            .iter()
+            .map(|session| score_one_session(root, study, session))
+            .collect()
+    } else {
+        let chunk = sessions.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = sessions
+                .chunks(chunk)
+                .map(|group| {
+                    scope.spawn(move || {
+                        group
+                            .iter()
+                            .map(|session| score_one_session(root, study, session))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        })
+    };
+    rows.sort_by(|a, b| {
+        b.explained
+            .cmp(&a.explained)
+            .then_with(|| {
+                let fa = a.explained as f32 / a.spots.max(1) as f32;
+                let fb = b.explained as f32 / b.spots.max(1) as f32;
+                fb.total_cmp(&fa)
+            })
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    rows
+}
+
+fn score_one_session(root: &Path, study: &PatientStudy, session: &str) -> AssociationRow {
+    let empty = || AssociationRow {
+        session_id: session.to_owned(),
+        beam: 0,
+        explained: 0,
+        spots: 0,
+        position_rms: f32::NAN,
+    };
+    let Some(columns) = spot_columns(root, session) else {
+        return empty();
+    };
+    let scores = score_session(
+        &study.beams,
+        &columns.energy,
+        &columns.x,
+        &columns.y,
+        &columns.mu,
+    );
+    let Some(best) = scores.iter().max_by(|a, b| {
+        a.explained
+            .cmp(&b.explained)
+            .then_with(|| a.spots.cmp(&b.spots))
+    }) else {
+        return empty();
+    };
+    AssociationRow {
+        session_id: session.to_owned(),
+        beam: best.beam,
+        explained: best.explained,
+        spots: best.spots,
+        position_rms: best.position_rms,
+    }
+}
+
 fn deliveries(
     root: &Path,
     sessions: &[String],
@@ -1247,31 +1471,14 @@ fn deliveries(
     let mut dropped = Vec::new();
     for session in sessions {
         let delivery = (|| {
-            let table = spot_table(root, session);
-            let energy = table.get("energy").cloned().unwrap_or_default();
-            if energy.is_empty() {
-                return None;
-            }
-            // Measured positions on the IC2 -> IC1 ray at the isocenter plane.
-            // iso_positions falls back to the commanded plan positions when
-            // the chamber columns are absent - fine for transport, but the
-            // position-accuracy metric must not report a fabricated 0 mm.
-            let has_ic = ["ic1_x", "ic1_y", "ic2_x", "ic2_y"].iter().all(|key| {
-                table
-                    .get(*key)
-                    .is_some_and(|col| col.iter().any(|v| v.is_finite()))
-            });
-            let (x, y) = super::volumetric::iso_positions(&table);
-            // Prefer the chamber with more finite readings — a single live
-            // ic1 value must not suppress a complete ic2 column.
-            let ic1 = table.get("ic1_dose").cloned().unwrap_or_default();
-            let ic2 = table.get("ic2_dose").cloned().unwrap_or_default();
-            // Count usable readings like pick_beam does — a column of
-            // finite-but-nonpositive sentinels must not outrank a shorter
-            // all-positive column.
-            let n1 = ic1.iter().filter(|v| v.is_finite() && **v > 0.0).count();
-            let n2 = ic2.iter().filter(|v| v.is_finite() && **v > 0.0).count();
-            let mu = if n2 > n1 { ic2 } else { ic1 };
+            let columns = spot_columns(root, session)?;
+            let SpotColumns {
+                energy,
+                x,
+                y,
+                mu,
+                has_ic,
+            } = columns;
             let beam = pick_beam(&study.beams, &energy, &mu)?;
             let mut matched = match_delivery(beam, &study.beams[beam], &energy, &x, &y, &mu);
             if !has_ic {
@@ -2110,6 +2317,226 @@ mod tests {
     use scan_kit_core::RbeModel;
 
     use super::{apply_rbe, dose_corner, group_fractions, tps_per_fraction, Dvh, Goal};
+
+    fn association_beam() -> scan_kit_dicom::Beam {
+        // Two energy layers with a spread-out spot pattern — coordinates
+        // non-symmetric so a shifted or random pattern cannot accidentally
+        // overlap it.
+        let mut spots = Vec::new();
+        for layer in 0..2 {
+            let energy = 120.0 + layer as f32 * 20.0;
+            for i in 0..12 {
+                spots.push(scan_kit_dicom::Spot {
+                    energy,
+                    x: -28.0 + i as f32 * 4.7 + layer as f32 * 1.3,
+                    y: -15.0 + (i % 5) as f32 * 7.1 - layer as f32 * 2.2,
+                    mu: 0.02 + i as f32 * 0.001,
+                    shifter: String::new(),
+                    wet_mm: 0.0,
+                    shifter_distance_mm: 0.0,
+                    spot_size_mm: 0.0,
+                });
+            }
+        }
+        scan_kit_dicom::Beam {
+            number: 1,
+            name: "beam".into(),
+            gantry: 90.0,
+            couch: 0.0,
+            isocenter: [0.0; 3],
+            position: "HFS".into(),
+            meterset: 1.0,
+            spots,
+        }
+    }
+
+    fn association_columns(
+        beam: &scan_kit_dicom::Beam,
+        jitter: f32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut energy = Vec::new();
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut mu = Vec::new();
+        for (i, spot) in beam.spots.iter().enumerate() {
+            energy.push(spot.energy);
+            // Deterministic sub-tolerance jitter, alternating direction.
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            x.push(spot.x + sign * jitter);
+            y.push(spot.y - sign * jitter * 0.5);
+            mu.push(spot.mu);
+        }
+        (energy, x, y, mu)
+    }
+
+    #[test]
+    fn a_matching_session_explains_every_spot() {
+        let beam = association_beam();
+        let (energy, x, y, mu) = association_columns(&beam, 0.3);
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].spots, 24);
+        assert_eq!(scores[0].explained, 24);
+        assert!(scores[0].position_rms < 1.0);
+    }
+
+    #[test]
+    fn another_patients_positions_explain_nothing() {
+        let beam = association_beam();
+        let (energy, _, _, mu) = association_columns(&beam, 0.0);
+        // Same energies and metersets — only the position pattern differs,
+        // shifted far past the gate like a different patient's plan would.
+        let x: Vec<f32> = energy
+            .iter()
+            .enumerate()
+            .map(|(i, _)| 40.0 + i as f32 * 3.0)
+            .collect();
+        let y: Vec<f32> = energy.iter().map(|_| 55.0).collect();
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].spots, 24);
+        assert_eq!(scores[0].explained, 0);
+    }
+
+    #[test]
+    fn wrong_energies_explain_nothing_even_at_plan_positions() {
+        let beam = association_beam();
+        let (mut energy, x, y, mu) = association_columns(&beam, 0.0);
+        for value in &mut energy {
+            *value += 5.0;
+        }
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].explained, 0);
+    }
+
+    #[test]
+    fn sentinel_spots_are_not_counted() {
+        let beam = association_beam();
+        let (energy, mut x, y, mut mu) = association_columns(&beam, 0.0);
+        x[0] = f32::NAN;
+        mu[1] = -1.0;
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].spots, 22);
+        assert_eq!(scores[0].explained, 22);
+    }
+
+    #[test]
+    fn the_scoring_picks_the_right_beam() {
+        let beam = association_beam();
+        // A second beam whose pattern lives nowhere near the first's.
+        let mut other = association_beam();
+        for spot in &mut other.spots {
+            spot.x += 60.0;
+        }
+        let (energy, x, y, mu) = association_columns(&beam, 0.2);
+        let scores = super::score_session(&[beam, other], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].explained, 24);
+        assert_eq!(scores[1].explained, 0);
+    }
+
+    fn association_study(beam: scan_kit_dicom::Beam) -> scan_kit_dicom::PatientStudy {
+        scan_kit_dicom::PatientStudy {
+            frame: String::new(),
+            ct: scan_kit_dicom::CtVolume {
+                frame: String::new(),
+                origin: [0.0; 3],
+                spacing: [1.0; 3],
+                shape: [2, 2, 2],
+                hu: vec![0.0; 8],
+                position: "HFS".into(),
+                dose_type: String::new(),
+                summation: String::new(),
+                patient_id: String::new(),
+                patient_name: String::new(),
+                study_uid: String::new(),
+                series_uid: String::new(),
+                sop_uids: Vec::new(),
+            },
+            beams: vec![beam],
+            fractions: 1,
+            structures: Vec::new(),
+            tps: None,
+            prescription: f32::NAN,
+            plan_uid: String::new(),
+            plan_label: String::new(),
+            structures_uid: String::new(),
+        }
+    }
+
+    fn write_association_session(root: &std::path::Path, id: &str, rows: &[(f32, f32, f32)]) {
+        let session = root.join(id);
+        std::fs::create_dir_all(&session).unwrap();
+        let mut map = String::from("energy,charge_req,x_position,y_position\n");
+        let mut spots = String::from("ic1_total_dose_spot\n");
+        for (energy, x, y) in rows {
+            map.push_str(&format!("{energy},0.02,{x},{y}\n"));
+            spots.push_str("0.02\n");
+        }
+        std::fs::write(session.join("input_map.csv"), map).unwrap();
+        std::fs::write(session.join("spot_data.csv"), spots).unwrap();
+    }
+
+    #[test]
+    fn associate_ranks_the_matching_session_first() {
+        let beam = association_beam();
+        let study = association_study(beam.clone());
+        let root = std::env::temp_dir().join(format!("scan-kit-assoc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The matching session reproduces the plan pattern with sub
+        // millimetre delivery jitter.
+        let matching: Vec<(f32, f32, f32)> = beam
+            .spots
+            .iter()
+            .enumerate()
+            .map(|(i, spot)| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                (spot.energy, spot.x + sign * 0.3, spot.y - sign * 0.2)
+            })
+            .collect();
+        write_association_session(&root, "matching", &matching);
+        // Another patient's pattern shares the energy ladder but none of
+        // the positions.
+        let foreign: Vec<(f32, f32, f32)> = beam
+            .spots
+            .iter()
+            .enumerate()
+            .map(|(i, spot)| (spot.energy, 40.0 + i as f32 * 3.0, 55.0))
+            .collect();
+        write_association_session(&root, "foreign", &foreign);
+        // A session with no readable columns still reports a row.
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+
+        let sessions = vec![
+            "foreign".to_owned(),
+            "matching".to_owned(),
+            "empty".to_owned(),
+        ];
+        let rows = super::associate(&root, &study, &sessions);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].session_id, "matching");
+        assert_eq!(rows[0].beam, 0);
+        assert_eq!(rows[0].explained, 24);
+        assert_eq!(rows[0].spots, 24);
+        assert!(rows[0].position_rms < 1.0);
+        // The zero-score tail order is a tiebreak detail — what matters is
+        // that neither explains anything and the unreadable session still
+        // reports a row.
+        let tail: Vec<&str> = rows[1..]
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect();
+        assert!(tail.contains(&"foreign"), "{tail:?}");
+        assert!(tail.contains(&"empty"), "{tail:?}");
+        for row in &rows[1..] {
+            assert_eq!(row.explained, 0);
+        }
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.session_id == "empty")
+                .map(|row| row.spots),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     #[ignore]

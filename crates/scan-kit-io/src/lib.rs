@@ -236,6 +236,11 @@ const TOOLS: &[ToolSpec] = &[
         summary: "List, register, or remove machine beam model (BDL) files.",
         kind: ToolKind::Granular,
     },
+    ToolSpec {
+        name: "scan_kit_associate",
+        summary: "Rank library sessions by how well their delivered spots explain a patient plan's beams.",
+        kind: ToolKind::Granular,
+    },
 ];
 
 pub fn tools() -> &'static [ToolSpec] {
@@ -521,6 +526,17 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "file": { "type": "string" }
             },
             "required": ["action"],
+            "additionalProperties": false
+        }),
+        "scan_kit_associate" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "study": { "type": "string" },
+                "session_ids": { "type": "array", "items": { "type": "string" } },
+                "db_path": { "type": "string" }
+            },
+            "required": ["path", "study", "session_ids"],
             "additionalProperties": false
         }),
         // session_storage_paths/trash_session are dispatched but not in
@@ -846,6 +862,27 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             let db = database_path(input)?;
             let action = required_str(input, "action")?;
             bdls(&db, action, optional_str(input, "file")?).map_err(InvokeError::Message)
+        }
+        "scan_kit_associate" => {
+            let path = required_str(input, "path")?;
+            let study_path = required_str(input, "study")?;
+            let session_ids = required_strings(input, "session_ids")?;
+            let root = library_root(path).map_err(InvokeError::Message)?;
+            let study =
+                scan_kit_dicom::load_study(Path::new(study_path)).map_err(InvokeError::Message)?;
+            let rows = patient_view::associate(Path::new(&root), &study, &session_ids);
+            Ok(json!({
+                "suggestions": rows
+                    .iter()
+                    .map(|row| json!({
+                        "session_id": row.session_id,
+                        "beam": row.beam + 1,
+                        "explained": row.explained,
+                        "spots": row.spots,
+                        "position_rms": row.position_rms,
+                    }))
+                    .collect::<Vec<_>>()
+            }))
         }
         _ => Err(InvokeError::UnknownTool {
             name: name.to_owned(),
@@ -2201,6 +2238,35 @@ Layer delivery: 27/27
         .unwrap_err();
         assert!(err.to_string().contains("not a directory"), "{err}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_spot_table_cost() {
+        use std::time::Instant;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/logs");
+        if !root.is_dir() {
+            return;
+        }
+        let mut total = std::time::Duration::ZERO;
+        let mut count = 0;
+        for entry in std::fs::read_dir(&root).unwrap().take(20) {
+            let entry = entry.unwrap();
+            if !entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            let t = Instant::now();
+            let table = crate::tables::spot_table(&root, &id);
+            let elapsed = t.elapsed();
+            total += elapsed;
+            count += 1;
+            let energy = table.get("energy").map(|c| c.len()).unwrap_or(0);
+            eprintln!("{id}: {elapsed:?} spots={energy}");
+        }
+        if count > 0 {
+            eprintln!("avg: {:?} over {count}", total / count);
+        }
     }
 
     #[test]

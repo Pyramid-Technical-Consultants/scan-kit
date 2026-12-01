@@ -334,6 +334,18 @@ export default function App() {
   // Sessions can live in any indexed location — anchor analysis to the
   // first selected row's own library, not locations[0].
   const folder = rows.find((row) => row.session_id === selectedIds[0])?.library ?? locations[0] ?? null;
+  // Sessions the association scan may propose — the library the analysis
+  // actually reads, memoized so the effect downstream does not re-run per
+  // render.
+  const libraryCandidates = useMemo(
+    () =>
+      folder == null
+        ? []
+        : rows
+            .filter((row) => (row.library ?? locations[0]) === folder)
+            .map((row) => row.session_id),
+    [rows, folder, locations],
+  );
   const canAnalyze = folder != null && selectedIds.length >= 1 && selectedIds.length <= MAX_SELECTED;
   const noRows = catalog === "Sessions" ? rows.length === 0 : exams.length === 0;
   const catalogWaiting = noRows && (!locationsKnown || libraryLoading);
@@ -1297,6 +1309,8 @@ export default function App() {
                 id,
                 note: rows.find((row) => row.session_id === id)?.note ?? "",
               }))}
+              libraryCandidates={libraryCandidates}
+              onAddSession={(id) => onRowCheck(id, true)}
               onBack={() => setAnalysis(null)}
               onOpenView={setAnalysis}
             />

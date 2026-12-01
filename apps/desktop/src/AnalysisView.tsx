@@ -384,12 +384,16 @@ export function AnalysisView({
   sessions,
   onBack,
   onOpenView,
+  libraryCandidates,
+  onAddSession,
 }: {
   viewId: string;
   folder: string;
   sessions: readonly { id: string; note: string }[];
   onBack: () => void;
   onOpenView: (viewId: string) => void;
+  libraryCandidates?: readonly string[];
+  onAddSession?: (id: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -524,6 +528,46 @@ export function AnalysisView({
       live = false;
     };
   }, [viewId]);
+
+  // Keyed by study — a closed or swapped study never shows the previous
+  // scan's rows, and the effect never needs a synchronous reset.
+  const [suggestions, setSuggestions] = useState<{
+    study: string;
+    rows: { session_id: string; beam: number; explained: number; spots: number }[];
+  } | null>(null);
+  useEffect(() => {
+    if (viewId !== "volumetric" || studyPath == null || libraryCandidates == null) {
+      return;
+    }
+    let live = true;
+    void invoke<{
+      suggestions: { session_id: string; beam: number; explained: number; spots: number }[];
+    }>("scan_kit_associate", {
+      path: folder,
+      study: studyPath,
+      sessionIds: [...libraryCandidates],
+    })
+      .then((ranked) => {
+        if (live) {
+          setSuggestions({
+            study: studyPath,
+            rows: ranked.suggestions.filter((row) => row.explained > 0).slice(0, 8),
+          });
+        }
+      })
+      .catch((reason: unknown) => {
+        if (live) {
+          logError(reason);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [viewId, studyPath, folder, libraryCandidates]);
+  const shownSuggestions =
+    suggestions != null && studyPath != null && suggestions.study === studyPath
+      ? suggestions.rows
+      : [];
 
   useEffect(() => {
     if (viewId !== "volumetric") {
@@ -1716,6 +1760,36 @@ export function AnalysisView({
           >
             Close Study
           </Button>
+        ) : null}
+        {viewId === "volumetric" && studyPath != null && shownSuggestions.length > 0 ? (
+          <FieldSet className="gap-2 rounded-lg border border-border p-3">
+            <FieldLegend variant="label">Suggested deliveries</FieldLegend>
+            {shownSuggestions.map((row) => {
+              const added = sessions.some((session) => session.id === row.session_id);
+              return (
+                <div key={row.session_id} className="flex items-center justify-between gap-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate" title={row.session_id}>
+                    {row.session_id}
+                  </span>
+                  <span className="text-muted-foreground whitespace-nowrap">
+                    beam {row.beam}, {row.explained}/{row.spots}
+                  </span>
+                  {added ? (
+                    <span className="text-muted-foreground">added</span>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={onAddSession == null}
+                      onClick={() => onAddSession?.(row.session_id)}
+                    >
+                      Add
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </FieldSet>
         ) : null}
         {viewId === "volumetric" ? (
           <Button
