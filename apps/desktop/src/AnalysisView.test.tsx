@@ -335,6 +335,7 @@ function canvasBox(width: number, height: number): () => void {
   };
 }
 
+// [req:SK-SFTW-034]
 it("puts grouped controls on the right and returns to sessions", async () => {
   const onBack = vi.fn();
   const host = document.createElement("div");

@@ -140,6 +140,7 @@ mod tests {
         let _ = fs::remove_dir_all(&parent);
     }
 
+    // [req:SK-SFTW-046]
     #[test]
     fn a_study_lands_in_a_stamped_folder() {
         let parent =

@@ -6169,6 +6169,7 @@ b,2
         );
     }
 
+    // [req:SK-SFTW-021]
     #[test]
     fn extend_columns_keeps_delta_only_columns_without_an_energy_frame() {
         // merged_timeslice frames carry no "energy" column — the pad gate
@@ -6481,6 +6482,7 @@ b,2
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-020]
     #[test]
     fn sk_req_035_spot_table_removes_one_nozzle_offset() {
         let root = std::env::temp_dir().join(format!(

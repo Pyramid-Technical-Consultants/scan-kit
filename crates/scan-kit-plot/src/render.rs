@@ -12141,6 +12141,7 @@ mod tests {
         assert!(refit.cameras[0].xmax > plain.cameras[0].xmax);
     }
 
+    // [req:SK-SFTW-043]
     #[test]
     fn sk_req_009_plot_shader_compiles_and_draws_a_line() {
         compile_plot_shader().unwrap();
@@ -12592,6 +12593,7 @@ mod tests {
         assert_eq!(plot.line_draw_ranges(), vec![vec![(0, 4)], vec![(4, 1)]]);
     }
 
+    // [req:SK-SFTW-043]
     #[test]
     fn gpu_and_cpu_pictures_agree() {
         let Ok(gpu) = crate::native_gpu() else {
@@ -12691,6 +12693,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-043]
     #[test]
     fn hover_picks_the_topmost_series_without_a_gpu_readback() {
         let mut scene = line_scene();

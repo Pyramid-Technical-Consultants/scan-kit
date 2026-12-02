@@ -34,6 +34,7 @@ use cases::{
 use mcsquare::{crop_box, crop_vol, golden_dir, mcsquare_exe, mcsquare_version, TempDir};
 use metrics::{compare, percentile, summary, Summary};
 
+// [req:SK-SFTW-013] [req:SK-SFTW-041]
 fn main() {
     let code = run().unwrap_or_else(|err| {
         eprintln!("{err}");

@@ -139,6 +139,7 @@ mod tests {
 
     use super::{probe_device, scan, scan_subnet_with, subnet_hosts, DeviceInfo};
 
+    // [req:SK-SFTW-025]
     #[test]
     fn a_cidr_expands_to_its_hosts() {
         let hosts = subnet_hosts("192.168.100.0/24").unwrap();
@@ -163,6 +164,7 @@ mod tests {
         assert!(subnet_hosts("10.0.0.0/33").is_err());
     }
 
+    // [req:SK-SFTW-025]
     #[test]
     fn scan_keeps_only_devices_in_numeric_order() {
         let hosts = vec![
@@ -194,6 +196,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-025]
     #[test]
     fn probe_device_reads_version_and_device_type() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

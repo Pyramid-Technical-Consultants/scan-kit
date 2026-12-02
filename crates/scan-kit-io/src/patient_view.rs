@@ -2332,6 +2332,7 @@ mod tests {
         (energy, x, y, mu)
     }
 
+    // [req:SK-SFTW-042]
     #[test]
     fn a_matching_session_explains_every_spot() {
         let beam = association_beam();
@@ -2382,6 +2383,7 @@ mod tests {
         assert_eq!(scores[0].explained, 22);
     }
 
+    // [req:SK-SFTW-037]
     #[test]
     fn the_scoring_picks_the_right_beam() {
         let beam = association_beam();
@@ -2438,6 +2440,7 @@ mod tests {
         std::fs::write(session.join("spot_data.csv"), spots).unwrap();
     }
 
+    // [req:SK-SFTW-042]
     #[test]
     fn associate_ranks_the_matching_session_first() {
         let beam = association_beam();
@@ -2551,6 +2554,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-030]
     #[test]
     fn a_ct_voxel_center_is_the_dose_voxel_center() {
         let center = [10.0, -4.0, 2.5];
@@ -2575,6 +2579,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-036]
     #[test]
     fn a_repeated_beam_starts_another_fraction() {
         assert_eq!(group_fractions(&[0, 1]), vec![vec![0, 1]]);
@@ -2588,6 +2593,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-007]
     #[test]
     fn a_flat_dose_meets_d95_and_fails_a_tight_maximum() {
         let dose = vec![2.0; 8];
@@ -2646,6 +2652,7 @@ mod tests {
         assert_eq!(tps_per_fraction(&dose, "", 30), dose);
     }
 
+    // [req:SK-SFTW-026]
     #[test]
     fn a_beam_pick_outside_the_plan_errors_instead_of_exporting_zeros() {
         let root = std::env::temp_dir().join(format!("scan-kit-beams-{}", std::process::id()));
@@ -2691,6 +2698,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-024]
     #[test]
     fn a_variable_model_weights_each_voxel_by_its_let() {
         let mut dose = vec![2.0f32, 2.0, 0.0];
@@ -2739,6 +2747,7 @@ mod tests {
         ])
     }
 
+    // [req:SK-SFTW-008]
     #[test]
     fn an_exact_delivery_matches_every_layer() {
         let beam = plan();
@@ -2761,6 +2770,7 @@ mod tests {
             .eq([100.0, 100.0, 100.0, 150.0, 150.0]));
     }
 
+    // [req:SK-SFTW-008]
     #[test]
     fn a_shifted_delivery_reports_its_errors() {
         let beam = plan();
@@ -2790,6 +2800,7 @@ mod tests {
         assert!(matched.layer_mu_ratio[1..].iter().all(|r| *r == 1.0));
     }
 
+    // [req:SK-SFTW-008]
     #[test]
     fn a_spot_with_no_measured_mu_is_unmatched() {
         let beam = plan();

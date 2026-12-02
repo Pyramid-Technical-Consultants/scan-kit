@@ -1941,6 +1941,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // [req:SK-SFTW-019]
     #[test]
     fn record_meta_does_not_resurrect_a_deleted_row() {
         let path = temp_db("no_resurrect");
@@ -2161,6 +2162,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // [req:SK-SFTW-018]
     #[test]
     fn a_partly_migrated_schema_recovers() {
         let path = temp_db("migrate");

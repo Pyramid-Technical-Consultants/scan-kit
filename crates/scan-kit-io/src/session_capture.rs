@@ -1925,6 +1925,7 @@ mod tests {
         assert_eq!(column_icase(&sheet, "energy"), vec![70.0]);
     }
 
+    // [req:SK-SFTW-005]
     #[test]
     fn the_termination_summary_keeps_dose_lines_in_measured_units() {
         // Device logs nC and the summary's target line is scaled INTO nC —
@@ -1981,6 +1982,7 @@ mod tests {
         assert_eq!(client_name("odd"), "ODD");
     }
 
+    // [req:SK-SFTW-036]
     #[test]
     fn blocks_group_contiguous_layers_into_runs() {
         let table = sheet("spot_no,layer_id\n1,7\n2,7\n3,9\n4,7\n");
@@ -2014,6 +2016,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-036]
     #[test]
     fn a_ragged_row_stays_in_its_run_instead_of_shifting_later_layers() {
         // Row `2` has no layer_id cell — it must not open a phantom "" block
@@ -2156,6 +2159,7 @@ mod tests {
         assert_eq!(rows[1], "8,1,2,20,4.0,0,8,1,2,20,0,0");
     }
 
+    // [req:SK-SFTW-010]
     #[test]
     fn spot_data_join_maps_measured_columns_to_raw_names() {
         let rci = sheet(
@@ -2196,6 +2200,7 @@ mod tests {
         assert_eq!(rows[1], "2,0,2,20,8,1,,,,,,,,,,,,,,,,,,,,,,,");
     }
 
+    // [req:SK-SFTW-009] [req:SK-SFTW-010]
     #[test]
     fn capture_writes_a_g3_layout_from_two_fake_devices() {
         // `__HOST__` in a route body is replaced with this server's host:port,

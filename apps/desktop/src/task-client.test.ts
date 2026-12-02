@@ -31,6 +31,7 @@ function report(generation: number, finished: boolean): Report {
   };
 }
 
+// [req:SK-SFTW-048]
 it("a partial poll then a final poll loads twice, and a stale generation does not", () => {
   const loads: Uint8Array[] = [];
   const generation = 4;
@@ -71,6 +72,7 @@ it("polls the next slice without waiting for a paint", async () => {
   expect(invoke).toHaveBeenCalledWith("scan_kit_poll", { task: 1, generation: expect.anything() });
 });
 
+// [req:SK-SFTW-048]
 it("cancels the backend task when the stop predicate fires", async () => {
   vi.mocked(invoke).mockImplementation(async (command: string) => {
     if (command === "scan_kit_start") {

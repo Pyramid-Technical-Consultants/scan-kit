@@ -777,6 +777,7 @@ pub fn dose_stats(stats: &[DoseStat]) -> Section {
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-011] [req:SK-SFTW-029]
     #[test]
     fn a_report_writes_a_readable_pdf_and_dvh_csv() {
         let dir = std::env::temp_dir().join(format!("scan-kit-report-{}", std::process::id()));
@@ -824,6 +825,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-011] [req:SK-SFTW-029]
     #[test]
     fn patient_metrics_become_the_report_sections() {
         let dose = vec![2.0f32; 8];
@@ -940,6 +942,7 @@ mod tests {
         assert_eq!(sig6(9.999999e-5), "0.0001");
     }
 
+    // [req:SK-SFTW-012]
     #[test]
     fn a_short_curve_gets_empty_cells_not_fabricated_zero() {
         let curves = vec![

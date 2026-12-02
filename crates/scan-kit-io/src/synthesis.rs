@@ -245,6 +245,7 @@ fn text(params: &Value, key: &str) -> String {
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-046]
     #[test]
     fn a_zero_field_writes_the_export_header_and_remembers_the_folder() {
         let root = std::env::temp_dir().join(format!(

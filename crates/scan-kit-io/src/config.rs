@@ -1401,6 +1401,7 @@ fn strings(input: &Value, key: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    // [req:SK-CYB-004]
     #[test]
     fn an_oversized_config_file_is_refused() {
         let dir = std::env::temp_dir().join(format!("sk_cfg_big_{}", std::process::id()));
@@ -1414,6 +1415,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-045]
     #[test]
     fn a_sidecar_round_trip_is_52_bytes() {
         let packed = pack_sidecar(&"a".repeat(32), 12345, 0x6A1F_D124).unwrap();
@@ -1424,6 +1426,7 @@ mod tests {
         assert_eq!(mtime, 0x6A1F_D124);
     }
 
+    // [req:SK-SFTW-033] [req:SK-SFTW-045]
     #[test]
     fn commit_then_verify_matches_the_file() {
         let dir = std::env::temp_dir().join(format!("scan-kit-md5-{}", std::process::id()));
@@ -1436,6 +1439,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-045]
     #[test]
     fn saving_a_folder_copies_the_tree_and_refreshes_sidecars() {
         let root = std::env::temp_dir().join(format!("scan-kit-cfg-{}", std::process::id()));
@@ -1682,6 +1686,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-045]
     #[test]
     fn a_config_diff_covers_the_whole_config_tree() {
         let root = std::env::temp_dir().join(format!("scan-kit-diff-{}", std::process::id()));
@@ -1769,6 +1774,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-033]
     #[test]
     fn a_diff_against_the_owning_session_is_flagged_self() {
         let root = std::env::temp_dir().join(format!("scan-kit-diff-self-{}", std::process::id()));

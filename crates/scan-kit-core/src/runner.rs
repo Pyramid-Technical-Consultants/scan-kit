@@ -544,6 +544,7 @@ mod tests {
         assert!(!session_download_hint("").contains("session "));
     }
 
+    // [req:SK-SFTW-016] [req:SK-CYB-002]
     #[test]
     fn parse_host_strips_bare_userinfo_like_the_scheme_form() {
         assert_eq!(

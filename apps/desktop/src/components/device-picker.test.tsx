@@ -70,6 +70,7 @@ it("opens the scan panel with a subnet derived from the host", async () => {
   expect(subnet).toBeTruthy();
 });
 
+// [req:SK-SFTW-038]
 it("scans and picks a discovered device", async () => {
   vi.mocked(invoke).mockResolvedValueOnce({
     devices: [

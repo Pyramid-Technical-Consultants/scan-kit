@@ -438,6 +438,7 @@ mod tests {
         assert!(parse_xml("<r>a&#x1F600;</r>").is_ok());
     }
 
+    // [req:SK-SFTW-045]
     #[test]
     fn attributes_keep_document_order_and_round_trip() {
         let xml = r#"<?xml version="1.0"?><root a="1" b="&amp;"><child c='x'/></root>"#;

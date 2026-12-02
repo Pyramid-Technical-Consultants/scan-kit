@@ -477,6 +477,7 @@ fn position_axis(concept: &str) -> Option<(&'static str, &'static str, bool)> {
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-021]
     #[test]
     fn normalized_column_matching_is_first_wins() {
         // The exact-match path returns the first hit; the normalized path
@@ -485,6 +486,7 @@ mod tests {
         assert_eq!(resolve_column_name(&columns, "ic1 dose"), Some("IC1 Dose"));
     }
 
+    // [req:SK-SFTW-004]
     #[test]
     fn sk_req_006_g2_alias_and_scale() {
         assert_eq!(column_scale_factor("r_ic1_current_dose"), Some(1e12));

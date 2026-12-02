@@ -906,6 +906,7 @@ mod tests {
     use super::*;
     use crate::render::build_marks;
 
+    // [req:SK-SFTW-043]
     #[test]
     fn payload_round_trips_marks_and_panel_frames() {
         let scene = PlotScene {
@@ -1138,6 +1139,7 @@ mod tests {
         assert!(read_cube(&mut reader, 1 << 40).is_err());
     }
 
+    // [req:SK-SFTW-034]
     #[test]
     fn payload_keeps_the_dose_window_and_gantry() {
         let mut scene = PlotScene {

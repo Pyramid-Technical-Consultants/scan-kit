@@ -2536,6 +2536,7 @@ mod tests {
         assert!(off > 100, "off-plane voxels {off}");
     }
 
+    // [req:SK-SFTW-006]
     #[test]
     fn a_kept_gamma_follows_its_cubes() {
         let cube = |value: f32| Volume {

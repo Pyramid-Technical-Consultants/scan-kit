@@ -8,6 +8,7 @@ targets = [
     "wasm32-unknown-unknown",
 ]
 
+# [req:SK-CYB-006]
 [advisories]
 yanked = "deny"
 ignore = [

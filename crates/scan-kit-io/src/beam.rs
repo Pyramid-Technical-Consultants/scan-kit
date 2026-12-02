@@ -529,6 +529,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-040]
     #[test]
     fn a_hundred_mev_spot_uses_the_library_and_can_insert_the_shifter() {
         let plain = spot_record(100.0, 1.0, -2.0, 0.0, 0.0, f32::NAN).unwrap();
@@ -607,6 +608,7 @@ h
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-040]
     #[test]
     fn an_energy_outside_the_model_range_extrapolates() {
         // The table extrapolates with the edge slope rather than failing:

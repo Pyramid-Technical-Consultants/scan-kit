@@ -600,6 +600,7 @@ mod tests {
         assert_eq!(column["values"], serde_json::json!([null, null, 4]));
     }
 
+    // [req:SK-SFTW-028]
     #[test]
     fn a_corrupt_file_does_not_fail_columns_the_healthy_file_covers() {
         let good = b"energy,x_position\n70.5,1.0\n80.0,2.0\n".to_vec();
