@@ -323,6 +323,7 @@ mod tests {
         .unwrap();
     }
 
+    // [req:SK-SFTW-004]
     #[test]
     fn sk_req_011_timeslice_load_reports_columns() {
         let root = std::env::temp_dir().join(format!("scan-kit-ts-{}", std::process::id()));
@@ -399,6 +400,7 @@ mod tests {
         })
     }
 
+    // [req:SK-SFTW-004]
     #[test]
     fn sk_req_015_distribution_exposes_spot_modes() {
         let scene = scene_of("distribution");
@@ -623,6 +625,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-012]
     #[test]
     fn sk_req_034_amplifier_voltage_is_not_the_error() {
         let root = std::env::temp_dir().join(format!("scan-kit-amp-v-{}", std::process::id()));
@@ -1229,6 +1232,7 @@ mod tests {
         assert!(has_kind(&scene_of("ic_hv_transient"), "line"));
     }
 
+    // [req:SK-SFTW-006] [req:SK-SFTW-007]
     #[test]
     fn sk_req_028_volumetric_has_slices_dvh_and_gamma() {
         let scene = opened(
@@ -1574,4 +1578,5 @@ mod tests {
         let (lo, hi) = span(&[70.0, 70.0]);
         assert!(lo < 70.0 && hi > 70.0, "{lo} {hi}");
     }
+
 }
