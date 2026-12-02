@@ -1573,6 +1573,7 @@ mod tests {
         assert_eq!(body, b"hello");
     }
 
+    // [req:SK-SFTW-032]
     #[test]
     fn an_elapsed_deadline_stops_the_read_without_a_syscall_wait() {
         use std::net::TcpListener;
@@ -1611,6 +1612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-010]
     #[test]
     fn a_session_dir_is_zipped_under_the_session_id() {
         let dir = std::env::temp_dir().join(format!("scan-kit-spots-{}", std::process::id()));
@@ -1807,6 +1809,7 @@ mod tests {
         assert!(!refused.is_empty());
     }
 
+    // [req:SK-SFTW-009]
     #[test]
     fn a_local_mpack_socket_delivers_one_update() {
         use std::net::TcpListener;
@@ -1914,6 +1917,7 @@ mod tests {
         port
     }
 
+    // [req:SK-SFTW-009]
     #[test]
     fn a_blob_array_update_keeps_every_element() {
         let blob: Vec<u8> = [1.0f32, 2.0, 3.0]
@@ -1960,6 +1964,7 @@ mod tests {
         drop(connect);
     }
 
+    // [req:SK-SFTW-032]
     #[test]
     fn a_disconnect_marks_a_connect_in_flight() {
         let _live_guard = LIVE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -1969,6 +1974,7 @@ mod tests {
         disconnect();
         assert!(DISCONNECTS.load(Ordering::Acquire) > before);
     }
+    // [req:SK-SFTW-032]
     #[test]
     fn a_response_is_only_complete_with_its_body_or_terminal_chunk() {
         let header = |head: &str, body: &[u8]| {

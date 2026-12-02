@@ -521,6 +521,7 @@ pub(super) fn sample_linear(vol: &[f32], shape: [usize; 3], x: f32, y: f32, z: f
 mod tests {
     use super::{gamma_index, gamma_offsets, projected_gamma, robust_high, sample_linear, Volume};
 
+    // [req:SK-SFTW-006]
     #[test]
     fn a_noisy_reference_matches_a_full_search() {
         let shape = [12usize, 10, 9];
@@ -605,6 +606,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-006]
     #[test]
     fn a_shift_along_depth_within_dta_passes() {
         let n = 5usize;

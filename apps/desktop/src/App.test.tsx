@@ -99,6 +99,7 @@ afterEach(() => {
   root = null;
 });
 
+// [req:SK-SFTW-015]
 it("mounts the shell, switches tabs, and opens About", async () => {
   const host = document.createElement("div");
   document.body.append(host);

@@ -742,6 +742,7 @@ fn push_vr(
 mod tests {
     use super::*;
 
+    // [req:SK-CYB-004]
     #[test]
     fn a_study_past_the_scan_depth_errors_instead_of_truncating() {
         let root = std::env::temp_dir().join(format!("scan-kit-deep-{}", std::process::id()));
@@ -753,6 +754,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-022] [req:SK-SFTW-037]
     #[test]
     fn sk_req_032_study_index_goal_and_report() {
         let root = std::env::temp_dir().join(format!("scan-kit-dicom-{}", std::process::id()));
@@ -800,6 +802,7 @@ mod tests {
         .is_ok());
     }
 
+    // [req:SK-SFTW-037]
     #[test]
     fn peek_stops_at_pixel_data_and_reads_the_study_header() {
         let mut bytes = vec![0u8; 128];
@@ -842,6 +845,7 @@ mod tests {
         assert!(implicit.unwrap_err().contains("unsupported"));
     }
 
+    // [req:SK-SFTW-022]
     #[test]
     fn an_implicit_length_that_spells_a_vr_is_not_explicit() {
         // No file meta — the first dataset element is implicit VR with a u32

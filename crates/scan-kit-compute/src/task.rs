@@ -2535,6 +2535,7 @@ mod tests {
         )
     }
 
+    // [req:SK-SFTW-048]
     #[test]
     fn three_sessions_emit_partial_scenes_and_one_final() {
         let root = scratch();
@@ -2739,6 +2740,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-048]
     #[test]
     fn cancel_after_the_first_session_does_not_emit_the_third() {
         let root = scratch();
@@ -3062,6 +3064,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-048]
     #[test]
     fn a_second_export_replaces_the_first_and_leaves_the_plot_slot() {
         let root = scratch();

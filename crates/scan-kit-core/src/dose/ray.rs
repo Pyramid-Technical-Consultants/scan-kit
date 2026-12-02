@@ -1638,6 +1638,7 @@ mod tests {
         assert!(ms < 8.0, "{ms} ms");
     }
 
+    // [req:SK-SFTW-030]
     #[test]
     fn gantry_ninety_lays_depth_along_y() {
         let center = [0.0, 0.0, 0.0];

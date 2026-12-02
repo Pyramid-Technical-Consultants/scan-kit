@@ -231,6 +231,7 @@ fn push_f64(out: &mut Vec<f32>, values: &[f64]) {
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-013]
     #[test]
     fn mc_tables_match_the_baked_shader_offsets() {
         let tables = mc_tables();

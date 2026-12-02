@@ -1870,6 +1870,7 @@ mod tests {
         validate(FOLD);
     }
 
+    // [req:SK-SFTW-013] [req:SK-SFTW-041]
     #[test]
     fn slab_deposits_in_the_bragg_region_and_closes_the_ledger() {
         let _gpu = super::hold_gpu();
@@ -1929,6 +1930,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-024] [req:SK-SFTW-041]
     #[test]
     fn patient_box_deposits_downstream_and_closes_the_ledger() {
         let _gpu = super::hold_gpu();
@@ -2017,6 +2019,7 @@ mod tests {
         assert!(McRun::open(&McJob::Slab(request)).is_err());
     }
 
+    // [req:SK-SFTW-040]
     #[test]
     fn a_zero_source_sigma_beam_is_rejected() {
         let spot = scan_kit_io::spot_record(100.0, 0.0, 0.0, 0.0, 0.0, f32::NAN).expect("spot");

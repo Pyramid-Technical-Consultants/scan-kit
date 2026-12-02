@@ -9,6 +9,7 @@ pub const IC_SEP_MM: f32 = IC1_Z_MM - IC2_Z_MM;
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-030]
     #[test]
     fn sk_req_025_chambers_are_100_mm_apart() {
         assert_eq!(IC2_Z_MM, 0.0);

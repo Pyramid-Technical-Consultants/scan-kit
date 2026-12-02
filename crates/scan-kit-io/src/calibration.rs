@@ -363,6 +363,7 @@ mod tests {
         CtCalibration::resolve("default").unwrap()
     }
 
+    // [req:SK-SFTW-013] [req:SK-SFTW-014]
     #[test]
     fn builtin_scanners_parse() {
         for (id, _, _, _) in BUILTINS {
@@ -372,6 +373,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-014]
     #[test]
     fn a_missing_scanner_folder_reports_the_path() {
         let err = CtCalibration::resolve("no/such/scanner").unwrap_err();
@@ -430,6 +432,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-013] [req:SK-SFTW-033]
     #[test]
     fn the_digest_matches_python_for_every_builtin() {
         // Digests produced by scan_kit.dicom.calibration.CtCalibration.
@@ -443,6 +446,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-014]
     #[test]
     fn voxels_matches_the_scalar_path() {
         let calibration = default_calibration();

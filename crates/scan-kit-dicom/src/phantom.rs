@@ -863,6 +863,7 @@ mod tests {
         assert!(phantom_summary(&json!({"gantry": null})).is_ok());
     }
 
+    // [req:SK-SFTW-046]
     #[test]
     fn slabs_round_trip_through_the_study_reader() {
         let dir = std::env::temp_dir().join(format!("scan-kit-phantom-{}", std::process::id()));
@@ -923,6 +924,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-039]
     #[test]
     fn prone_and_feet_first_inserts_stay_at_their_patient_coordinates() {
         for position in ["HFP", "FFS"] {

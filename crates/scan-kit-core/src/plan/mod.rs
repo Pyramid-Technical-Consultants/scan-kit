@@ -1130,6 +1130,7 @@ mod tests {
         value
     }
 
+    // [req:SK-SFTW-046]
     #[test]
     fn zero_field_stays_at_the_origin_and_sorts_high_energy_first() {
         let built = build_plan(

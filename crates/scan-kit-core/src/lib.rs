@@ -525,6 +525,7 @@ mod tests {
 
     use super::*;
 
+    // [req:SK-SFTW-026]
     #[test]
     fn ragged_target_and_delivered_arrays_are_an_error() {
         // zip() would silently score only the shorter side.
@@ -545,6 +546,7 @@ mod tests {
         .is_ok());
     }
 
+    // [req:SK-SFTW-029]
     #[test]
     fn sk_req_001_version_is_a_single_string() {
         assert_eq!(version(), VERSION);
@@ -577,6 +579,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-029]
     #[test]
     fn sk_req_003_about_includes_version() {
         let about = scan_kit_about();

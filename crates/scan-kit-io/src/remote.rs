@@ -1681,6 +1681,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    // [req:SK-CYB-003] [req:SK-CYB-004]
     #[test]
     fn windows_unsafe_remote_names_are_rejected() {
         for bad in [
@@ -1769,6 +1770,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    // [req:SK-SFTW-003]
     #[test]
     fn an_http_archive_reads_stats_and_copies() {
         let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";

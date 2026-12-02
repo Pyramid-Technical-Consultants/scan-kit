@@ -1266,6 +1266,7 @@ mod tests {
         columns.iter().map(|name| (*name).to_string()).collect()
     }
 
+    // [req:SK-SFTW-021]
     #[test]
     fn spot_only_and_timeslice_only_omit_source() {
         let spot = select(Shape::YAndX, true, false, &[], &json!({}));
@@ -1400,6 +1401,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-021]
     #[test]
     fn y_only_lists_finite_channels_with_units() {
         let columns = names(&["ic1_current", "energy", "field_x"]);
@@ -1547,6 +1549,7 @@ mod tests {
             .any(|option| metric_of(&option.id) == "sigma_error"));
     }
 
+    // [req:SK-SFTW-012]
     #[test]
     fn command_voltage_is_not_labelled_as_millimetres() {
         assert_eq!(channel_text("c_x"), "C X (V)");

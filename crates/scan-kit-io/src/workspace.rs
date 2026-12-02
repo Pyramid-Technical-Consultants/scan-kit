@@ -736,6 +736,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-034]
     #[test]
     fn gamma_heading_uses_the_tolerance_and_action_levels() {
         assert!(gamma_heading(95.0).ends_with("pass"));

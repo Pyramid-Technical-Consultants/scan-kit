@@ -499,6 +499,7 @@ mod tests {
 
     use super::ScanKit;
 
+    // [req:SK-SFTW-047]
     #[test]
     fn unc_like_paths_trip_the_remote_gate() {
         for spec in [
@@ -574,6 +575,7 @@ mod tests {
         ));
     }
 
+    // [req:SK-SFTW-027] [req:SK-SFTW-035]
     #[tokio::test]
     async fn sk_req_002_mcp_lists_and_calls_version_and_health() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -620,6 +622,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-027]
     #[tokio::test]
     async fn sk_req_003_mcp_calls_about() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -650,6 +653,7 @@ mod tests {
         server.await.expect("server task");
     }
 
+    // [req:SK-SFTW-027] [req:SK-SFTW-035]
     #[tokio::test]
     async fn sk_req_004_mcp_opens_library() {
         let root = std::env::temp_dir().join(format!(
@@ -703,6 +707,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // [req:SK-SFTW-047] [req:SK-CYB-005]
     #[test]
     fn remote_location_args_count_as_effects() {
         let kit = ScanKit { effects: false };
@@ -738,6 +743,7 @@ mod tests {
         );
     }
 
+    // [req:SK-CYB-005]
     #[test]
     fn nested_remote_locations_count_as_effects() {
         let kit = ScanKit { effects: false };
@@ -820,6 +826,7 @@ mod tests {
         (names, refused, save_refused)
     }
 
+    // [req:SK-SFTW-047] [req:SK-CYB-005]
     #[tokio::test]
     async fn device_and_write_tools_need_allow_effects() {
         let (names, refused, save_refused) = listed_and_control(false).await;

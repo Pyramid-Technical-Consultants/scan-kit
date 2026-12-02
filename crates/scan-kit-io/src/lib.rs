@@ -1729,6 +1729,7 @@ Spot extent height: 110.592 mm
 Layer delivery: 27/27
 ";
 
+    // [req:SK-SFTW-028]
     #[cfg(unix)]
     #[test]
     fn a_transiently_unreadable_summary_never_seals_and_heals() {
@@ -1781,6 +1782,7 @@ Layer delivery: 27/27
         assert_eq!(row["date"], "09/10/26");
     }
 
+    // [req:SK-SFTW-001] [req:SK-SFTW-018]
     #[test]
     fn sk_req_004_open_library_reuses_fingerprint() {
         let root = workspace("library");
@@ -1889,6 +1891,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-018]
     #[test]
     fn sk_req_005_notes_and_selection_round_trip() {
         let root = workspace("notes");
@@ -1972,6 +1975,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-018]
     #[test]
     fn sk_req_005_migrates_user_version_1() {
         let root = workspace("migrate");
@@ -2039,6 +2043,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-004]
     #[test]
     fn sk_req_006_quoted_csv_projects_two_columns_and_scales_g2() {
         let root = workspace("columns");
@@ -2075,6 +2080,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-001] [req:SK-SFTW-031]
     #[test]
     fn a_nested_session_is_found_and_a_duplicate_is_named() {
         let root = workspace("nested");
@@ -2141,6 +2147,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-003]
     #[test]
     fn a_remote_listing_is_cached_when_the_view_opens() {
         let root = workspace("remote");
@@ -2194,6 +2201,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-CYB-001]
     #[test]
     fn a_remote_open_asks_again_when_the_password_is_missing() {
         let root = workspace("remote-auth");
@@ -2242,6 +2250,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-003]
     #[test]
     fn saved_locations_share_one_session_list_and_exams_stay_separate() {
         let root = workspace("catalog");
@@ -2385,6 +2394,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-003]
     #[test]
     fn an_unreachable_remote_data_dir_can_still_be_forgotten() {
         let root = workspace("forget-remote");
@@ -2402,6 +2412,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-026]
     #[test]
     fn a_missing_data_dir_errors_instead_of_indexing_nothing() {
         let root = workspace("open-dead");
@@ -2448,6 +2459,7 @@ Layer delivery: 27/27
         }
     }
 
+    // [req:SK-SFTW-002] [req:SK-SFTW-019]
     #[test]
     fn a_local_session_moves_to_the_trash() {
         let root = workspace("trash");
@@ -2622,6 +2634,7 @@ Layer delivery: 27/27
         assert!(database_path(&json!({"db_path": null})).is_ok());
     }
 
+    // [req:SK-SFTW-026]
     #[test]
     fn a_missing_library_path_is_an_error_not_an_empty_answer() {
         for tool in ["scan_kit_load_timeslice", "scan_kit_channel_catalog"] {
@@ -2647,6 +2660,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-017] [req:SK-SFTW-044]
     #[test]
     fn parallel_library_index_hydrates_dirs_and_zips_and_reuses_cache() {
         let root = workspace("parallel-index");
@@ -2716,6 +2730,7 @@ Layer delivery: 27/27
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-040]
     #[test]
     fn bdls_register_list_remove_roundtrip() {
         let root = workspace("bdls");

@@ -68,6 +68,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+// [req:SK-SFTW-015]
 it("mounts the shell into the root element", async () => {
   const host = document.createElement("div");
   host.id = "root";

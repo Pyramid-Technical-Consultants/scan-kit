@@ -2842,6 +2842,7 @@ mod tests {
         assert!((slices[1].origin[2] - 12.5).abs() < 1e-3);
     }
 
+    // [req:SK-SFTW-039]
     #[test]
     fn a_prone_image_is_stored_in_patient_axes() {
         let mut bytes = Vec::new();
@@ -2867,6 +2868,7 @@ mod tests {
         assert_eq!(slices[0].values, vec![40.0, 30.0, 20.0, 10.0]);
     }
 
+    // [req:SK-SFTW-039]
     #[test]
     fn feet_first_frame_offsets_step_toward_the_feet() {
         let mut bytes = Vec::new();
@@ -3152,12 +3154,14 @@ mod tests {
         assert!(image_slices(&elems, 1.0).is_err());
     }
 
+    // [req:SK-SFTW-030]
     #[test]
     fn hfs_gantry_zero_is_the_support_matrix() {
         let got = gantry_to_patient(0.0, 0.0, "HFS").unwrap();
         assert_eq!(got, [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0]);
     }
 
+    // [req:SK-SFTW-039]
     #[test]
     fn sitting_support_is_upright() {
         // Seated at zero angles: superior is room-vertical, posterior faces
@@ -3194,6 +3198,7 @@ mod tests {
         iv(bytes, group, element, &body);
     }
 
+    // [req:SK-SFTW-022]
     #[test]
     fn a_nested_study_loads_from_its_root() {
         let root = std::env::temp_dir().join(format!("scan-kit-nested-{}", std::process::id()));
@@ -3454,6 +3459,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-023]
     #[test]
     fn rtdose_round_trips_through_the_reader() {
         let dir = std::env::temp_dir().join(format!("scan-kit-rtdose-{}", std::process::id()));
@@ -3570,6 +3576,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-023]
     #[test]
     fn rtdose_preserves_a_multibyte_patient_id_and_rejects_an_overlong_one() {
         let dir = std::env::temp_dir().join(format!("scan-kit-rtdose-id-{}", std::process::id()));
@@ -3622,6 +3629,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [req:SK-SFTW-023]
     #[test]
     fn rtdose_rejects_a_wrong_sized_dose() {
         let ct = CtVolume {

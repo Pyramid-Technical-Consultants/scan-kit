@@ -1701,6 +1701,7 @@ pub fn write_zip(path: &Path, members: &[(&str, &[u8])]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    // [req:SK-CYB-004]
     #[test]
     fn a_member_with_a_mid_path_traversal_binds_to_nothing() {
         // "sess/../evil/input_map.csv" must not satisfy the single-tree
@@ -1735,6 +1736,7 @@ mod tests {
         assert_eq!(skipped.len(), 1);
     }
 
+    // [req:SK-CYB-004]
     #[test]
     fn an_over_cap_member_errors_instead_of_eating_memory() {
         let payload = vec![b'x'; 16];
@@ -1745,6 +1747,7 @@ mod tests {
         assert!(err.contains("expands past"), "{err}");
     }
 
+    // [req:SK-CYB-004]
     #[test]
     fn a_walk_stops_at_eight_levels() {
         let root = std::env::temp_dir().join(format!(
@@ -1821,6 +1824,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-031]
     #[test]
     fn a_session_library_root_answers_only_its_own_id() {
         // A data dir that is itself a session must not resolve a foreign
@@ -1851,6 +1855,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-028]
     #[test]
     fn try_read_distinguishes_absent_present_and_corrupt() {
         let root = std::env::temp_dir().join(format!(
@@ -1889,6 +1894,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-017]
     #[test]
     fn a_zip_named_session_takes_the_wrapped_session_id() {
         let root = std::env::temp_dir().join(format!(
@@ -1927,6 +1933,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-031]
     #[test]
     fn a_sibling_tree_in_the_archive_is_not_served_as_this_session() {
         let root = std::env::temp_dir().join(format!(

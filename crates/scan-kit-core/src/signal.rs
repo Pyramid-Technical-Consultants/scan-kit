@@ -1129,6 +1129,7 @@ mod tests {
         assert_eq!(delta, Some(80.0));
     }
 
+    // [req:SK-SFTW-012] [req:SK-SFTW-020]
     #[test]
     fn sk_req_035_relative_position_radius_sigma_percent_and_dose_per_mu() {
         let per_mu = dose_per_mu(&[2.0, 1.0], &[1.0, 0.0]);
@@ -1261,6 +1262,7 @@ mod tests {
         );
     }
 
+    // [req:SK-SFTW-006] [req:SK-SFTW-007]
     #[test]
     fn sk_req_030_gamma_dvh_and_resample() {
         let shape = [2usize, 2, 1];
@@ -1298,6 +1300,7 @@ mod tests {
         assert_eq!(out, vec![1.0]);
     }
 
+    // [req:SK-SFTW-005]
     #[test]
     fn sk_req_033_spot_sums_hv_and_coverage() {
         assert_eq!(

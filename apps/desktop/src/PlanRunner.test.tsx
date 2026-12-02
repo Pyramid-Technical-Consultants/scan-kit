@@ -187,6 +187,7 @@ afterEach(() => {
   runnerStatus.waiters.length = 0;
 });
 
+// [req:SK-SFTW-038]
 it("connects with the remembered host and shows the controller state", async () => {
   const host = document.createElement("div");
   document.body.append(host);

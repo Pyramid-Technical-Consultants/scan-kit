@@ -790,6 +790,7 @@ fn value_kind(raw: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    // [req:SK-SFTW-045]
     #[test]
     fn a_form_field_cannot_inject_xml_attribute_names() {
         // The `@name` suffix lands raw in the emitted document — names

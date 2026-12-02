@@ -2011,6 +2011,7 @@ fn trash_path(_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
 
+    // [req:SK-CYB-003]
     #[test]
     fn an_explicit_ftps_990_port_is_kept() {
         // FTPS upgrades to TLS on 21 — a bare :990 must survive parsing instead
@@ -2029,6 +2030,7 @@ mod tests {
         assert!(!super::under_root("ab/c", "a/"));
     }
 
+    // [req:SK-CYB-003]
     #[test]
     fn a_localhost_file_uri_is_not_a_share() {
         let local = file_uri_path("localhost/C:/data");
@@ -2102,6 +2104,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-002]
     #[test]
     fn a_name_matched_zip_wrapping_another_session_is_not_trashed() {
         // sess.zip wrapping other/ belongs to session "other" — trashing
@@ -2142,6 +2145,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-016] [req:SK-CYB-002]
     #[test]
     fn urls_classify_and_drop_the_password() {
         let canonical =
@@ -2263,6 +2267,7 @@ mod tests {
         drop_sessions(lib);
     }
 
+    // [req:SK-SFTW-031]
     #[test]
     fn catalog_keys_resolve_through_their_own_library() {
         let root = std::env::temp_dir().join(format!(
@@ -2300,6 +2305,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-016]
     #[test]
     fn a_url_query_stays_off_the_canonical_but_reaches_the_wire() {
         // A presigned-URL signature is a live credential — it must not land
@@ -2564,6 +2570,7 @@ mod tests {
         );
     }
 
+    // [req:SK-CYB-001]
     #[test]
     fn a_password_matches_the_longest_remote_prefix() {
         // Passwords are keyed by remote spec; a session nested under a

@@ -116,6 +116,7 @@ mod tests {
 
     // The LQ solve gives back the photon dose of equal effect: alpha_x·dx +
     // beta_x·dx² == RBEmax·alpha_x·d + RBEmin²·beta_x·d².
+    // [req:SK-SFTW-024]
     #[test]
     fn rbe_gives_the_photon_dose_of_equal_effect() {
         let beta_x = 0.05;
@@ -138,6 +139,7 @@ mod tests {
         }
     }
 
+    // [req:SK-SFTW-024]
     #[test]
     fn rbe_limits_and_trends() {
         for model in LQ {

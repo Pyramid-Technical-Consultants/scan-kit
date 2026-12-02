@@ -99,6 +99,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+// [req:SK-SFTW-044]
 it("orders every column and keeps nulls last", () => {
   const left = row("a", {
     date_iso: "2020-01-01",

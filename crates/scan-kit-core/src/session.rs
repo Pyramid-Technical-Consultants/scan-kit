@@ -444,6 +444,7 @@ Treatment time: 251.604 seconds
 Configuration name: working_hvtt_new_cal_gates_tuned
 ";
 
+    // [req:SK-SFTW-005]
     #[test]
     fn sk_req_004_termination_summary_parses() {
         let meta = parse_termination_summary_text(SAMPLE);

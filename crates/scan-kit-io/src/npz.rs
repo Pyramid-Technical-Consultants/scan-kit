@@ -528,6 +528,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // [req:SK-CYB-004]
     #[test]
     fn an_overflowing_shape_errors_instead_of_panicking() {
         let npy = Npy {
