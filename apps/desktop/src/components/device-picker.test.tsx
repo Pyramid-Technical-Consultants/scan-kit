@@ -20,7 +20,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function render(onChange = vi.fn()) {
+function render(onChange = vi.fn(), onConnect = vi.fn()) {
   const host = document.createElement("div");
   document.body.append(host);
   act(() => {
@@ -29,11 +29,11 @@ function render(onChange = vi.fn()) {
       <DevicePicker
         value="192.168.100.184"
         onChange={onChange}
-        onConnect={() => undefined}
+        onConnect={onConnect}
       />,
     );
   });
-  return { host, onChange };
+  return { host, onChange, onConnect };
 }
 
 function button(host: HTMLElement, label: string | RegExp) {
@@ -42,11 +42,20 @@ function button(host: HTMLElement, label: string | RegExp) {
   );
 }
 
-it("types a host and connects", () => {
-  const { host } = render();
+it("types a host and connects", async () => {
+  const { host, onChange, onConnect } = render();
   const input = host.querySelector("input");
   expect(input?.placeholder).toBe("192.168.100.184");
-  expect(button(host, "Connect")).toBeTruthy();
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(input, "192.168.100.9");
+    input?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onChange).toHaveBeenCalledWith("192.168.100.9");
+  await act(async () => {
+    button(host, "Connect")?.click();
+  });
+  expect(onConnect).toHaveBeenCalled();
 });
 
 it("opens the scan panel with a subnet derived from the host", async () => {
@@ -87,4 +96,37 @@ it("scans and picks a discovered device", async () => {
     pick?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   expect(onChange).toHaveBeenCalledWith("192.168.100.184");
+});
+
+it("ignores a scan that resolves after the subnet changed", async () => {
+  let resolve: ((value: { devices: unknown[] }) => void) | null = null;
+  vi.mocked(invoke).mockImplementationOnce(
+    () =>
+      new Promise((pending) => {
+        resolve = pending;
+      }),
+  );
+  const { host } = render();
+  await act(async () => {
+    host
+      .querySelector("button[aria-expanded]")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => {
+    button(host, "Scan")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  // Edit the subnet while the first scan is still in flight.
+  const subnet = [...host.querySelectorAll("input")].find(
+    (el) => el.value === "192.168.100.0/24",
+  );
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(subnet, "10.0.0.0/24");
+    subnet?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  // The old subnet's hits arrive — they must not be listed under the new range.
+  await act(async () => {
+    resolve?.({ devices: [{ host: "10.0.0.7", version: "3.2.1" }] });
+  });
+  expect(host.textContent).not.toContain("10.0.0.7");
 });

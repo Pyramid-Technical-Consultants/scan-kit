@@ -103,6 +103,19 @@ struct Uniforms {
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+fn grid_spacing() -> vec3<f32> {
+    let sx = max(u.dose5.w, 0.000001);
+    // pad holds Y and Z. A zero pad is the older cubic grid.
+    let sy = select(sx, u.pad.x, u.pad.x > 0.0);
+    let sz = select(sx, u.pad.y, u.pad.y > 0.0);
+    return vec3<f32>(sx, sy, sz);
+}
+
+fn march_step() -> f32 {
+    let s = grid_spacing();
+    return min(s.x, min(s.y, s.z));
+}
 @group(1) @binding(0) var mark_tex: texture_2d<f32>;
 @group(1) @binding(1) var mark_samp: sampler;
 @group(2) @binding(0) var dose_vol: texture_3d<f32>;
@@ -130,7 +143,9 @@ fn px_to_clip(px: vec2<f32>) -> vec4<f32> {
 
 fn shade(rgb: vec3<f32>, alpha: f32, coverage: f32) -> vec4<f32> {
     let a = alpha * coverage;
-    if (a < 0.004) {
+    // a < 0.004 is false for NaN — write the gate NaN-safe so a crafted
+    // mark can't push NaN premultiplied into the target.
+    if (!(a >= 0.004)) {
         discard;
     }
     return vec4<f32>(rgb * a, a);
@@ -596,8 +611,7 @@ fn dose_fragment(uv: vec2<f32>, coverage: f32, plot_h: f32) -> vec4<f32> {
         vy = film.x * lattice.y - 0.5;
         vz = (1.0 - film.y) * lattice.z - 0.5;
     }
-    let voxel = max(u.dose5.w, 0.000001);
-    let p = u.dose4.xyz + (vec3<f32>(vx, vy, vz) + vec3<f32>(0.5)) * voxel;
+    let p = u.dose4.xyz + (vec3<f32>(vx, vy, vz) + vec3<f32>(0.5)) * grid_spacing();
     raw = vol_sample(p);
     if (u.dose6.w > 0.5) {
         var cx = film.x * u.dose1.x - 0.5;
@@ -625,13 +639,16 @@ const VIEW_DEPTH_MM: f32 = 8.0;
 const DOSE_FLOOR: f32 = 0.02;
 
 fn vol_at(ix: i32, iy: i32, iz: i32) -> f32 {
-    return textureLoad(dose_vol, vec3<i32>(ix + 2, iy + 2, iz + 2), 0).r;
+    // Cells inside a dilated boundary brick can tap past the lattice — the
+    // brick grid rounds dims up to a multiple of 8, so clamp every texel.
+    let dims = vec3<i32>(textureDimensions(dose_vol));
+    let t = clamp(vec3<i32>(ix + 2, iy + 2, iz + 2), vec3<i32>(0), dims - vec3<i32>(1));
+    return textureLoad(dose_vol, t, 0).r;
 }
 
 fn vol_hw(p: vec3<f32>) -> f32 {
     let dims = vec3<f32>(textureDimensions(dose_vol));
-    let voxel = max(u.dose5.w, 0.000001);
-    let cell = (p - u.dose4.xyz) / voxel;
+    let cell = (p - u.dose4.xyz) / grid_spacing();
     let uv = (cell + vec3<f32>(2.0)) / dims;
     return textureSampleLevel(dose_vol, dose_samp, uv, 0.0).r;
 }
@@ -653,8 +670,7 @@ fn vol_cubic(q: vec3<f32>) -> f32 {
 }
 
 fn vol_sample(p: vec3<f32>) -> f32 {
-    let voxel = max(u.dose5.w, 0.000001);
-    let q = (p - u.dose4.xyz) / voxel - 0.5;
+    let q = (p - u.dose4.xyz) / grid_spacing() - 0.5;
     let sampling = u32(u.dose3.y + 0.5);
     if (sampling == 0u) {
         // Python nearest is floor(cell). q is cell - 0.5.
@@ -682,17 +698,19 @@ fn axis_step(cell: f32, dir_mm: f32, voxel: f32, best: f32) -> f32 {
     let brick = floor(cell / 8.0) * 8.0;
     var bound = brick;
     if (dir_i > 0.0) { bound = brick + 8.0; }
+    // step >= 0 inside a brick — the nearest face IS the constraint, and
+    // skipping a ~0 distance hops the very face being crossed (the CPU
+    // march at dose/ray.rs carries this same comment).
     let step = (bound - cell) / dir_i;
-    if (step > 0.0001) { return min(best, step); }
-    return best;
+    return min(best, step);
 }
 
-fn steps_to_leave(cell: vec3<f32>, dir: vec3<f32>, voxel: f32) -> i32 {
+fn steps_to_leave(cell: vec3<f32>, dir: vec3<f32>, spacing: vec3<f32>, step: f32) -> i32 {
     var delta = 1e30;
-    delta = axis_step(cell.x, dir.x, voxel, delta);
-    delta = axis_step(cell.y, dir.y, voxel, delta);
-    delta = axis_step(cell.z, dir.z, voxel, delta);
-    let steps = ceil(delta / voxel);
+    delta = axis_step(cell.x, dir.x, spacing.x, delta);
+    delta = axis_step(cell.y, dir.y, spacing.y, delta);
+    delta = axis_step(cell.z, dir.z, spacing.z, delta);
+    let steps = ceil(delta / step);
     if (steps < 1.0 || steps > 1e8) { return 1; }
     return i32(steps);
 }
@@ -877,17 +895,22 @@ fn edge_px(cam: RayCam, a: vec3<f32>, b: vec3<f32>) -> vec2<f32> {
     var db = project_delta(cam, b);
     var pa = a;
     var pb = b;
-    if (da.z < 0.001 && db.z < 0.001) {
-        return vec2<f32>(0.0, 0.0);
-    }
-    if (da.z < 0.001) {
-        let u = (0.001 - da.z) / (db.z - da.z);
-        pa = mix(a, b, u);
-        da = project_delta(cam, pa);
-    } else if (db.z < 0.001) {
-        let u = (0.001 - db.z) / (da.z - db.z);
-        pb = mix(b, a, u);
-        db = project_delta(cam, pb);
+    // The near-plane clip only exists for the perspective divide — ortho
+    // projection is depth-independent, so the clip would hide edges that
+    // still project.
+    if (cam.lens.z <= 0.5) {
+        if (da.z < 0.001 && db.z < 0.001) {
+            return vec2<f32>(0.0, 0.0);
+        }
+        if (da.z < 0.001) {
+            let u = (0.001 - da.z) / (db.z - da.z);
+            pa = mix(a, b, u);
+            da = project_delta(cam, pa);
+        } else if (db.z < 0.001) {
+            let u = (0.001 - db.z) / (da.z - db.z);
+            pb = mix(b, a, u);
+            db = project_delta(cam, pb);
+        }
     }
     let ab = db.xy - da.xy;
     let len2 = max(dot(ab, ab), 0.0001);
@@ -987,7 +1010,7 @@ fn hang_ticks(best: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f32>
     }
     let k0 = ceil(lo / 10.0 - 0.000001);
     let k1 = floor(hi / 10.0 + 0.000001);
-    let every = label_every(max(k1 - k0 + 1.0, 0.0));
+    let every = label_every(min(max(k1 - k0 + 1.0, 0.0), 96.0));
     var k = k0;
     var n = 0;
     loop {
@@ -1078,9 +1101,10 @@ fn over_guides(color: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f3
 }
 
 fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
-    let voxel = max(u.dose5.w, 0.000001);
+    let spacing = grid_spacing();
+    let voxel = march_step();
     let dims = max(u.dose6.xyz, vec3<f32>(1.0));
-    let extent = dims * voxel;
+    let extent = dims * spacing;
     let origin = u.dose4.xyz;
     let gantry = u.dose3.w;
     var box_o = origin;
@@ -1130,13 +1154,15 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
     let reach = distance + length(box_e);
     let shell = max(6.0, 1.5 * world_per_pixel(reach, fy, plot_h));
     let wide = clip_box(eye, dir, box_o - vec3<f32>(shell), bmax + vec3<f32>(shell));
-    if (wide.z < 0.5 || wide.y < 0.0) { return zero_color(); }
+    // A ray with nothing to show is transparent on the CPU path - the panel
+    // background must show through here too, not the ramp's zero color.
+    if (wide.z < 0.5 || wide.y < 0.0) { return vec4<f32>(0.0); }
     let clip = clip_box(eye, dir, box_o, bmax);
     let t0 = max(clip.x, 0.0);
     let t1 = clip.y;
     let dist = t1 - t0;
     if (clip.z < 0.5 || dist < 0.001) {
-        return over_guides(zero_color(), cam, origin, extent, wide.y);
+        return over_guides(vec4<f32>(0.0), cam, origin, extent, wide.y);
     }
     let nstep = i32(clamp(ceil(dist / voxel), 1.0, 1024.0));
     let entry = eye + dir * t0;
@@ -1163,10 +1189,13 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
             q = to_lattice(p, origin, extent);
             step_dir = lattice_direction(dir);
         }
-        let cell = (q - origin) / voxel;
+        let cell = (q - origin) / spacing;
         let occupancy = brick_of(cell);
-        if (occupancy <= 0.0 || (mode == 1u && occupancy <= peak)) {
-            i = i + steps_to_leave(cell, step_dir, voxel);
+        // Cubic reconstruction overshoots the stored voxel max - the CPU
+        // march refuses the peak shortcut for it, so must the GPU.
+        if (occupancy <= 0.0
+            || (mode == 1u && u32(u.dose3.y + 0.5) != 2u && occupancy <= peak)) {
+            i = i + steps_to_leave(cell, step_dir, spacing, voxel);
         } else {
             let dose = vol_sample(q);
             let t_here = t0 + voxel * (f32(i) + 0.5);
@@ -1202,7 +1231,7 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
         hit_t = wpos / wsum;
     }
     let opacity = clamp(u.dose2.w, 0.0, 1.0);
-    var color = zero_color();
+    var color = vec4<f32>(0.0);
     if (mode == 2u) {
         let covered = 1.0 - trans;
         if (covered >= 0.02) {
@@ -1304,7 +1333,8 @@ pub(crate) struct PointRec {
     pub radius: f32,
     pub color: [f32; 4],
     pub id: u32,
-    /// Sample time. NaN is drawn in every playhead window.
+    /// Sample time. Timed series drop non-finite samples at build; untimed
+    /// points ship `NaN` and are only read when a run flags `timed`.
     pub time: f32,
 }
 
@@ -1425,7 +1455,9 @@ pub(crate) struct Marks {
     pub lines: Vec<LineRec>,
     pub points: Vec<PointRec>,
     pub quads: Vec<QuadRec>,
-    pub heatmaps: Vec<Vec<u8>>,
+    // Pixel buffers are shareable — a Decoded clone per dose cell copies
+    // the Arc, and the ramp repaint copy-on-writes through make_mut.
+    pub heatmaps: Vec<Arc<Vec<u8>>>,
     pub heatmap_size: Vec<(u32, u32)>,
     pub panels: Vec<PanelBatch>,
 }
@@ -1499,7 +1531,7 @@ pub(crate) const MAX_SIDE: u32 = 8192;
 struct VolumeDraw {
     group: wgpu::BindGroup,
     origin: [f32; 3],
-    voxel: f32,
+    spacing: [f32; 3],
     line_scale: f32,
     shape: [f32; 3],
 }
@@ -1514,6 +1546,9 @@ pub struct Plot {
     side: u32,
     /// Gap under the pointer while a divider is dragged. Cleared when the button lifts.
     split_grab: Option<SplitGrab>,
+    pan_panel: Option<usize>,
+    /// Gap hit-test already ran for the current drag.
+    split_probed: bool,
     /// Uploaded dose grid. Paging and orbit sample it; they do not replace it.
     dose: Option<crate::dose::DoseGrid>,
     /// Atlas heatmap that holds the dose slices and the ramp row.
@@ -1532,6 +1567,11 @@ pub struct Plot {
     pan: [f32; 3],
     /// Float dose and dilated bricks for the 3D march. Absent until the first draw.
     volume_draw: Option<VolumeDraw>,
+    // Dose-plane guide ranges captured after a spliced line buffer is whole.
+    pending_guides: Vec<(usize, usize, usize)>,
+    // A deterministic volume-upload failure message — retrying allocates the
+    // same too-large textures every frame.
+    volume_failed: Option<String>,
     turns: Vec<u8>,
     /// Field outlines in slice millimetres. Drawn on the film, so they track the picture.
     guides: Vec<Vec<LineRec>>,
@@ -1632,6 +1672,8 @@ impl Plot {
             row_splits,
             side,
             split_grab: None,
+            pan_panel: None,
+            split_probed: false,
             dose: None,
             dose_atlas: None,
             ramp_dirty: false,
@@ -1643,6 +1685,8 @@ impl Plot {
             persp_fov: scan_kit_core::FOV_Y,
             pan: [0.0; 3],
             volume_draw: None,
+            pending_guides: Vec::new(),
+            volume_failed: None,
             turns: vec![0; panel_count],
             guides: vec![Vec::new(); panel_count],
             integral: vec![false; panel_count],
@@ -1703,6 +1747,10 @@ impl Plot {
     }
 
     pub(crate) fn attach_parts(&mut self, parts: DoseParts) {
+        // Uploaded marks/index tables describe the pre-attach buffers.
+        self.gpu = None;
+        self.kept_heats = None;
+        self.kept_line_buf = None;
         let DoseParts {
             grid,
             atlas: pixels,
@@ -1718,12 +1766,18 @@ impl Plot {
             if dose_plane(&title).is_some_and(|plane| plane < 3) {
                 let start = self.marks.panels[index].line_start as usize;
                 let count = self.marks.panels[index].line_count as usize;
-                self.guides[index] = self
-                    .marks
-                    .lines
-                    .get(start..start + count)
-                    .map(<[LineRec]>::to_vec)
-                    .unwrap_or_default();
+                if self.reuse_lines {
+                    // marks.lines holds only the decoded suffix — the batch
+                    // indices address the full buffer the splice restores.
+                    self.pending_guides.push((index, start, count));
+                } else {
+                    self.guides[index] = self
+                        .marks
+                        .lines
+                        .get(start..start + count)
+                        .map(<[LineRec]>::to_vec)
+                        .unwrap_or_default();
+                }
                 self.marks.panels[index].line_count = 0;
                 self.marks.panels[index].line_runs.clear();
             }
@@ -1741,6 +1795,7 @@ impl Plot {
             }
             if profile_kind(&title).is_some() {
                 self.marks.panels[index].line_count = 0;
+                self.marks.panels[index].line_runs.clear();
             }
         }
         self.azimuth = opening_azimuth(grid.gantry);
@@ -1748,6 +1803,7 @@ impl Plot {
         self.dose_atlas = Some(atlas);
         self.ramp_dirty = false;
         self.volume_draw = None;
+        self.volume_failed = None;
         self.atlas_stamp = self.atlas_stamp.wrapping_add(1);
         self.heat_revision = self.heat_revision.wrapping_add(1);
         if let Some(encoded) = self.encoded.as_mut() {
@@ -1761,7 +1817,7 @@ impl Plot {
 #[derive(Clone)]
 pub(crate) struct DoseParts {
     grid: crate::dose::DoseGrid,
-    atlas: Vec<u8>,
+    atlas: Arc<Vec<u8>>,
     atlas_size: (u32, u32),
 }
 
@@ -1769,13 +1825,14 @@ pub(crate) fn dose_parts(
     mark: scan_kit_core::VolumeMark,
     scan: Option<scan_kit_core::VolumeScan>,
 ) -> Option<DoseParts> {
+    let spacing = mark.axes();
     let mut grid = crate::dose::grid_from(
         mark.values,
         mark.ct,
         mark.labels,
         mark.shape,
         mark.origin,
-        mark.voxel,
+        spacing,
         mark.ramp,
         mark.lo,
         mark.hi,
@@ -1803,7 +1860,7 @@ pub(crate) fn dose_parts(
     let (atlas, cols, rows) = crate::dose::atlas_bytes(&grid);
     Some(DoseParts {
         grid,
-        atlas,
+        atlas: Arc::new(atlas),
         atlas_size: (cols, rows),
     })
 }
@@ -1825,7 +1882,7 @@ impl Plot {
         }
         scan_kit_core::view_ray_scale(
             &grid.volume,
-            &grid.bricks,
+            grid.bricks.as_slice(),
             grid.brick_shape,
             self.azimuth,
             self.elevation,
@@ -1835,6 +1892,7 @@ impl Plot {
             self.fov,
             self.pan,
             grid.gantry,
+            grid.peak_at,
         )
     }
 
@@ -1853,8 +1911,8 @@ impl Plot {
         let (origin, march_voxel, axis_line) = self
             .volume_draw
             .as_ref()
-            .map(|draw| (draw.origin, draw.voxel, draw.line_scale))
-            .unwrap_or((grid.volume.origin, grid.volume.voxel, grid.line_scale));
+            .map(|draw| (draw.origin, draw.spacing[0], draw.line_scale))
+            .unwrap_or((grid.volume.origin, grid.volume.spacing[0], grid.line_scale));
         let march_shape = self.volume_draw.as_ref().map(|draw| draw.shape).unwrap_or([
             grid.volume.shape[0] as f32,
             grid.volume.shape[1] as f32,
@@ -1865,16 +1923,25 @@ impl Plot {
         let (second, third, integral, atlas_slice, ct_on) = if plane == 3 {
             (self.azimuth, self.elevation, 0.0, 0.0, 0.0)
         } else {
-            let (full, full_n, atlas_n, shown) = match plane {
-                1 => (self.cursor[1], grid.volume.shape[1], ny, march_shape[1]),
-                2 => (self.cursor[0], grid.volume.shape[0], nx, march_shape[0]),
-                _ => (self.cursor[2], grid.volume.shape[2], nz, march_shape[2]),
+            let (full, full_n, atlas_n, shown, axis) = match plane {
+                1 => (self.cursor[1], grid.volume.shape[1], ny, march_shape[1], 1),
+                2 => (self.cursor[0], grid.volume.shape[0], nx, march_shape[0], 0),
+                _ => (self.cursor[2], grid.volume.shape[2], nz, march_shape[2], 2),
             };
             let shown_n = shown.round().max(0.0) as usize;
             let lattice = if shown_n == full_n || shown_n == 0 {
                 full as f32
             } else {
-                (full as f32 * shown_n as f32 / full_n.max(1) as f32).floor()
+                // Source voxel lives in pooled cell full/factor. The factor
+                // is the pooled-to-source spacing ratio - div_ceil(shown) is
+                // off by one when it does not divide the source dimension.
+                let spacing = self
+                    .volume_draw
+                    .as_ref()
+                    .map(|draw| draw.spacing)
+                    .unwrap_or(grid.volume.spacing);
+                let factor = (spacing[axis] / grid.volume.spacing[axis]).round().max(1.0) as usize;
+                (full / factor).min(shown_n - 1) as f32
             };
             let atlas_slice = if full_n == atlas_n {
                 full as f32
@@ -1954,7 +2021,7 @@ impl Plot {
             [
                 grid.mode as f32,
                 grid.filter as f32,
-                grid.volume.voxel,
+                grid.volume.spacing[0],
                 if plane == 3 {
                     grid.gantry
                 } else {
@@ -2299,12 +2366,7 @@ impl Plot {
         let Some(grid) = self.dose.as_ref() else {
             return;
         };
-        let voxel = grid.volume.voxel;
-        let lattice = [
-            grid.volume.shape[0] as f32 * voxel,
-            grid.volume.shape[1] as f32 * voxel,
-            grid.volume.shape[2] as f32 * voxel,
-        ];
+        let lattice = grid.volume.extent();
         let extent = scan_kit_core::gantry_extent(lattice, grid.gantry);
         let aspect = cell.plot.w / cell.plot.h.max(1.0);
         let fy = scan_kit_core::film_height(extent, aspect, self.orbit_zoom);
@@ -2342,7 +2404,9 @@ impl Plot {
     /// Draw one panel across the whole canvas. `None` is the grid.
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn set_solo(&mut self, panel: Option<usize>) {
-        self.solo = panel;
+        // An index past the panel count would render nothing — treat it as
+        // no solo rather than a permanently blank canvas.
+        self.solo = panel.filter(|index| *index < self.panels.len());
     }
 
     /// Voxel under the crosshair. Empty when this picture has no dose.
@@ -2382,7 +2446,11 @@ impl Plot {
         if self.dose.is_none() {
             return String::new();
         }
-        let spec: serde_json::Value = serde_json::from_str(spec).unwrap_or(serde_json::Value::Null);
+        // A non-object spec is a caller error — applying auto defaults
+        // would silently reset the user's window/gain settings.
+        let Ok(spec @ serde_json::Value::Object(_)) = serde_json::from_str(spec) else {
+            return String::new();
+        };
         let text = |key: &str| spec.get(key).and_then(|value| value.as_str()).unwrap_or("");
         let level = spec.get("level").and_then(|value| {
             value
@@ -2390,9 +2458,18 @@ impl Plot {
                 .and_then(|text| text.parse().ok())
                 .or_else(|| value.as_f64().map(|number| number as f32))
         });
-        let auto = match spec.get("auto").and_then(|value| value.as_str()) {
-            None | Some("") => true,
-            Some(text) => matches!(text, "on" | "On" | "true" | "1"),
+        // Accept the natural JSON bool too — `{"auto": false}` is not a str,
+        // so it used to fall into the default-on arm and invert the request.
+        let auto = match spec.get("auto") {
+            None => true,
+            Some(value) => value
+                .as_bool()
+                .or_else(|| {
+                    value
+                        .as_str()
+                        .map(|text| text.is_empty() || matches!(text, "on" | "On" | "true" | "1"))
+                })
+                .unwrap_or(true),
         };
         let percent = matches!(text("error"), "percent" | "Percent");
         let (base_lo, base_hi, gamma, difference, ramp_now, opacity_now, unit_now) = {
@@ -2432,7 +2509,7 @@ impl Plot {
             if ramp_changed || opacity_changed {
                 let size = self.marks.heatmap_size.get(index).copied();
                 if let (Some((cols, rows)), Some(pixels)) =
-                    (size, self.marks.heatmaps.get_mut(index))
+                    (size, self.marks.heatmaps.get_mut(index).map(Arc::make_mut))
                 {
                     if ramp_changed && !session {
                         crate::dose::paint_ramp_row(pixels, cols, rows, ramp, wash.opacity);
@@ -2497,10 +2574,10 @@ impl Plot {
                     carried_cursor(
                         previous.cursor,
                         before.volume.origin,
-                        before.volume.voxel,
+                        before.volume.spacing,
                         before.volume.shape,
                         after.volume.origin,
-                        after.volume.voxel,
+                        after.volume.spacing,
                         after.volume.shape,
                     )
                 } else {
@@ -2527,14 +2604,31 @@ impl Plot {
                 self.persp_fov = previous.persp_fov;
                 self.pan = previous.pan;
             }
-            if previous.turns.len() == self.panels.len() {
-                self.turns.clone_from(&previous.turns);
-            }
-            if previous.integral.len() == self.panels.len() {
-                self.integral.clone_from(&previous.integral);
-            }
-            if previous.profile_integral.len() == self.panels.len() {
-                self.profile_integral.clone_from(&previous.profile_integral);
+            for index in 0..self.panels.len().min(previous.panels.len()) {
+                // These flags only make sense for the same view kind — a
+                // rotated Axial displaced by 3D must not hand its turn to
+                // whatever lands in the slot.
+                if dose_plane(&previous.panels[index].title)
+                    != dose_plane(&self.panels[index].title)
+                {
+                    continue;
+                }
+                if let (Some(at), Some(was)) =
+                    (previous.turns.get(index), self.turns.get_mut(index))
+                {
+                    *was = *at;
+                }
+                if let (Some(at), Some(was)) =
+                    (previous.integral.get(index), self.integral.get_mut(index))
+                {
+                    *was = *at;
+                }
+                if let (Some(at), Some(was)) = (
+                    previous.profile_integral.get(index),
+                    self.profile_integral.get_mut(index),
+                ) {
+                    *was = *at;
+                }
             }
             if previous.profile_window.len() == self.panels.len()
                 && previous.home.len() == self.home.len()
@@ -2556,7 +2650,10 @@ impl Plot {
         for index in 0..count {
             let panel = &self.panels[index];
             let previous_panel = &previous.panels[index];
-            if panel.x_label != previous_panel.x_label || panel.y_label != previous_panel.y_label {
+            if panel.x_label != previous_panel.x_label
+                || panel.y_label != previous_panel.y_label
+                || dose_plane(&panel.title) != dose_plane(&previous_panel.title)
+            {
                 continue;
             }
             // A fit the user has not touched tracks the new data, so a session
@@ -2643,7 +2740,15 @@ impl Plot {
                 else {
                     continue;
                 };
-                let shown = window_points(points, window);
+                let timed = batch
+                    .point_runs
+                    .iter()
+                    .any(|run| run.source && run.start == cloud.start && run.timed);
+                let shown = if timed {
+                    window_points(points, window)
+                } else {
+                    points
+                };
                 let (xs, ys) = samples_of(shown);
                 match cloud.style {
                     CloudStyle::Density => {
@@ -2658,6 +2763,7 @@ impl Plot {
                             cloud.y0,
                             cloud.y1,
                             cloud.cols.max(1) as usize,
+                            cloud.rows.max(1) as usize,
                         );
                         let pixels = heatmap_bytes(
                             &counts,
@@ -2668,7 +2774,12 @@ impl Plot {
                             cloud.lo,
                             cloud.hi,
                         );
-                        heat_writes.push((index as usize, pixels));
+                        // heatmap_bytes returns empty for a degenerate
+                        // window — storing it would break the
+                        // len == cols*rows*4 invariant fill_quad_cpu indexes.
+                        if !pixels.is_empty() {
+                            heat_writes.push((index as usize, pixels));
+                        }
                     }
                     CloudStyle::Contour => {
                         let drawn = contour_in_frame(
@@ -2704,9 +2815,9 @@ impl Plot {
                 .marks
                 .heatmaps
                 .get(index)
-                .is_some_and(|have| have != &pixels)
+                .is_some_and(|have| have.as_slice() != pixels.as_slice())
             {
-                self.marks.heatmaps[index] = pixels;
+                self.marks.heatmaps[index] = Arc::new(pixels);
                 changed = true;
             }
         }
@@ -2723,8 +2834,8 @@ impl Plot {
         // column keep their own axes.
         self.panels
             .get(index)
-            .is_some_and(|panel| panel.x_label.is_empty())
-            && index + (self.side as usize) < self.panels.len()
+            .is_some_and(|panel| panel.x_label.is_empty() && dose_plane(&panel.title).is_none())
+            && index.saturating_add(self.side as usize) < self.panels.len()
     }
 
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
@@ -2819,9 +2930,22 @@ impl Plot {
         self.apply(width, height, input);
         let (width, height) = self.size;
         let rgba = match crate::native_gpu() {
-            Ok(gpu) => self
-                .paint_offscreen(gpu, width, height)
-                .map_err(|err| err.to_string())?,
+            Ok(gpu) => match self.paint_offscreen(gpu, width, height) {
+                Ok(rgba) => rgba,
+                // A lost device stays cached in the OnceLock and would Err
+                // every later render — degrade to the CPU picture instead.
+                Err(err) => {
+                    // The fallback is silent per frame — log once so a
+                    // persistent GPU failure is still diagnosable.
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("native GPU paint failed, using the CPU picture: {err}");
+                    }
+                    let layout = self.layout(width, height);
+                    self.paint_cpu(width, height, &layout)
+                }
+            },
             Err(_) => {
                 let layout = self.layout(width, height);
                 self.paint_cpu(width, height, &layout)
@@ -2878,31 +3002,33 @@ impl Plot {
         let batch = &self.marks.panels[cell.panel];
         let hit = |id: u32| id.checked_sub(1);
         let runs = if batch.point_runs.is_empty() {
-            vec![(batch.point_start, batch.point_count)]
+            vec![(batch.point_start, batch.point_count, false)]
         } else {
             batch
                 .point_runs
                 .iter()
                 .filter(|run| !run.source)
-                .map(|run| (run.start, run.count))
+                .map(|run| (run.start, run.count, run.timed))
                 .collect::<Vec<_>>()
         };
-        for (start, count) in runs.into_iter().rev() {
+        for (start, count, timed) in runs.into_iter().rev() {
             let Some(points) = self
                 .marks
                 .points
-                .get(start as usize..(start + count) as usize)
+                .get(start as usize..start as usize + count as usize)
             else {
                 continue;
             };
             for point in points.iter().rev() {
-                if !point_shown(point.time, self.time_window) {
+                if timed && !point_shown(point.time, self.time_window) {
                     continue;
                 }
                 let center = project(matrix, point.p, w, h);
                 let reach = point.radius.max(1.0) + 0.5;
                 if (center[0] - x).powi(2) + (center[1] - y).powi(2) <= reach * reach {
-                    return hit(point.id);
+                    if let Some(series) = hit(point.id) {
+                        return Some(series);
+                    }
                 }
             }
         }
@@ -2910,13 +3036,18 @@ impl Plot {
             .live
             .iter()
             .rev()
-            .filter(|cloud| cloud.panel == cell.panel)
+            .filter(|cloud| cloud.panel == cell.panel && !cloud.crosshair)
         {
             for line in cloud.lines.iter().rev() {
-                let a = project(matrix, line.a, w, h);
-                let b = project(matrix, line.b, w, h);
+                let mut a = project(matrix, line.a, w, h);
+                let mut b = project(matrix, line.b, w, h);
+                // Hit-test the snapped stroke the renderers draw, not the
+                // unsnapped projection.
+                snap_hairline(&mut a, &mut b);
                 if segment_distance(a, b, [x, y]) <= line.thickness.max(1.0) * 0.5 + 0.5 {
-                    return hit(line.id);
+                    if let Some(series) = hit(line.id) {
+                        return Some(series);
+                    }
                 }
             }
         }
@@ -2927,19 +3058,21 @@ impl Plot {
             &batch.line_runs,
             clip,
         );
+        let line_records = self.marks.lines.len();
         for (start, count) in draws.iter().rev() {
-            let Some(segments) = self
-                .marks
-                .lines
-                .get(*start as usize..(*start + *count) as usize)
-            else {
-                continue;
-            };
-            for line in segments.iter().rev() {
-                let a = project(matrix, line.a, w, h);
-                let b = project(matrix, line.b, w, h);
+            // An unadopted reuse_lines payload can claim more records than the
+            // suffix buffer holds — clamp like the GPU pass does, don't drop
+            // the painted tail.
+            let start = (*start as usize).min(line_records);
+            let end = start.saturating_add(*count as usize).min(line_records);
+            for line in self.marks.lines[start..end].iter().rev() {
+                let mut a = project(matrix, line.a, w, h);
+                let mut b = project(matrix, line.b, w, h);
+                snap_hairline(&mut a, &mut b);
                 if segment_distance(a, b, [x, y]) <= line.thickness.max(1.0) * 0.5 + 0.5 {
-                    return hit(line.id);
+                    if let Some(series) = hit(line.id) {
+                        return Some(series);
+                    }
                 }
             }
         }
@@ -2948,7 +3081,7 @@ impl Plot {
             let p1 = project(matrix, [quad.b[0], quad.b[1], 0.0], w, h);
             if let Some(c) = quad.c {
                 let p2 = project(matrix, [c[0], c[1], 0.0], w, h);
-                return point_in_triangle([x, y], p0, p1, p2);
+                return owns_pixel_px([x, y], p0, p1, p2);
             }
             x >= p0[0].min(p1[0])
                 && x <= p0[0].max(p1[0])
@@ -2959,20 +3092,29 @@ impl Plot {
             .live
             .iter()
             .rev()
-            .filter(|cloud| cloud.panel == cell.panel)
+            .filter(|cloud| cloud.panel == cell.panel && !cloud.crosshair)
         {
             if let Some(quad) = cloud.quads.iter().rev().find(|quad| covers(quad)) {
-                return hit(quad.id);
+                if let Some(series) = hit(quad.id) {
+                    return Some(series);
+                }
             }
         }
         for (index, _) in batch.heats.iter().rev() {
-            let quad = &self.marks.quads[*index as usize];
+            let Some(quad) = self.marks.quads.get(*index as usize) else {
+                continue;
+            };
             if covers(quad) {
-                return hit(quad.id);
+                if let Some(series) = hit(quad.id) {
+                    return Some(series);
+                }
             }
         }
-        let quads = &self.marks.quads
-            [batch.quad_start as usize..(batch.quad_start + batch.quad_count) as usize];
+        // Same stale-batch clamp as the line path — a reuse payload can
+        // carry quad ranges past the suffix buffer.
+        let qstart = (batch.quad_start as usize).min(self.marks.quads.len());
+        let qend = batch.quad_start as usize + batch.quad_count as usize;
+        let quads = &self.marks.quads[qstart..qend.min(self.marks.quads.len())];
         quads
             .iter()
             .rev()
@@ -2981,8 +3123,19 @@ impl Plot {
     }
 
     fn apply_pointer(&mut self, width: u32, height: u32, input: &PlotInput) {
+        // NaN/inf deltas poison orbit, pan, and split state permanently.
+        if !(input.x.is_finite()
+            && input.y.is_finite()
+            && input.dx.is_finite()
+            && input.dy.is_finite()
+            && input.wheel.is_finite())
+        {
+            return;
+        }
         if !input.drag {
             self.split_grab = None;
+            self.pan_panel = None;
+            self.split_probed = false;
         }
         if !input.drag && input.wheel == 0.0 {
             return;
@@ -2994,17 +3147,27 @@ impl Plot {
             return;
         }
         let layout = self.layout(width, height);
-        let Some(index) = hit_cell(&layout, input.x, input.y) else {
-            return;
-        };
-        let panel = layout[index].panel;
-        let plot = layout[index].plot;
+        let hit = hit_cell(&layout, input.x, input.y);
         if input.drag {
-            if let Some(camera) = self.cameras.get_mut(panel) {
-                camera.pan_pixels(input.dx, input.dy, plot);
+            // The panel a drag pans is captured where the drag starts —
+            // re-hit-testing per motion drops deltas in the gutter and
+            // hijacks the neighbor once the pointer crosses into it.
+            let panel = self
+                .pan_panel
+                .or_else(|| hit.map(|index| layout[index].panel));
+            if let Some(panel) = panel {
+                self.pan_panel = Some(panel);
+                if let Some(cell) = layout.iter().find(|cell| cell.panel == panel) {
+                    if let Some(camera) = self.cameras.get_mut(panel) {
+                        camera.pan_pixels(input.dx, input.dy, cell.plot);
+                    }
+                }
             }
         }
         if input.wheel != 0.0 {
+            let Some(index) = hit else { return };
+            let panel = layout[index].panel;
+            let plot = layout[index].plot;
             if let Some(camera) = self.cameras.get_mut(panel) {
                 let factor = (-input.wheel * 0.0015).exp();
                 camera.zoom_at_pixel(input.x, input.y, plot, width as f32, height as f32, factor);
@@ -3114,6 +3277,12 @@ impl Plot {
         if self.solo.is_some() {
             return false;
         }
+        // hit_split probes the split_rows geometry; a side column switches the
+        // layout to side_column/grid_with_side, which ignores row_splits — the
+        // probes would report grab zones where no split exists.
+        if self.side > 0 {
+            return false;
+        }
         if !row_split_layout(
             self.panels.len(),
             self.columns,
@@ -3125,7 +3294,8 @@ impl Plot {
         if !input.drag {
             return false;
         }
-        if self.split_grab.is_none() {
+        if self.split_grab.is_none() && !self.split_probed {
+            self.split_probed = true;
             self.split_grab = hit_split(
                 self.panels.len(),
                 width,
@@ -3240,13 +3410,25 @@ impl Plot {
                 };
                 // `chrome` is a band the shell reserved inside one shared canvas.
                 let top = top.max(self.chrome);
-                let mut plot = snap_plot(PlotRect {
-                    x: cell.x + left,
-                    y: cell.y + top,
-                    w: (cell.w - left - right).max(8.0),
-                    h: (cell.h - top - bottom).max(8.0),
-                });
-                if plane.is_some_and(|plane| plane < 3) {
+                let mut plot = if cell.w - left - right <= 0.0 || cell.h - top - bottom <= 0.0 {
+                    // A cell with no room inside its chrome has no plot — a
+                    // forced 8 px rect would smear this panel into the
+                    // neighbor's gutter.
+                    PlotRect {
+                        x: cell.x,
+                        y: cell.y,
+                        w: 0.0,
+                        h: 0.0,
+                    }
+                } else {
+                    snap_plot(PlotRect {
+                        x: cell.x + left,
+                        y: cell.y + top,
+                        w: (cell.w - left - right).max(8.0),
+                        h: (cell.h - top - bottom).max(8.0),
+                    })
+                };
+                if plot.w > 0.0 && plane.is_some_and(|plane| plane < 3) {
                     let turns = self.turns.get(index).copied().unwrap_or(0);
                     let fitted = fit_domain(camera, &plot, turns);
                     let wider = axis_name_width(&panel.y_label) + y_tick_width(&fitted) + 8.0;
@@ -3301,10 +3483,18 @@ impl Plot {
             width as f32,
             height as f32,
         );
+        // Same contract as fill_quad_cpu: NaN-projected quads discard, and
+        // a degenerate quad produces no GPU fragments.
+        if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let left = p0[0].min(p1[0]);
         let right = p0[0].max(p1[0]);
         let top = p0[1].min(p1[1]);
         let bottom = p0[1].max(p1[1]);
+        if right == left || bottom == top {
+            return;
+        }
         let span_x = (right - left).max(1.0);
         let span_y = (bottom - top).max(1.0);
         let aspect = span_x / span_y;
@@ -3322,12 +3512,33 @@ impl Plot {
             center: self.pan,
         };
         let prepared = crate::dose::prepare_plane(grid, &view);
-        for y in top.floor() as i32..=bottom.ceil() as i32 {
-            for x in left.floor() as i32..=right.ceil() as i32 {
-                let u = ((x as f32 - left) / span_x).clamp(0.0, 1.0);
-                let v = ((y as f32 - top) / span_y).clamp(0.0, 1.0);
-                let color = crate::dose::shade_uv(grid, &view, prepared.as_ref(), [u, v]);
-                blend(frame, width, height, x, y, color, Some(cell.plot));
+        let limits = crate::dose::integral_limits(grid, view.plane);
+        let (x_lo, y_lo, x_hi, y_hi) = clip_pixels(cell.plot, width, height);
+        for y in (top.floor() as i64).max(y_lo)..=(bottom.ceil() as i64).min(y_hi) {
+            for x in (left.floor() as i64).max(x_lo)..=(right.ceil() as i64).min(x_hi) {
+                // fs_quad: grown-quad uv + edge feather.
+                let outside = (left - (x as f32 + 0.5))
+                    .max((x as f32 + 0.5) - right)
+                    .max((top - (y as f32 + 0.5)).max((y as f32 + 0.5) - bottom));
+                let coverage = (0.5 - outside).clamp(0.0, 1.0);
+                // NaN coverage must not reach blend — a NaN alpha erases.
+                if coverage <= 0.0 || coverage.is_nan() {
+                    continue;
+                }
+                let u = ((x as f32 + 0.5 - left + 1.0) / (span_x + 2.0)).clamp(0.0, 1.0);
+                let v = ((y as f32 + 0.5 - top + 1.0) / (span_y + 2.0)).clamp(0.0, 1.0);
+                let mut color =
+                    crate::dose::shade_uv(grid, &view, prepared.as_ref(), limits, [u, v]);
+                color[3] *= coverage;
+                blend(
+                    frame,
+                    width,
+                    height,
+                    x as i32,
+                    y as i32,
+                    color,
+                    Some(cell.plot),
+                );
             }
         }
     }
@@ -3368,9 +3579,10 @@ impl Plot {
                     );
                 }
             }
-            let solid: Vec<QuadRec> = self.marks.quads
-                [batch.quad_start as usize..(batch.quad_start + batch.quad_count) as usize]
-                .to_vec();
+            let qstart = (batch.quad_start as usize).min(self.marks.quads.len());
+            let qend =
+                (batch.quad_start as usize + batch.quad_count as usize).min(self.marks.quads.len());
+            let solid: Vec<QuadRec> = self.marks.quads[qstart..qend].to_vec();
             let heated: Vec<QuadRec> = batch
                 .heats
                 .iter()
@@ -3409,14 +3621,10 @@ impl Plot {
                 }
             }
             for (start, count) in &line_draws[cell.panel] {
-                let Some(segments) = self
-                    .marks
-                    .lines
-                    .get(*start as usize..(*start + *count) as usize)
-                else {
-                    continue;
-                };
-                for line in segments {
+                let line_records = self.marks.lines.len();
+                let start = (*start as usize).min(line_records);
+                let end = start.saturating_add(*count as usize).min(line_records);
+                for line in &self.marks.lines[start..end] {
                     stroke_cpu(&mut frame, width, height, &matrix, line, cell.plot);
                 }
             }
@@ -3426,25 +3634,30 @@ impl Plot {
                 }
             }
             let runs = if batch.point_runs.is_empty() {
-                vec![(batch.point_start, batch.point_count)]
+                vec![(batch.point_start, batch.point_count, false)]
             } else {
                 batch
                     .point_runs
                     .iter()
                     .filter(|run| !run.source)
-                    .map(|run| (run.start, run.count))
+                    .map(|run| (run.start, run.count, run.timed))
                     .collect::<Vec<_>>()
             };
-            for (start, count) in runs {
+            for (start, count, timed) in runs {
+                // Match visible_draws — a stale range clamps to the records
+                // that exist rather than dropping the run.
+                let total = self.marks.points.len() as u32;
+                let start = start.min(total);
+                let count = count.min(total - start);
                 let Some(points) = self
                     .marks
                     .points
-                    .get(start as usize..(start + count) as usize)
+                    .get(start as usize..start as usize + count as usize)
                 else {
                     continue;
                 };
                 for point in points {
-                    if !point_shown(point.time, self.time_window) {
+                    if timed && !point_shown(point.time, self.time_window) {
                         continue;
                     }
                     let px = project(matrix, point.p, width as f32, height as f32);
@@ -3466,12 +3679,20 @@ impl Plot {
             let mut glyphs = if cell_plane(self, cell) == Some(3) {
                 Vec::new()
             } else {
+                let panel = &self.panels[cell.panel];
+                let slice = cell_plane(self, cell).map(|_| {
+                    (
+                        [panel.xmin, panel.xmax, panel.ymin, panel.ymax],
+                        self.turns.get(cell.panel).copied().unwrap_or(0),
+                    )
+                });
                 labels_for(
-                    &self.panels[cell.panel],
+                    panel,
                     &camera,
                     cell,
                     self.foreground,
                     self.names_the_panel(),
+                    slice,
                 )
             };
             glyphs.extend(dose_chrome(self, cell));
@@ -3603,12 +3824,20 @@ impl Plot {
                 let mut glyphs = if cell_plane(self, cell) == Some(3) {
                     Vec::new()
                 } else {
+                    let panel = &self.panels[cell.panel];
+                    let slice = cell_plane(self, cell).map(|_| {
+                        (
+                            [panel.xmin, panel.xmax, panel.ymin, panel.ymax],
+                            self.turns.get(cell.panel).copied().unwrap_or(0),
+                        )
+                    });
                     labels_for(
-                        &self.panels[cell.panel],
+                        panel,
                         &self.view_camera(cell.panel, &cell.plot),
                         cell,
                         self.foreground,
                         self.names_the_panel(),
+                        slice,
                     )
                 };
                 glyphs.extend(dose_chrome(self, cell));
@@ -3652,6 +3881,12 @@ impl Plot {
                 width as f32,
                 height as f32,
             );
+            let spacing = self
+                .volume_draw
+                .as_ref()
+                .map(|draw| draw.spacing)
+                .or_else(|| self.dose.as_ref().map(|grid| grid.volume.spacing))
+                .unwrap_or([1.0; 3]);
             let bytes = encode_uniform(
                 matrix,
                 width as f32,
@@ -3661,6 +3896,7 @@ impl Plot {
                     cell.plot.w / cell.plot.h.max(1.0),
                     scales[index],
                 ),
+                [spacing[1], spacing[2]],
             );
             gpu.queue
                 .write_buffer(uniform, (index * 256) as u64, &bytes);
@@ -3678,6 +3914,7 @@ impl Plot {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             // WebGL2 has no base instance, so each range binds a slice and starts at 0.
             let mut frame_cursor = 0u64;
@@ -3711,19 +3948,24 @@ impl Plot {
                     pass.set_vertex_buffer(0, buffer.slice(quad_at * QUAD_STRIDE..));
                     pass.draw(0..6, 0..ground as u32);
                 }
-                if batch.quad_count > 0 {
+                // A stale batch can carry quad ranges past the suffix buffer —
+                // clamp like the line draws instead of tripping vertex-range
+                // validation (an uncaptured error, a panic on native).
+                let quad_records = marks.quads.size() / QUAD_STRIDE;
+                let batch_start = u64::from(batch.quad_start).min(quad_records);
+                let batch_count = u64::from(batch.quad_count).min(quad_records - batch_start);
+                if batch_count > 0 {
                     pass.set_bind_group(1, &gpu.white_group, &[]);
-                    pass.set_vertex_buffer(
-                        0,
-                        marks
-                            .quads
-                            .slice(u64::from(batch.quad_start) * QUAD_STRIDE..),
-                    );
-                    pass.draw(0..6, 0..batch.quad_count);
+                    pass.set_vertex_buffer(0, marks.quads.slice(batch_start * QUAD_STRIDE..));
+                    pass.draw(0..6, 0..batch_count as u32);
                 }
                 for (start, texture) in &batch.heats {
+                    let start = u64::from(*start);
+                    if start >= quad_records {
+                        continue;
+                    }
                     pass.set_bind_group(1, &marks.heats[*texture].group, &[]);
-                    pass.set_vertex_buffer(0, marks.quads.slice(u64::from(*start) * QUAD_STRIDE..));
+                    pass.set_vertex_buffer(0, marks.quads.slice(start * QUAD_STRIDE..));
                     pass.draw(0..6, 0..1);
                 }
                 let rest = quad_count.saturating_sub(ground);
@@ -3734,9 +3976,15 @@ impl Plot {
                 }
                 pass.set_pipeline(&gpu.line_pipeline);
                 pass.set_bind_group(0, &self.uniform_groups[index], &[offset]);
+                // An unadopted reuse_lines payload carries ranges past the
+                // suffix buffer — clamp instead of tripping vertex-range
+                // validation (an uncaptured error, a panic on native).
+                let line_records = marks.lines.size() / LINE_STRIDE;
                 for (start, count) in &line_draws[cell.panel] {
-                    pass.set_vertex_buffer(0, marks.lines.slice(u64::from(*start) * LINE_STRIDE..));
-                    pass.draw(0..6, 0..*count);
+                    let start = u64::from(*start).min(line_records);
+                    let count = u64::from(*count).min(line_records - start);
+                    pass.set_vertex_buffer(0, marks.lines.slice(start * LINE_STRIDE..));
+                    pass.draw(0..6, 0..count as u32);
                 }
                 let (line_at, line_count) = cloud_line_span[cell.panel];
                 if let (true, Some(buffer)) = (line_count > 0, self.cloud_lines.as_ref()) {
@@ -3823,7 +4071,11 @@ impl Plot {
     /// Keep heatmap textures when the pixels did not change.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn keep_heatmaps(&mut self, mut previous: Plot) {
-        if previous.marks.heatmaps != self.marks.heatmaps {
+        if previous.marks.heatmaps != self.marks.heatmaps
+            || previous.marks.heatmap_size != self.marks.heatmap_size
+            || previous.heat_revision != previous.heat_uploaded
+            || previous.ramp_dirty
+        {
             return;
         }
         if let Some(gpu) = previous.gpu.take() {
@@ -3882,7 +4134,15 @@ impl Plot {
             self.splice_cached_lines(previous);
             return Ok(());
         }
-        if let Some(bytes) = stitched_line_bytes(previous, offset as usize, &suffix) {
+        let stitched = stitched_line_bytes(previous, offset as usize, &suffix).or_else(|| {
+            // The previous adopt may have emptied encoded.lines into
+            // kept_line_buf before its first render — the spliced records
+            // still hold the prefix.
+            let mut bytes = encode_lines(&previous.marks.lines[..prefix]);
+            bytes.extend_from_slice(&suffix);
+            Some(bytes)
+        });
+        if let Some(bytes) = stitched {
             if let Some(encoded) = self.encoded.as_mut() {
                 encoded.lines = bytes;
             }
@@ -3900,6 +4160,19 @@ impl Plot {
         lines.truncate(prefix);
         lines.extend(suffix);
         self.marks.lines = lines;
+        if self.dose.is_some() && !self.pending_guides.is_empty() {
+            for (index, start, count) in std::mem::take(&mut self.pending_guides) {
+                if let Some(guides) = self.guides.get_mut(index) {
+                    *guides = self
+                        .marks
+                        .lines
+                        .get(start..start + count)
+                        .map(<[LineRec]>::to_vec)
+                        .unwrap_or_default();
+                }
+            }
+            self.refresh_dose_overlay();
+        }
     }
 
     fn flush_ramp(&mut self, queue: &wgpu::Queue) {
@@ -3950,7 +4223,8 @@ impl Plot {
                 .iter()
                 .zip(&self.marks.heatmap_size)
                 .map(|(pixels, (cols, rows))| {
-                    let texture = upload_rgba(&gpu.device, &gpu.queue, pixels, *cols, *rows)?;
+                    let texture =
+                        upload_rgba(&gpu.device, &gpu.queue, pixels.as_slice(), *cols, *rows)?;
                     let group =
                         textured_group(&gpu.device, &gpu.textured_layout, &texture, &gpu.sampler);
                     Ok(HeatGpu { group, texture })
@@ -3984,23 +4258,61 @@ impl Plot {
     }
 
     fn ensure_volume(&mut self, gpu: &PlotGpu) -> Result<(), GpuError> {
+        if let Some(message) = &self.volume_failed {
+            return Err(GpuError::Message(message.clone()));
+        }
+        let result = self.ensure_volume_inner(gpu);
+        if let Err(GpuError::Message(message)) = &result {
+            self.volume_failed = Some(message.clone());
+        }
+        result
+    }
+
+    fn ensure_volume_inner(&mut self, gpu: &PlotGpu) -> Result<(), GpuError> {
         if self.volume_draw.is_some() || self.dose.is_none() {
             return Ok(());
         }
-        let limit = gpu.device.limits().max_texture_dimension_3d.max(1);
+        // upload_dose_f16 adds a 4-texel border on every axis — the limit
+        // applies to the texture, not the grid.
+        let limit = gpu
+            .device
+            .limits()
+            .max_texture_dimension_3d
+            .saturating_sub(4)
+            .max(1);
         let grid = self.dose.as_ref().unwrap();
-        let max_axis = grid.volume.shape.iter().copied().max().unwrap_or(1) as u32;
-        let (dose_tex, brick_tex, origin, voxel, line_scale, shape) = if max_axis <= limit {
+        // integral_planes is quadratic in the ORIGINAL shape (the pooled
+        // downsample below doesn't shrink it) — check the 2D limit before
+        // allocating the 3D textures, or a too-wide grid retries the whole
+        // upload every frame.
+        {
+            let [nx, ny, nz] = grid.volume.shape;
+            let limit = gpu.device.limits().max_texture_dimension_2d as usize;
+            if nx.max(ny) > limit || ny + nz + nz > limit {
+                return Err(GpuError::Message(
+                    "the integral plane layout exceeds the 2D texture limit".into(),
+                ));
+            }
+        }
+        let max_axis = grid.volume.shape.iter().copied().max().unwrap_or(1);
+        let (dose_tex, brick_tex, origin, spacing, line_scale, shape) = if max_axis
+            <= limit as usize
+        {
             let lattice = grid
                 .lattice_f16
                 .get_or_init(|| f16_lattice(&grid.volume.values, grid.volume.shape));
             let dose_tex = upload_dose_f16(&gpu.device, &gpu.queue, lattice, grid.volume.shape)?;
-            let brick_tex = upload_r32_3d(&gpu.device, &gpu.queue, &grid.bricks, grid.brick_shape)?;
+            let brick_tex = upload_r32_3d(
+                &gpu.device,
+                &gpu.queue,
+                grid.bricks.as_slice(),
+                grid.brick_shape,
+            )?;
             (
                 dose_tex,
                 brick_tex,
                 grid.volume.origin,
-                grid.volume.voxel,
+                grid.volume.spacing,
                 grid.line_scale,
                 [
                     grid.volume.shape[0] as f32,
@@ -4022,7 +4334,7 @@ impl Plot {
                 dose_tex,
                 brick_tex,
                 pooled.origin,
-                pooled.voxel,
+                pooled.spacing,
                 scan.line_scale,
                 [
                     pooled.shape[0] as f32,
@@ -4044,7 +4356,7 @@ impl Plot {
         self.volume_draw = Some(VolumeDraw {
             group,
             origin,
-            voxel,
+            spacing,
             line_scale,
             shape,
         });
@@ -4062,7 +4374,7 @@ impl Plot {
             .flat_map(|batch| &batch.clouds)
             .filter_map(|cloud| cloud.heatmap.map(|index| index as usize))
             .collect();
-        let jobs: Vec<(usize, Vec<u8>, u32, u32)> = indices
+        let jobs: Vec<(usize, Arc<Vec<u8>>, u32, u32)> = indices
             .into_iter()
             .filter_map(|index| {
                 let pixels = self.marks.heatmaps.get(index)?.clone();
@@ -4077,7 +4389,7 @@ impl Plot {
             let Some(heat) = gpu.heats.get(index) else {
                 continue;
             };
-            write_rgba(queue, &heat.texture, &pixels, cols, rows);
+            write_rgba(queue, &heat.texture, pixels.as_slice(), cols, rows);
         }
         self.heat_uploaded = self.heat_revision;
     }
@@ -4206,16 +4518,25 @@ impl Plot {
 
 /// Panel frames without their series. The marks carry the series.
 pub(crate) fn header_panels(panels: &[Panel]) -> Vec<Panel> {
+    // serde_json writes NaN/inf as null, which the payload decoder refuses —
+    // a non-finite extent would sink the whole frame.
+    let finite = |value: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    };
     panels
         .iter()
         .map(|panel| Panel {
             title: panel.title.clone(),
             y_label: panel.y_label.clone(),
             x_label: panel.x_label.clone(),
-            xmin: panel.xmin,
-            xmax: panel.xmax,
-            ymin: panel.ymin,
-            ymax: panel.ymax,
+            xmin: finite(panel.xmin),
+            xmax: finite(panel.xmax),
+            ymin: finite(panel.ymin),
+            ymax: finite(panel.ymax),
             series: Vec::new(),
             x_labels: panel.x_labels.clone(),
             equal: panel.equal,
@@ -4223,19 +4544,16 @@ pub(crate) fn header_panels(panels: &[Panel]) -> Vec<Panel> {
         .collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn orient_px(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn is_top_left_px(a: [f32; 2], b: [f32; 2]) -> bool {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     dy > 0.0 || (dy == 0.0 && dx < 0.0)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn same_side_px(w: f32, area: f32, a: [f32; 2], b: [f32; 2]) -> bool {
     if w * area > 0.0 {
         return true;
@@ -4252,7 +4570,6 @@ fn same_side_px(w: f32, area: f32, a: [f32; 2], b: [f32; 2]) -> bool {
 
 /// Screen y grows down. Matches `owns_pixel` in the plot shader: a shared edge
 /// belongs to one triangle, so a transparent fill is not composited twice.
-#[cfg(not(target_arch = "wasm32"))]
 fn owns_pixel_px(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     let area = orient_px(a, b, c);
     if area == 0.0 {
@@ -4261,18 +4578,6 @@ fn owns_pixel_px(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     same_side_px(orient_px(a, b, p), area, a, b)
         && same_side_px(orient_px(b, c, p), area, b, c)
         && same_side_px(orient_px(c, a, p), area, c, a)
-}
-
-fn point_in_triangle(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let sign = |p: [f32; 2], a: [f32; 2], b: [f32; 2]| {
-        (p[0] - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (p[1] - b[1])
-    };
-    let d1 = sign(p, a, b);
-    let d2 = sign(p, b, c);
-    let d3 = sign(p, c, a);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
 }
 
 fn segment_distance(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
@@ -4354,13 +4659,13 @@ impl PlotGpu {
         });
         let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lines"),
-            bind_group_layouts: &[&uniform_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&uniform_layout)],
+            immediate_size: 0,
         });
         let shaded_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shaded"),
-            bind_group_layouts: &[&uniform_layout, &textured_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&textured_layout)],
+            immediate_size: 0,
         });
         let volume_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dose-volume"),
@@ -4405,14 +4710,18 @@ impl PlotGpu {
         });
         let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quads"),
-            bind_group_layouts: &[&uniform_layout, &textured_layout, &volume_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[
+                Some(&uniform_layout),
+                Some(&textured_layout),
+                Some(&volume_layout),
+            ],
+            immediate_size: 0,
         });
         let make = |layout: &wgpu::PipelineLayout,
                     vs: &str,
                     fs: &str,
                     buffer: wgpu::VertexBufferLayout<'_>| {
-            pipeline(&device, &shader, layout, vs, fs, &[buffer], format)
+            pipeline(&device, &shader, layout, vs, fs, &[Some(buffer)], format)
         };
         let line_pipeline = make(&line_layout, "vs_line", "fs_line", line_vertex());
         let point_pipeline = make(&line_layout, "vs_point", "fs_point", point_vertex());
@@ -4471,7 +4780,7 @@ fn pipeline(
     layout: &wgpu::PipelineLayout,
     vs: &str,
     fs: &str,
-    buffers: &[wgpu::VertexBufferLayout<'_>],
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4496,7 +4805,7 @@ fn pipeline(
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -4637,10 +4946,13 @@ fn build_marks_inner(panels: &[Panel], skip_polylines: bool) -> Marks {
                     };
                     cursor = cursor.saturating_add(added);
                     if added > 0 {
+                        // `start` addresses the full buffer (prefix included),
+                        // so test the source x order instead of the records.
+                        let monotonic = xs.windows(2).all(|pair| pair[0] <= pair[1]);
                         line_runs.push(LineRun {
                             start,
                             count: added,
-                            monotonic: true,
+                            monotonic,
                         });
                     }
                 }
@@ -4762,7 +5074,7 @@ fn build_marks_inner(panels: &[Panel], skip_polylines: bool) -> Marks {
                         continue;
                     }
                     pending.push((heatmaps.len(), id, 1.0, *color));
-                    heatmaps.push(pixels);
+                    heatmaps.push(Arc::new(pixels));
                     heatmap_size.push((*cols, *rows));
                     last_heat = Some(heatmaps.len() - 1);
                     last_ramp = *ramp;
@@ -4792,7 +5104,7 @@ fn build_marks_inner(panels: &[Panel], skip_polylines: bool) -> Marks {
                     point_runs.push(PointRun {
                         start: before,
                         count,
-                        timed: true,
+                        timed: !times.is_empty(),
                         source: true,
                     });
                     let heatmap = (*style == CloudStyle::Density)
@@ -4923,7 +5235,15 @@ fn follow_span(
             while end + 1 < lines.len() && lines[end + 1].id == id {
                 end += 1;
             }
-            absorb(&lines[start..=end]);
+            // window_range binary-searches on x — only valid when the stroke
+            // is sorted, the same gate the runs path applies via run.monotonic.
+            let monotonic = lines[start..=end]
+                .windows(2)
+                .all(|pair| pair[0].a[0] <= pair[1].a[0])
+                && lines[start..=end].iter().all(|line| line.a[0] <= line.b[0]);
+            if monotonic {
+                absorb(&lines[start..=end]);
+            }
             index = end + 1;
         }
     } else {
@@ -4931,7 +5251,8 @@ fn follow_span(
             if !run.monotonic || run.count == 0 {
                 continue;
             }
-            let Some(series) = lines.get(run.start as usize..(run.start + run.count) as usize)
+            let Some(series) =
+                lines.get(run.start as usize..run.start as usize + run.count as usize)
             else {
                 continue;
             };
@@ -4944,7 +5265,17 @@ fn follow_span(
 /// Half-open segment range of a monotonic stroke whose x overlaps `[lo, hi]`.
 fn window_range(series: &[LineRec], lo: f32, hi: f32) -> (usize, usize) {
     let first = series.partition_point(|line| line.b[0] < lo);
-    let stop = series.partition_point(|line| line.a[0] <= hi);
+    // A duplicated vertex NaNs line.a — and NaN <= hi is false, which
+    // breaks the monotonic predicate partition_point requires. The
+    // duplicate shares its endpoint, so read that instead.
+    let stop = series.partition_point(|line| {
+        let ax = if line.a[0].is_nan() {
+            line.b[0]
+        } else {
+            line.a[0]
+        };
+        ax <= hi
+    });
     (first, stop)
 }
 
@@ -4978,11 +5309,18 @@ pub(crate) struct LineStamp {
 pub(crate) fn line_stamp(panels: &[Panel]) -> LineStamp {
     let mut state = 0x9E37_79B1_85EB_CA87u64;
     let mut prefix = 0u32;
+    // Series ordinals are baked into the reused bytes — every series in
+    // every panel consumes one, so hidden panels and non-polylines still
+    // advance the counter and a scene edit can't donate stale ids.
+    let mut next_id = 1u32;
     for panel in panels {
-        if hides_polylines(panel) {
-            continue;
-        }
+        let hidden = hides_polylines(panel);
         for series in &panel.series {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            if hidden {
+                continue;
+            }
             let Series::Polyline {
                 xs,
                 ys,
@@ -4992,6 +5330,7 @@ pub(crate) fn line_stamp(panels: &[Panel]) -> LineStamp {
             else {
                 continue;
             };
+            state = mix(state, u64::from(id));
             state = mix(state, xs.len() as u64);
             state = mix(state, ys.len() as u64);
             for value in xs.iter().chain(ys) {
@@ -5004,10 +5343,15 @@ pub(crate) fn line_stamp(panels: &[Panel]) -> LineStamp {
             prefix = prefix.saturating_add(polyline_segments(xs, ys));
         }
     }
+    let reusable = prefix > 0 && polylines_are_prefix(panels);
+    // The cached buffer can only splice a shared polyline prefix when the
+    // previous scene was prefix-ordered too - baking the flag into the
+    // token keeps an interleaved buffer (guides before polylines) from
+    // donating its guide records as the "shared" prefix.
     LineStamp {
-        token: state.max(1),
+        token: mix(state, u64::from(reusable)).max(1),
         prefix,
-        reusable: prefix > 0 && polylines_are_prefix(panels),
+        reusable,
     }
 }
 
@@ -5136,8 +5480,13 @@ fn visible_draws(
     runs: &[PointRun],
     window: Option<(f32, f32)>,
 ) -> Vec<(u32, u32)> {
+    // Batches can outlive their mark buffer (an unadopted reuse payload), so
+    // every range is clamped to the records that actually exist.
+    let total = points.len() as u32;
     let mut draws = Vec::new();
     if runs.is_empty() {
+        let start = start.min(total);
+        let count = count.min(total - start);
         if count > 0 {
             draws.push((start, count));
         }
@@ -5148,7 +5497,8 @@ fn visible_draws(
             continue;
         }
         let (offset, shown) = if run.timed {
-            let Some(range) = points.get(run.start as usize..(run.start + run.count) as usize)
+            let Some(range) =
+                points.get(run.start as usize..run.start as usize + run.count as usize)
             else {
                 continue;
             };
@@ -5162,8 +5512,11 @@ fn visible_draws(
         } else {
             (0usize, run.count)
         };
+        // Saturate — a wrapping sum can alias small and pass the clamp.
+        let start = run.start.saturating_add(offset as u32).min(total);
+        let shown = shown.min(total - start);
         if shown > 0 {
-            draws.push((run.start + offset as u32, shown));
+            draws.push((start, shown));
         }
     }
     draws
@@ -5197,7 +5550,8 @@ fn visible_line_draws(
             draws.push((run.start, run.count));
             continue;
         }
-        let Some(series) = lines.get(run.start as usize..(run.start + run.count) as usize) else {
+        let Some(series) = lines.get(run.start as usize..run.start as usize + run.count as usize)
+        else {
             continue;
         };
         let (first, stop) = window_range(series, lo, hi);
@@ -5277,6 +5631,159 @@ fn point_cell(value: f32, origin: f32, span: f32) -> u32 {
     ((t * POINT_CELLS as f32) as u32).min(POINT_CELLS - 1)
 }
 
+/// Polyline and guide strokes, in series order, appended in the line-instance layout.
+pub(crate) fn write_strokes(panels: &[Panel], out: &mut Vec<u8>) {
+    let mut next_id = 1u32;
+    for panel in panels {
+        let hidden = hides_polylines(panel);
+        for series in &panel.series {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            match series {
+                Series::Polyline {
+                    xs,
+                    ys,
+                    color,
+                    thickness,
+                } if !hidden => {
+                    write_polyline(out, xs, ys, *color, *thickness, id);
+                }
+                Series::Guide {
+                    xs,
+                    ys,
+                    color,
+                    thickness,
+                } => {
+                    write_polyline(out, xs, ys, *color, *thickness, id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Same segments as `push_polyline`, in the line-instance layout.
+fn write_polyline(
+    out: &mut Vec<u8>,
+    xs: &[f32],
+    ys: &[f32],
+    color: [f32; 4],
+    thickness: f32,
+    id: u32,
+) -> u32 {
+    let n = xs.len().min(ys.len());
+    let thick = thickness.max(1.0);
+    if n >= 2
+        && xs[..n]
+            .iter()
+            .zip(&ys[..n])
+            .all(|(x, y)| x.is_finite() && y.is_finite())
+    {
+        return write_solid_run(out, &xs[..n], &ys[..n], color, thick, id);
+    }
+    let mut previous: Option<[f32; 2]> = None;
+    let mut added = 0u32;
+    out.reserve(n.saturating_sub(1) * LINE_STRIDE as usize);
+    for (x, y) in xs[..n].iter().zip(&ys[..n]) {
+        if !x.is_finite() || !y.is_finite() {
+            previous = None;
+            continue;
+        }
+        let point = [*x, *y];
+        if let Some(start) = previous {
+            // fill_solid NaN's a duplicated segment — the sparse path must
+            // too or it would paint a dot and pick the invisible mark.
+            let a = if start == point {
+                [f32::NAN, f32::NAN, 0.0]
+            } else {
+                [start[0], start[1], 0.0]
+            };
+            push_line_word(
+                out,
+                &LineRec {
+                    a,
+                    b: [point[0], point[1], 0.0],
+                    color,
+                    thickness: thick,
+                    id,
+                    pattern: LINE_SOLID,
+                    phase: 0.0,
+                },
+            );
+            added = added.saturating_add(1);
+        }
+        previous = Some(point);
+    }
+    added
+}
+
+/// One solid segment per consecutive pair. `xs` and `ys` are finite and the same length.
+fn write_solid_run(
+    out: &mut Vec<u8>,
+    xs: &[f32],
+    ys: &[f32],
+    color: [f32; 4],
+    thickness: f32,
+    id: u32,
+) -> u32 {
+    let count = xs.len() - 1;
+    let stride = LINE_STRIDE as usize;
+    let start = out.len();
+    out.resize(start + count * stride, 0);
+    let dest = &mut out[start..];
+    let workers = stroke_workers(count);
+    if workers == 1 {
+        fill_solid(dest, xs, ys, color, thickness, id);
+        return count as u32;
+    }
+    let chunk = count.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (index, part) in dest.chunks_mut(chunk * stride).enumerate() {
+            let begin = index * chunk;
+            let segs = part.len() / stride;
+            let xs = &xs[begin..begin + segs + 1];
+            let ys = &ys[begin..begin + segs + 1];
+            scope.spawn(move || fill_solid(part, xs, ys, color, thickness, id));
+        }
+    });
+    count as u32
+}
+
+fn stroke_workers(count: usize) -> usize {
+    // Past a handful of writers the bytes are waiting on memory, not the CPU.
+    if count < 50_000 {
+        return 1;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    workers.clamp(1, 8).min(count)
+}
+
+fn fill_solid(part: &mut [u8], xs: &[f32], ys: &[f32], color: [f32; 4], thickness: f32, id: u32) {
+    for (index, word) in part.chunks_mut(LINE_STRIDE as usize).enumerate() {
+        // A duplicated vertex has no direction — NaN out the record so it
+        // is non-drawing and non-picking on every consumer like the GPU.
+        let a = if xs[index] == xs[index + 1] && ys[index] == ys[index + 1] {
+            [f32::NAN, f32::NAN, 0.0]
+        } else {
+            [xs[index], ys[index], 0.0]
+        };
+        store_line(
+            word,
+            &LineRec {
+                a,
+                b: [xs[index + 1], ys[index + 1], 0.0],
+                color,
+                thickness,
+                id,
+                pattern: LINE_SOLID,
+                phase: 0.0,
+            },
+        );
+    }
+}
+
 fn push_polyline(
     lines: &mut Vec<LineRec>,
     xs: &[f32],
@@ -5292,9 +5799,14 @@ fn push_polyline(
             continue;
         }
         let point = [*x, *y, 0.0];
+        // A duplicated vertex still takes a record — write_strokes emits
+        // one per consecutive finite pair, and header.lines counting fewer
+        // than the byte section writes would misalign every section after.
         if let Some(start) = prev {
+            // NaN'd like fill_solid: invisible and unpickable either way.
+            let a = if start == point { [f32::NAN; 3] } else { start };
             lines.push(LineRec {
-                a: start,
+                a,
                 b: point,
                 color,
                 thickness: thickness.max(1.0),
@@ -5329,7 +5841,9 @@ fn heatmap_bytes(
         }
         (lo, hi)
     };
-    if !lo.is_finite() || !hi.is_finite() {
+    // All-non-finite input leaves lo=f32::MAX, hi=f32::MIN — both finite, so
+    // an `lo > hi` check is the only one that catches "no data".
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
         return Vec::new();
     }
     if (hi - lo).abs() < 1.0e-8 {
@@ -5337,7 +5851,9 @@ fn heatmap_bytes(
     }
     let cols_n = cols as usize;
     let rows_n = rows as usize;
-    if cols_n == 0 || rows_n == 0 {
+    // The decoder enforces the same 4096 bound — the build path needs it
+    // too, or cols*rows*4 overflows usize before the allocation even runs.
+    if cols_n == 0 || rows_n == 0 || cols_n > 4096 || rows_n > 4096 {
         return Vec::new();
     }
     let mut pixels = vec![0u8; cols_n * rows_n * 4];
@@ -5986,6 +6502,9 @@ fn paint_color_axis(
     for y in y0..y1 {
         let t = (1.0 - ((y as f32 + 0.5 - scale.bar.y) / scale.bar.h)).clamp(0.0, 1.0);
         let rgb = scan_kit_core::sample(grid.ramp, t);
+        // The GPU bar bakes grid.opacity into the ramp-row alpha — the
+        // CPU fallback must mirror it.
+        let alpha = grid.opacity.clamp(0.0, 1.0);
         for x in x0..x1 {
             blend(
                 frame,
@@ -5993,7 +6512,7 @@ fn paint_color_axis(
                 height,
                 x,
                 y,
-                [rgb[0], rgb[1], rgb[2], 1.0],
+                [rgb[0], rgb[1], rgb[2], alpha],
                 None,
             );
         }
@@ -6094,13 +6613,7 @@ fn dose_ray(plot: &Plot, grid: &crate::dose::DoseGrid, aspect: f32) -> scan_kit_
 }
 
 fn lattice_box(volume: &scan_kit_core::Volume) -> ([f32; 3], [f32; 3]) {
-    let voxel = volume.voxel.max(1e-6);
-    let extent = [
-        volume.shape[0] as f32 * voxel,
-        volume.shape[1] as f32 * voxel,
-        volume.shape[2] as f32 * voxel,
-    ];
-    (volume.origin, extent)
+    (volume.origin, volume.extent())
 }
 
 fn edge_point(axis: usize, mark: f32, origin: [f32; 3], extent: [f32; 3]) -> [f32; 3] {
@@ -6124,26 +6637,44 @@ fn mul3(a: [f32; 3], scale: f32) -> [f32; 3] {
 /// per edge; both ends always carry a number.
 fn axis_ticks(lo: f32, hi: f32) -> Vec<(f32, bool)> {
     const STEP: f32 = 10.0;
-    let k0 = (lo / STEP - 1e-9).ceil() as i32;
-    let k1 = (hi / STEP + 1e-9).floor() as i32;
-    let count = if k1 >= k0 { (k1 - k0 + 1) as usize } else { 0 };
-    let every = [1i32, 2, 5, 10, 20, 50, 100]
+    // Payload-driven extents can be astronomical — the i32 casts saturate and
+    // an unbounded count is an unbounded loop. The WGSL hang_ticks caps at 96;
+    // match it here.
+    const MAX_TICKS: usize = 96;
+    let k0f = (lo / STEP - 1e-9).ceil();
+    let k1f = (hi / STEP + 1e-9).floor();
+    // The i64 casts saturate near ±9e18 — a crafted extent that large would
+    // stamp up to 96 ticks at the same saturated position.
+    if !k0f.is_finite() || !k1f.is_finite() || k0f < -4.0e18 || k1f > 4.0e18 {
+        return vec![(lo, true), (hi, true)];
+    }
+    let k0 = k0f as i64;
+    let k1 = k1f as i64;
+    // One-sided saturation (lo = f32::MIN, hi normal) overflows k1 - k0 + 1 —
+    // saturate the subtraction before the cap, not after.
+    let count = k1
+        .saturating_sub(k0)
+        .saturating_add(1)
+        .clamp(0, MAX_TICKS as i64) as usize;
+    let every = [1i64, 2, 5, 10, 20, 50, 100]
         .into_iter()
         .find(|step| count <= *step as usize * 8)
         .unwrap_or(100);
     let mut ticks = Vec::with_capacity(count + 2);
     for index in 0..count {
-        let k = k0 + index as i32;
-        let gap = (k - k0).min(k1 - k);
+        let k = k0 + index as i64;
+        let gap = (k - k0).min(k1.saturating_sub(k));
         let major = index == 0
             || index + 1 == count
             || (k.rem_euclid(every) == 0 && gap as f32 >= 0.6 * every as f32);
         ticks.push((k as f32 * STEP, major));
     }
-    if ticks.first().is_none_or(|(value, _)| *value - lo > 1e-4) {
+    // Match the WGSL stub threshold — a labeled end tick with no stub
+    // under it is a floating number.
+    if ticks.first().is_none_or(|(value, _)| *value - lo > 0.05) {
         ticks.insert(0, (lo, true));
     }
-    if ticks.last().is_none_or(|(value, _)| hi - *value > 1e-4) {
+    if ticks.last().is_none_or(|(value, _)| hi - *value > 0.05) {
         ticks.push((hi, true));
     }
     ticks
@@ -6432,6 +6963,7 @@ fn labels_for(
     cell: &Cell,
     color: [f32; 4],
     title: bool,
+    slice: Option<([f32; 4], u8)>,
 ) -> Vec<GlyphRec> {
     let mut out = Vec::new();
     let font = atlas();
@@ -6446,10 +6978,60 @@ fn labels_for(
             color,
         );
     }
-    if !panel.y_label.is_empty() {
+    if cell.plot.w <= 0.0 || cell.plot.h <= 0.0 {
+        // Every data-anchored glyph would project onto the same pixel.
+        return out;
+    }
+    // A rotated dose slice shows source-Y on the x edge (and vice versa)
+    // for odd turns; for turns=2 the x edge runs mirrored. Tick the SOURCE
+    // millimetre range and map each value to its display position, or the
+    // numbers and axis names describe the wrong axis.
+    let swapped = slice.is_some_and(|(_, turns)| turns % 2 == 1);
+    let (x_label, y_label) = if swapped {
+        (&panel.y_label, &panel.x_label)
+    } else {
+        (&panel.x_label, &panel.y_label)
+    };
+    let (x_range, y_range) = match slice {
+        Some((b, _)) if swapped => ([b[2], b[3]], [b[0], b[1]]),
+        Some((b, t)) => {
+            // The window is display mm; source_mm un-mirrors it so ticks
+            // cover the same span in source coordinates.
+            let edge =
+                |x: f32, y: f32, axis: usize| crate::dose::source_mm(x, y, b, t).map(|p| p[axis]);
+            let span = |pair: (Option<f32>, Option<f32>), lo: f32, hi: f32| match pair {
+                (Some(a), Some(c)) => [a.min(c), a.max(c)],
+                _ => [lo, hi],
+            };
+            (
+                span(
+                    (edge(camera.xmin, 0.0, 0), edge(camera.xmax, 0.0, 0)),
+                    camera.xmin,
+                    camera.xmax,
+                ),
+                span(
+                    (edge(0.0, camera.ymin, 1), edge(0.0, camera.ymax, 1)),
+                    camera.ymin,
+                    camera.ymax,
+                ),
+            )
+        }
+        None => ([camera.xmin, camera.xmax], [camera.ymin, camera.ymax]),
+    };
+    let x_at = |v: f32| match slice {
+        Some((b, t)) if swapped => crate::dose::display_mm(0.0, v, b, t)[0],
+        Some((b, t)) => crate::dose::display_mm(v, 0.0, b, t)[0],
+        None => v,
+    };
+    let y_at = |v: f32| match slice {
+        Some((b, t)) if swapped => crate::dose::display_mm(v, 0.0, b, t)[1],
+        Some((b, t)) => crate::dose::display_mm(0.0, v, b, t)[1],
+        None => v,
+    };
+    if !y_label.is_empty() {
         push_up_text(
             &mut out,
-            &panel.y_label,
+            y_label,
             [
                 cell.cell.x + axis_name_width(&panel.y_label) * 0.5,
                 cell.plot.y + cell.plot.h * 0.5,
@@ -6457,12 +7039,16 @@ fn labels_for(
             color,
         );
     }
-    for tick in ticks(camera.ymin, camera.ymax) {
+    for tick in ticks(y_range[0], y_range[1]) {
+        let at = y_at(tick);
+        if at < camera.ymin || at > camera.ymax {
+            continue;
+        }
         let label = format_tick(tick);
         push_text(
             &mut out,
             &label,
-            [camera.xmin, tick, 0.0],
+            [camera.xmin, at, 0.0],
             1.0,
             1.0,
             [-4.0, ink_center_shift(&label)],
@@ -6470,11 +7056,15 @@ fn labels_for(
         );
     }
     if panel.x_labels.is_empty() {
-        for tick in ticks(camera.xmin, camera.xmax) {
+        for tick in ticks(x_range[0], x_range[1]) {
+            let at = x_at(tick);
+            if at < camera.xmin || at > camera.xmax {
+                continue;
+            }
             push_text(
                 &mut out,
                 &format_tick(tick),
-                [tick, camera.ymin, 0.0],
+                [at, camera.ymin, 0.0],
                 1.0,
                 0.5,
                 [0.0, 4.0 + font.ascent],
@@ -6503,10 +7093,10 @@ fn labels_for(
             );
         }
     }
-    if !panel.x_label.is_empty() {
+    if !x_label.is_empty() {
         push_text(
             &mut out,
-            &panel.x_label,
+            x_label,
             [
                 cell.plot.x + cell.plot.w * 0.5,
                 x_axis_name_y(&cell.plot),
@@ -6626,14 +7216,14 @@ fn dose_plane(title: &str) -> Option<u8> {
 fn cached_depth_integral(grid: &crate::dose::DoseGrid, y: usize) -> (Vec<f32>, Vec<f32>) {
     let [_, ny, nz] = grid.volume.shape;
     let y = y.min(ny.saturating_sub(1));
-    let voxel = grid.volume.voxel;
-    let face = grid.volume.origin[2] + nz as f32 * voxel;
+    let dz = grid.volume.axis(2);
+    let face = grid.volume.origin[2] + nz as f32 * dz;
     let mut depth = Vec::with_capacity(nz);
     let mut dose = Vec::with_capacity(nz);
     for z in (0..nz).rev() {
-        depth.push(face - (grid.volume.origin[2] + (z as f32 + 0.5) * voxel));
+        depth.push(face - (grid.volume.origin[2] + (z as f32 + 0.5) * dz));
         let sum = grid.integrals[2].get(y + ny * z).copied().unwrap_or(0.0);
-        dose.push(sum * voxel);
+        dose.push(sum * grid.volume.axis(1));
     }
     (depth, dose)
 }
@@ -6646,32 +7236,36 @@ fn cached_lateral_integral(
     let [nx, _, nz] = grid.volume.shape;
     let x = x.min(nx.saturating_sub(1));
     let z = z.min(nz.saturating_sub(1));
-    let voxel = grid.volume.voxel;
-    let x0 = grid.volume.origin[0] + (x as f32 + 0.5) * voxel;
+    let dx = grid.volume.axis(0);
+    let x0 = grid.volume.origin[0] + (x as f32 + 0.5) * dx;
     let mut xs = Vec::with_capacity(nx);
     let mut dose = Vec::with_capacity(nx);
     for column in 0..nx {
-        xs.push(grid.volume.origin[0] + (column as f32 + 0.5) * voxel - x0);
+        xs.push(grid.volume.origin[0] + (column as f32 + 0.5) * dx - x0);
         let sum = grid.integrals[1]
             .get(column + nx * z)
             .copied()
             .unwrap_or(0.0);
-        dose.push(sum * voxel);
+        dose.push(sum * grid.volume.axis(2));
     }
     (xs, dose)
 }
 
 fn integral_profile_axis(grid: &crate::dose::DoseGrid, kind: u8) -> (f32, f32) {
-    let voxel = grid.volume.voxel;
     let mut lo = 0.0f32;
     let mut hi = 0.0f32;
     let mut any = false;
+    let extra = if kind == 1 {
+        grid.volume.axis(2)
+    } else {
+        grid.volume.axis(1)
+    };
     let fold = |values: &[f32], lo: &mut f32, hi: &mut f32, any: &mut bool| {
         for value in values {
             if !value.is_finite() {
                 continue;
             }
-            let shown = value * voxel;
+            let shown = value * extra;
             if *any {
                 *lo = lo.min(shown);
                 *hi = hi.max(shown);
@@ -6732,8 +7326,11 @@ fn profile_quantity(plot: &Plot, panel: usize) -> String {
         .find_map(|item| {
             let label = bare_quantity(&item.y_label);
             let name = label.to_ascii_lowercase();
-            (name.starts_with("gy") || name.starts_with("mu") || name.starts_with("proton"))
-                .then(|| label.to_string())
+            (name.starts_with("gy")
+                || name.starts_with("mu")
+                || name.starts_with("proton")
+                || name.starts_with("gamma"))
+            .then(|| label.to_string())
         })
         .unwrap_or_else(|| "Gy".to_string())
 }
@@ -6807,7 +7404,7 @@ fn session_volume(dose: scan_kit_core::SessionDose) -> Option<Arc<scan_kit_core:
     Some(Arc::new(scan_kit_core::Volume {
         origin: dose.origin,
         shape,
-        voxel: dose.voxel.max(1e-3),
+        spacing: [dose.voxel.max(1e-3); 3],
         values,
     }))
 }
@@ -6817,7 +7414,10 @@ fn fold_cube(volume: &scan_kit_core::Volume, kind: u8, lo: &mut f32, hi: &mut f3
     if nx == 0 || ny == 0 || nz == 0 {
         return;
     }
-    let area = volume.voxel * volume.voxel;
+    // The sum carries (summed-axis spacing) × (fixed-axis spacing):
+    // depth_integral uses dx·dy for Σx lines, lateral dy·dz for Σy.
+    let along_x = volume.axis(0) * volume.axis(1);
+    let along_y = volume.axis(1) * volume.axis(2);
     let mut touch = |sum: f32| {
         if !sum.is_finite() {
             return;
@@ -6840,7 +7440,7 @@ fn fold_cube(volume: &scan_kit_core::Volume, kind: u8, lo: &mut f32, hi: &mut f3
                 for x in 0..nx {
                     sum += volume.get(x, y, z);
                 }
-                touch(sum * area);
+                touch(sum * along_x);
             }
         }
     }
@@ -6851,7 +7451,7 @@ fn fold_cube(volume: &scan_kit_core::Volume, kind: u8, lo: &mut f32, hi: &mut f3
                 for y in 0..ny {
                     sum += volume.get(x, y, z);
                 }
-                touch(sum * area);
+                touch(sum * along_y);
             }
         }
     }
@@ -6905,7 +7505,14 @@ fn profile_lines(
                 volume.index_of(1, mm[1]),
                 volume.index_of(2, mm[2]),
             ],
-            None => cursor,
+            None => {
+                if index != focus {
+                    // An empty session has no profile — falling back to home
+                    // would draw the focused curve in this session's color.
+                    continue;
+                }
+                cursor
+            }
         };
         let color = grid.session_colors.get(index).copied().unwrap_or(fallback);
         let volume = foreign.unwrap_or(home);
@@ -7166,7 +7773,9 @@ fn panel_rects(
     let cols = if columns == 0 {
         (count as f32).sqrt().ceil() as usize
     } else {
-        columns.max(1) as usize
+        // Columns beyond the panel count are meaningless — an unvalidated
+        // header value would size the weight/layout vectors into an abort.
+        (columns.max(1) as usize).min(count.max(1))
     };
     let rows = count.div_ceil(cols);
     let gap = 12.0f32;
@@ -7174,8 +7783,11 @@ fn panel_rects(
     // Extra room on the right so the 1px frame is not cut by the canvas edge.
     let margin_right = 16.0f32;
     let inner_w = width as f32 - margin - margin_right - gap * (cols.saturating_sub(1) as f32);
-    let col_weight = if weights.len() == cols {
-        weights.to_vec()
+    let col_weight: Vec<f32> = if weights.len() == cols {
+        weights
+            .iter()
+            .map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+            .collect()
     } else {
         vec![1.0; cols]
     };
@@ -7192,8 +7804,11 @@ fn panel_rects(
             x += gap;
         }
     }
-    let row_weight = if row_weights.len() == rows {
-        row_weights.to_vec()
+    let row_weight: Vec<f32> = if row_weights.len() == rows {
+        row_weights
+            .iter()
+            .map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+            .collect()
     } else {
         vec![1.0; rows]
     };
@@ -7239,14 +7854,26 @@ fn split_rows(
     let margin = 8.0f32;
     let margin_right = 16.0f32;
     let inner_h = height as f32 - margin * 2.0 - gap * (rows.saturating_sub(1) as f32);
-    let row_sum = row_weights.iter().sum::<f32>().max(1.0e-6);
+    let clean: Vec<f32> = row_weights
+        .iter()
+        .map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+        .collect();
+    let row_sum = clean.iter().sum::<f32>().max(1.0e-6);
     let inner_w = width as f32 - margin - margin_right - gap;
     let mut rects = Vec::with_capacity(count);
     let mut y = margin;
     for row in 0..rows {
-        let cell_h = inner_h * row_weights[row] / row_sum;
-        let left = row_splits[row * 2].max(0.0);
-        let right = row_splits[row * 2 + 1].max(0.0);
+        let cell_h = inner_h * clean[row] / row_sum;
+        let left = if row_splits[row * 2].is_finite() {
+            row_splits[row * 2].max(0.0)
+        } else {
+            0.0
+        };
+        let right = if row_splits[row * 2 + 1].is_finite() {
+            row_splits[row * 2 + 1].max(0.0)
+        } else {
+            0.0
+        };
         let sum = (left + right).max(1.0e-6);
         let left_w = inner_w * left / sum;
         let right_w = inner_w * right / sum;
@@ -7285,7 +7912,18 @@ fn side_column(
     let margin_right = 16.0f32;
     let inner_w = width as f32 - margin - margin_right - gap;
     let col_weight = if weights.len() == 2 {
-        [weights[0], weights[1]]
+        [
+            if weights[0].is_finite() {
+                weights[0].max(0.0)
+            } else {
+                0.0
+            },
+            if weights[1].is_finite() {
+                weights[1].max(0.0)
+            } else {
+                0.0
+            },
+        ]
     } else {
         [1.0, 1.0]
     };
@@ -7324,6 +7962,10 @@ fn grid_with_side(
     let margin_right = 16.0f32;
     let bands = cols + 1;
     let inner_w = width as f32 - margin - margin_right - gap * (bands.saturating_sub(1) as f32);
+    let weights: Vec<f32> = weights
+        .iter()
+        .map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+        .collect();
     let weight_sum = weights.iter().sum::<f32>().max(1.0e-6);
     let mut col_x = Vec::with_capacity(bands);
     let mut col_w = Vec::with_capacity(bands);
@@ -7392,11 +8034,28 @@ fn scissor(plot: PlotRect, width: u32, height: u32) -> (u32, u32, u32, u32) {
     // `snap_plot` makes this an exact pixel range. Truncation is that range.
     let x = (plot.x.max(0.0) as u32).min(width.saturating_sub(1));
     let y = (plot.y.max(0.0) as u32).min(height.saturating_sub(1));
+    if plot.w <= 0.0 || plot.h <= 0.0 {
+        // A dead cell owns no pixels — a forced 1-px scissor still paints
+        // the collapsed mark dot into the neighbor's gutter.
+        return (x, y, 0, 0);
+    }
     let w = (plot.w.max(1.0) as u32).min(width.saturating_sub(x)).max(1);
     let h = (plot.h.max(1.0) as u32)
         .min(height.saturating_sub(y))
         .max(1);
     (x, y, w, h)
+}
+
+/// Inclusive pixel bounds of the scissor, in i64 so clamped loops can't wrap.
+#[cfg(not(target_arch = "wasm32"))]
+fn clip_pixels(plot: PlotRect, width: u32, height: u32) -> (i64, i64, i64, i64) {
+    let (sx, sy, sw, sh) = scissor(plot, width, height);
+    (
+        sx as i64,
+        sy as i64,
+        sx as i64 + sw as i64 - 1,
+        sy as i64 + sh as i64 - 1,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7409,6 +8068,14 @@ fn fill_quad_cpu(
     marks: &Marks,
     plot: PlotRect,
 ) {
+    // The GPU clip discards any primitive a NaN projects from — a NaN
+    // ordinate would cast to 0 and smear or erase across the scissor.
+    if !quad.a.iter().all(|v| v.is_finite())
+        || !quad.b.iter().all(|v| v.is_finite())
+        || quad.c.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+    {
+        return;
+    }
     if let Some(c) = quad.c {
         let p0 = project(
             *matrix,
@@ -7424,14 +8091,23 @@ fn fill_quad_cpu(
         );
         let p2 = project(*matrix, [c[0], c[1], 0.0], width as f32, height as f32);
         let pts = [p0, p1, p2];
-        let min_x = pts.iter().map(|p| p[0]).fold(f32::MAX, f32::min).floor() as i32;
-        let max_x = pts.iter().map(|p| p[0]).fold(f32::MIN, f32::max).ceil() as i32;
-        let min_y = pts.iter().map(|p| p[1]).fold(f32::MAX, f32::min).floor() as i32;
-        let max_y = pts.iter().map(|p| p[1]).fold(f32::MIN, f32::max).ceil() as i32;
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
+        let (x_lo, y_lo, x_hi, y_hi) = clip_pixels(plot, width, height);
+        let min_x = pts.iter().map(|p| p[0]).fold(f32::MAX, f32::min).floor() as i64;
+        let max_x = pts.iter().map(|p| p[0]).fold(f32::MIN, f32::max).ceil() as i64;
+        let min_y = pts.iter().map(|p| p[1]).fold(f32::MAX, f32::min).floor() as i64;
+        let max_y = pts.iter().map(|p| p[1]).fold(f32::MIN, f32::max).ceil() as i64;
+        for y in min_y.max(y_lo)..=max_y.min(y_hi) {
+            for x in min_x.max(x_lo)..=max_x.min(x_hi) {
                 if owns_pixel_px([x as f32 + 0.5, y as f32 + 0.5], pts[0], pts[1], pts[2]) {
-                    blend(frame, width, height, x, y, quad.color, Some(plot));
+                    blend(
+                        frame,
+                        width,
+                        height,
+                        x as i32,
+                        y as i32,
+                        quad.color,
+                        Some(plot),
+                    );
                 }
             }
         }
@@ -7453,27 +8129,38 @@ fn fill_quad_cpu(
     let right = p0[0].max(p1[0]);
     let top = p0[1].min(p1[1]);
     let bottom = p0[1].max(p1[1]);
+    // The GPU pass produces no fragments for a zero-area quad — the CPU
+    // coverage math would still paint a sliver at a pixel center.
+    if right == left || bottom == top {
+        return;
+    }
     let span_x = (right - left).max(1.0);
     let span_y = (bottom - top).max(1.0);
-    for y in top.floor() as i32..=bottom.ceil() as i32 {
-        for x in left.floor() as i32..=right.ceil() as i32 {
-            let color = if let Some(index) = quad.heatmap {
-                let u = ((x as f32 - left) / span_x).clamp(0.0, 0.999);
-                let v = ((y as f32 - top) / span_y).clamp(0.0, 0.999);
+    let (x_lo, y_lo, x_hi, y_hi) = clip_pixels(plot, width, height);
+    for y in (top.floor() as i64).max(y_lo)..=(bottom.ceil() as i64).min(y_hi) {
+        for x in (left.floor() as i64).max(x_lo)..=(right.ceil() as i64).min(x_hi) {
+            let x = x as i32;
+            let y = y as i32;
+            // fs_quad feathers the grown quad's edge the same way.
+            let outside = (left - (x as f32 + 0.5))
+                .max((x as f32 + 0.5) - right)
+                .max((top - (y as f32 + 0.5)).max((y as f32 + 0.5) - bottom));
+            let coverage = (0.5 - outside).clamp(0.0, 1.0);
+            // NaN coverage must not reach blend — a NaN alpha erases.
+            if coverage <= 0.0 || coverage.is_nan() {
+                continue;
+            }
+            let mut color = if let Some(index) = quad.heatmap.filter(|_| quad.heat > 0.5) {
+                // uv interpolates the +1px-grown quad — the same mapping the
+                // shader samples mark_tex with.
+                let u = (x as f32 + 0.5 - left + 1.0) / (span_x + 2.0);
+                let v = (y as f32 + 0.5 - top + 1.0) / (span_y + 2.0);
                 let (cols, rows) = marks.heatmap_size[index];
-                let col = ((u * cols as f32) as u32).min(cols.saturating_sub(1));
-                let row = ((v * rows as f32) as u32).min(rows.saturating_sub(1));
-                let texel = (row * cols + col) as usize * 4;
-                let px = &marks.heatmaps[index];
-                [
-                    px[texel] as f32 / 255.0,
-                    px[texel + 1] as f32 / 255.0,
-                    px[texel + 2] as f32 / 255.0,
-                    px[texel + 3] as f32 / 255.0,
-                ]
+                heat_texel(&marks.heatmaps[index], cols, rows, u, v)
             } else {
                 quad.color
             };
+            color[3] *= coverage;
             blend(frame, width, height, x, y, color, Some(plot));
         }
     }
@@ -7541,30 +8228,55 @@ fn stroke_cpu(
     let mut pb = project(*matrix, line.b, width as f32, height as f32);
     snap_hairline(&mut pa, &mut pb);
     let radius = line.thickness.max(1.0) * 0.5;
-    if line.pattern == LINE_SOLID {
-        let steps = ((pa[0] - pb[0]).abs().max((pa[1] - pb[1]).abs()) as i32).max(1);
-        for step in 0..=steps {
-            let t = step as f32 / steps as f32;
-            disc_cpu(
-                frame,
-                width,
-                height,
-                [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t],
-                radius,
-                line.color,
-                plot,
-            );
-        }
+    // Clip to the padded scissor first — a far-offscreen endpoint saturates
+    // project() to i32::MAX and the clipped segment is all that can paint.
+    let (x_lo, y_lo, x_hi, y_hi) = clip_pixels(plot, width, height);
+    let pad = radius + 2.0;
+    let (bx_lo, by_lo) = (x_lo as f32 - pad, y_lo as f32 - pad);
+    let (bx_hi, by_hi) = (x_hi as f32 + pad, y_hi as f32 + pad);
+    if !pa[0].is_finite() || !pa[1].is_finite() || !pb[0].is_finite() || !pb[1].is_finite() {
         return;
     }
+    let d = [pb[0] - pa[0], pb[1] - pa[1]];
+    let full_len = d[0].hypot(d[1]);
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [
+        (-d[0], pa[0] - bx_lo),
+        (d[0], bx_hi - pa[0]),
+        (-d[1], pa[1] - by_lo),
+        (d[1], by_hi - pa[1]),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return;
+            }
+        }
+    }
+    let a = [pa[0] + d[0] * t0, pa[1] + d[1] * t0];
+    let b = [pa[0] + d[0] * t1, pa[1] + d[1] * t1];
+    pa = a;
+    pb = b;
+    // The pattern is stamped along the unclipped segment — a clipped a-side
+    // still phases dashes/dots from the true start, matching fs_line.
+    let phase = line.phase + t0 * full_len;
     let ab = [pb[0] - pa[0], pb[1] - pa[1]];
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     let len = len2.sqrt().max(0.001);
     let pad = radius + 1.5;
-    let x0 = (pa[0].min(pb[0]) - pad).floor() as i32;
-    let y0 = (pa[1].min(pb[1]) - pad).floor() as i32;
-    let x1 = (pa[0].max(pb[0]) + pad).ceil() as i32;
-    let y1 = (pa[1].max(pb[1]) + pad).ceil() as i32;
+    let x0 = ((pa[0].min(pb[0]) - pad).floor() as i64).max(x_lo);
+    let y0 = ((pa[1].min(pb[1]) - pad).floor() as i64).max(y_lo);
+    let x1 = ((pa[0].max(pb[0]) + pad).ceil() as i64).min(x_hi);
+    let y1 = ((pa[1].max(pb[1]) + pad).ceil() as i64).min(y_hi);
     for y in y0..=y1 {
         for x in x0..=x1 {
             let point = [x as f32 + 0.5, y as f32 + 0.5];
@@ -7575,13 +8287,14 @@ fn stroke_cpu(
             };
             let q = [pa[0] + ab[0] * t, pa[1] + ab[1] * t];
             let dist = (point[0] - q[0]).hypot(point[1] - q[1]);
-            let coverage = pattern_coverage(dist, radius, line.phase + t * len, line.pattern);
-            if coverage <= 0.0 {
+            let coverage = pattern_coverage(dist, radius, phase + t * len, line.pattern);
+            // An inf/NaN phase yields NaN coverage — skip, don't erase.
+            if coverage <= 0.0 || coverage.is_nan() {
                 continue;
             }
             let mut ink = line.color;
             ink[3] *= coverage;
-            blend(frame, width, height, x, y, ink, Some(plot));
+            blend(frame, width, height, x as i32, y as i32, ink, Some(plot));
         }
     }
 }
@@ -7633,6 +8346,43 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Bilinear fetch matching `mark_samp` (Linear + clamp). uv covers the grown
+/// quad; texel space is `uv * dim - 0.5`.
+#[cfg(not(target_arch = "wasm32"))]
+fn heat_texel(px: &[u8], cols: u32, rows: u32, u: f32, v: f32) -> [f32; 4] {
+    let fx = (u * cols as f32 - 0.5).clamp(0.0, cols as f32 - 1.0);
+    let fy = (v * rows as f32 - 0.5).clamp(0.0, rows as f32 - 1.0);
+    let x0 = fx as u32;
+    let y0 = fy as u32;
+    let x1 = (x0 + 1).min(cols.saturating_sub(1));
+    let y1 = (y0 + 1).min(rows.saturating_sub(1));
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    debug_assert_eq!(px.len(), (cols * rows * 4) as usize);
+    let read = |x: u32, y: u32| {
+        let i = (y * cols + x) as usize * 4;
+        [
+            px[i] as f32 / 255.0,
+            px[i + 1] as f32 / 255.0,
+            px[i + 2] as f32 / 255.0,
+            px[i + 3] as f32 / 255.0,
+        ]
+    };
+    let mix4 = |a: [f32; 4], b: [f32; 4], t: f32| {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]
+    };
+    mix4(
+        mix4(read(x0, y0), read(x1, y0), tx),
+        mix4(read(x0, y1), read(x1, y1), tx),
+        ty,
+    )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn disc_cpu(
     frame: &mut [u8],
@@ -7643,11 +8393,31 @@ fn disc_cpu(
     color: [f32; 4],
     plot: PlotRect,
 ) {
-    let r = radius.ceil() as i32 + 1;
-    let cx = center[0].round() as i32;
-    let cy = center[1].round() as i32;
-    for y in cy - r..=cy + r {
-        for x in cx - r..=cx + r {
+    // A NaN center would cast to the origin — the GPU discards the point.
+    if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() {
+        return;
+    }
+    let (x_lo, y_lo, x_hi, y_hi) = clip_pixels(plot, width, height);
+    // A payload radius can exceed i64::MAX — a disc bigger than the canvas
+    // covers it anyway, so clamp before the cast, not after.
+    let r = radius.min(width.max(height) as f32 + 4.0).ceil() as i64 + 1;
+    let cx = center[0].round() as i64;
+    let cy = center[1].round() as i64;
+    // Extreme payload centers saturate the cast — saturate the bounding box
+    // the same way so cx + r can't wrap back inside the clip window.
+    let (y0, y1) = (
+        cy.saturating_sub(r).max(y_lo),
+        cy.saturating_add(r).min(y_hi),
+    );
+    let (x0, x1) = (
+        cx.saturating_sub(r).max(x_lo),
+        cx.saturating_add(r).min(x_hi),
+    );
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    for y in y0..=y1 {
+        for x in x0..=x1 {
             let dx = x as f32 + 0.5 - center[0];
             let dy = y as f32 + 0.5 - center[1];
             let dist = (dx * dx + dy * dy).sqrt();
@@ -7657,13 +8427,18 @@ fn disc_cpu(
             }
             let mut ink = color;
             ink[3] *= coverage;
-            blend(frame, width, height, x, y, ink, Some(plot));
+            blend(frame, width, height, x as i32, y as i32, ink, Some(plot));
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn blit_glyph(frame: &mut [u8], width: u32, height: u32, matrix: &[f32; 16], glyph: &GlyphRec) {
+    // A NaN anchor or uv floors to 0 and stamps the glyph at the corner —
+    // the GPU discards the vertex.
+    if !glyph.anchor.iter().all(|v| v.is_finite()) || !glyph.uv.iter().all(|v| v.is_finite()) {
+        return;
+    }
     let origin = if glyph.anchor[3] > 0.5 {
         project(
             *matrix,
@@ -7674,6 +8449,11 @@ fn blit_glyph(frame: &mut [u8], width: u32, height: u32, matrix: &[f32; 16], gly
     } else {
         [glyph.anchor[0], glyph.anchor[1]]
     };
+    if !origin[0].is_finite() || !origin[1].is_finite() {
+        // NaN as i32 is 0 — an unprojectable anchor would stamp the
+        // glyph's pixels at the frame corner.
+        return;
+    }
     let font = atlas();
     let (sin_t, cos_t) = glyph.anchor[2].sin_cos();
     let turned = glyph.anchor[3] < 0.5 && glyph.anchor[2] > 0.5;
@@ -7684,7 +8464,13 @@ fn blit_glyph(frame: &mut [u8], width: u32, height: u32, matrix: &[f32; 16], gly
     let rows = glyph.size[1] as u32;
     for row in 0..rows {
         for col in 0..columns {
-            let coverage = font.pixels[((v0 + row) * font.size + u0 + col) as usize] as f32 / 255.0;
+            let Some(&coverage) = font
+                .pixels
+                .get((v0 + row) as usize * font.size as usize + (u0 + col) as usize)
+            else {
+                continue;
+            };
+            let coverage = coverage as f32 / 255.0;
             if coverage < 0.004 {
                 continue;
             }
@@ -7740,13 +8526,28 @@ fn blend(
         return;
     }
     let alpha = color[3].clamp(0.0, 1.0);
+    // clamp propagates NaN — a NaN alpha passes the gate below and a NaN
+    // rgb writes 0 into the destination: a crafted mark could erase pixels.
+    if !alpha.is_finite() || alpha < 0.004 {
+        return;
+    }
     let pixel = index * 4;
     for channel in 0..3 {
-        let src = color[channel].clamp(0.0, 1.0) * alpha * 255.0;
+        let rgb = if color[channel].is_finite() {
+            color[channel].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let src = rgb * alpha * 255.0;
         let dst = frame[pixel + channel] as f32;
         frame[pixel + channel] = (src + dst * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
     }
-    frame[pixel + 3] = 255;
+    // Premultiplied-alpha blending keeps the composited alpha — a transparent
+    // background must not turn opaque wherever a mark touched.
+    let dst_a = frame[pixel + 3] as f32 / 255.0;
+    frame[pixel + 3] = ((alpha + dst_a * (1.0 - alpha)) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
 }
 
 // Instance word layouts. Words past the `*_ATTRS` tables (`id`, the heatmap
@@ -7755,19 +8556,44 @@ fn blend(
 pub(crate) fn encode_lines(lines: &[LineRec]) -> Vec<u8> {
     let mut out = Vec::with_capacity(lines.len() * LINE_STRIDE as usize);
     for line in lines {
-        push4(
-            &mut out,
-            [line.a[0], line.a[1], line.a[2], pattern_code(line.pattern)],
-        );
-        push4(&mut out, [line.b[0], line.b[1], line.b[2], line.phase]);
-        push4(&mut out, line.color);
-        push_f32(&mut out, line.thickness);
-        push_u32(&mut out, line.id);
-        push_u32(&mut out, 0);
-        push_u32(&mut out, 0);
+        push_line_word(&mut out, line);
     }
     debug_assert_eq!(out.len(), lines.len() * LINE_STRIDE as usize);
     out
+}
+
+fn push_line_word(out: &mut Vec<u8>, line: &LineRec) {
+    let mut word = [0u8; LINE_STRIDE as usize];
+    store_line(&mut word, line);
+    out.extend_from_slice(&word);
+}
+
+fn store_line(word: &mut [u8], line: &LineRec) {
+    word.fill(0);
+    store_f32(word, 0, line.a[0]);
+    store_f32(word, 1, line.a[1]);
+    store_f32(word, 2, line.a[2]);
+    store_f32(word, 3, pattern_code(line.pattern));
+    store_f32(word, 4, line.b[0]);
+    store_f32(word, 5, line.b[1]);
+    store_f32(word, 6, line.b[2]);
+    store_f32(word, 7, line.phase);
+    store_f32(word, 8, line.color[0]);
+    store_f32(word, 9, line.color[1]);
+    store_f32(word, 10, line.color[2]);
+    store_f32(word, 11, line.color[3]);
+    store_f32(word, 12, line.thickness);
+    store_u32(word, 13, line.id);
+}
+
+fn store_f32(word: &mut [u8], index: usize, value: f32) {
+    let start = index * 4;
+    word[start..start + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn store_u32(word: &mut [u8], index: usize, value: u32) {
+    let start = index * 4;
+    word[start..start + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 pub(crate) fn decode_lines(bytes: &[u8]) -> Vec<LineRec> {
@@ -7780,7 +8606,16 @@ pub(crate) fn decode_lines(bytes: &[u8]) -> Vec<LineRec> {
             color: f32x4_at(chunk, 8),
             thickness: f32_at(chunk, 12),
             id: u32_at(chunk, 13),
-            pattern: f32_at(chunk, 3) as u8,
+            pattern: {
+                let pattern = f32_at(chunk, 3);
+                if pattern < 0.5 {
+                    LINE_SOLID
+                } else if pattern > 1.5 {
+                    LINE_DOT
+                } else {
+                    LINE_DASH
+                }
+            },
             phase: f32_at(chunk, 7),
         })
         .collect()
@@ -7895,6 +8730,7 @@ fn encode_uniform(
     width: f32,
     height: f32,
     dose: [[f32; 4]; 10],
+    spacing_yz: [f32; 2],
 ) -> [u8; UNIFORM_BYTES] {
     let mut out = [0u8; UNIFORM_BYTES];
     for (index, value) in matrix.iter().enumerate() {
@@ -7902,6 +8738,8 @@ fn encode_uniform(
     }
     out[64..68].copy_from_slice(&width.to_le_bytes());
     out[68..72].copy_from_slice(&height.to_le_bytes());
+    out[72..76].copy_from_slice(&spacing_yz[0].to_le_bytes());
+    out[76..80].copy_from_slice(&spacing_yz[1].to_le_bytes());
     for (index, row) in dose.iter().enumerate() {
         for (lane, value) in row.iter().enumerate() {
             let at = 80 + (index * 4 + lane) * 4;
@@ -8044,6 +8882,8 @@ fn upload_buffer(
     buffer
 }
 
+// Grow-only: bytes past the new prefix are stale from prior frames — every
+// draw range must be recomputed and bounded to the bytes just written.
 fn write_grow(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -8208,8 +9048,13 @@ pub(crate) fn f16_lattice(values: &[f32], shape: [usize; 3]) -> Vec<u8> {
     let height = ny + 4;
     let depth = nz + 4;
     let stride = f16_stride(nx);
+    // A zero dim in an unclamped upstream shape must not size this
+    // allocation from the other two dims.
+    if shape.contains(&0) {
+        return Vec::new();
+    }
     let mut padded = vec![0u8; stride * height * depth];
-    if shape[0] > 0 && shape[1] > 0 && shape[2] > 0 {
+    {
         for z in 0..nz {
             for y in 0..ny {
                 let src = nx * (y + ny * z);
@@ -8239,6 +9084,11 @@ fn upload_dose_f16(
     padded: &[u8],
     shape: [usize; 3],
 ) -> Result<wgpu::Texture, GpuError> {
+    if padded.is_empty() {
+        // A zero-dim source yields an empty lattice — the write below would
+        // fail wgpu size validation.
+        return Err(GpuError::Message("empty dose lattice".into()));
+    }
     let nx = shape[0].max(1);
     let ny = shape[1].max(1);
     let nz = shape[2].max(1);
@@ -8330,6 +9180,12 @@ fn upload_r32_2d(
     width: u32,
     height: u32,
 ) -> Result<wgpu::Texture, GpuError> {
+    let limit = device.limits().max_texture_dimension_2d.max(1);
+    if width > limit || height > limit {
+        return Err(GpuError::Message(format!(
+            "integral image {width}x{height} exceeds the 2D texture limit {limit}"
+        )));
+    }
     let width = width.max(1);
     let height = height.max(1);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -8480,7 +9336,7 @@ fn pool_volume(volume: &scan_kit_core::Volume, limit: u32) -> scan_kit_core::Vol
     scan_kit_core::Volume {
         origin: volume.origin,
         shape,
-        voxel: volume.voxel * factor as f32,
+        spacing: volume.spacing.map(|mm| mm * factor as f32),
         values,
     }
 }
@@ -8492,6 +9348,12 @@ fn upload_rgba(
     cols: u32,
     rows: u32,
 ) -> Result<wgpu::Texture, GpuError> {
+    let limit = device.limits().max_texture_dimension_2d.max(1);
+    if cols > limit || rows > limit {
+        return Err(GpuError::Message(format!(
+            "heatmap {cols}x{rows} exceeds the 2D texture limit {limit}"
+        )));
+    }
     let cols = cols.max(1);
     let rows = rows.max(1);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -8623,14 +9485,47 @@ fn read_buffer(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|err| GpuError::Message(err.to_string()))?;
-    receiver
-        .recv()
-        .map_err(|err| GpuError::Message(err.to_string()))?
-        .map_err(|err| GpuError::Message(err.to_string()))?;
-    let mapped = slice.get_mapped_range();
+    // A wedged driver must not hang the frame read forever — poll in slices
+    // and fail past the same bound collect_read uses.
+    let started = std::time::Instant::now();
+    loop {
+        match device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(50)),
+        }) {
+            Ok(_) | Err(wgpu::PollError::Timeout) => {}
+            Err(err) => {
+                // readback may be a persistent stage buffer — unmap aborts the
+                // pending map so a later frame can reuse it.
+                readback.unmap();
+                return Err(GpuError::Message(err.to_string()));
+            }
+        }
+        match receiver.try_recv() {
+            Ok(result) => {
+                result.map_err(|err| GpuError::Message(err.to_string()))?;
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(err) => {
+                readback.unmap();
+                return Err(GpuError::Message(err.to_string()));
+            }
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            readback.unmap();
+            return Err(GpuError::Message("GPU readback timed out".into()));
+        }
+    }
+    // readback is a persistent stage buffer — an error without unmap leaves
+    // it pending-mapped and every later frame fails map_async forever.
+    let mapped = match slice.get_mapped_range() {
+        Ok(mapped) => mapped,
+        Err(err) => {
+            readback.unmap();
+            return Err(GpuError::Message(err.to_string()));
+        }
+    };
     let mut frame = Vec::with_capacity((width * height * 4) as usize);
     for row in 0..height {
         let start = (row * padded) as usize;
@@ -8743,10 +9638,10 @@ fn turntable_axes(azimuth: f32, elevation: f32) -> ([f32; 3], [f32; 3]) {
 fn carried_cursor(
     previous: [usize; 3],
     from_origin: [f32; 3],
-    from_voxel: f32,
+    from_spacing: [f32; 3],
     from_shape: [usize; 3],
     to_origin: [f32; 3],
-    to_voxel: f32,
+    to_spacing: [f32; 3],
     to_shape: [usize; 3],
 ) -> [usize; 3] {
     let mut cursor = [0; 3];
@@ -8756,13 +9651,19 @@ fn carried_cursor(
             continue;
         }
         let last = next - 1;
-        if from_shape[axis] == 0 || from_voxel <= 0.0 || to_voxel <= 0.0 {
+        if from_shape[axis] == 0 || from_spacing[axis] <= 0.0 || to_spacing[axis] <= 0.0 {
             cursor[axis] = previous[axis].min(last);
             continue;
         }
-        let mm = from_origin[axis] + (previous[axis] as f32 + 0.5) * from_voxel;
-        let index = ((mm - to_origin[axis]) / to_voxel - 0.5).round();
-        cursor[axis] = index.clamp(0.0, last as f32) as usize;
+        let mm = from_origin[axis] + (previous[axis] as f32 + 0.5) * from_spacing[axis];
+        let index = ((mm - to_origin[axis]) / to_spacing[axis] - 0.5).round();
+        // NaN payload origins reach here — clamp panics on NaN, so fall back
+        // to the previous cursor like the non-positive spacing arm does.
+        cursor[axis] = if index.is_finite() {
+            index.clamp(0.0, last as f32) as usize
+        } else {
+            previous[axis].min(last)
+        };
     }
     cursor
 }
@@ -8775,7 +9676,74 @@ fn unit(value: [f32; 3]) -> [f32; 3] {
 }
 
 #[cfg(test)]
+mod cursor_tests {
+    use super::carried_cursor;
+
+    #[test]
+    fn a_nan_target_origin_keeps_the_previous_cursor() {
+        // `NaN as usize` is 0 — the carried cursor would snap to the first
+        // slice instead of staying where the user left it.
+        let cursor = carried_cursor(
+            [5, 7, 9],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [10, 10, 10],
+            [f32::NAN, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [10, 10, 10],
+        );
+        assert_eq!(cursor, [5, 7, 9]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fold_cube_uses_the_summed_axis_spacing() {
+        // dx=dy=1, dz=2.5: a Σx line carries dx·dy, a Σy line dy·dz.
+        let volume = scan_kit_core::Volume {
+            origin: [0.0; 3],
+            shape: [4, 2, 3],
+            spacing: [1.0, 1.0, 2.5],
+            values: vec![1.0; 24],
+        };
+        let (mut lo, mut hi, mut any) = (0.0f32, 0.0f32, false);
+        fold_cube(&volume, 0, &mut lo, &mut hi, &mut any);
+        assert!(any && (hi - 4.0).abs() < 0.5, "Σx·dx·dy: {hi}");
+        let (mut lo2, mut hi2, mut any2) = (0.0f32, 0.0f32, false);
+        fold_cube(&volume, 1, &mut lo2, &mut hi2, &mut any2);
+        assert!(any2 && (hi2 - 5.0).abs() < 0.5, "Σy·dy·dz: {hi2}");
+    }
+
+    #[test]
+    fn garbage_row_weights_cannot_break_the_grid() {
+        // Negative and NaN weights used to place cells billions of pixels
+        // off-canvas or NaN the whole stack.
+        for rects in [
+            split_rows(4, 1000, 800, &[-1.0, 1.0], &[0.5; 4]),
+            split_rows(4, 1000, 800, &[f32::NAN, 1.0], &[0.5; 4]),
+            panel_rects(4, 1000, 800, 2, &[1.0, 1.0], &[-1.0, 1.0], &[], 0),
+        ] {
+            assert_eq!(rects.len(), 4);
+            for rect in &rects {
+                assert!(rect.x.is_finite() && rect.y.is_finite());
+                assert!(rect.w >= 0.0 && rect.h >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_weight_column_holds_no_plot() {
+        // The dead column's forced 8 px plot used to paint inside the live
+        // neighbor's axis gutter.
+        let rects = panel_rects(4, 1000, 800, 2, &[0.0, 1.0], &[1.0, 1.0], &[], 0);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].w, 0.0);
+        assert_eq!(rects[2].w, 0.0);
+        assert!(rects[1].w > 0.0);
+    }
+
     use super::*;
 
     #[test]
@@ -8808,10 +9776,10 @@ mod tests {
         let cursor = carried_cursor(
             [4, 2, 10],
             [0.0, 0.0, -40.0],
-            2.0,
+            [2.0, 2.0, 2.0],
             [8, 4, 20],
             [0.0, 0.0, -40.0],
-            1.0,
+            [1.0, 1.0, 1.0],
             [16, 8, 40],
         );
         assert_eq!(cursor, [9, 5, 21]);
@@ -8819,10 +9787,10 @@ mod tests {
             carried_cursor(
                 [3, 1, 4],
                 [0.0, 0.0, -8.0],
-                1.0,
+                [1.0, 1.0, 1.0],
                 [8, 4, 16],
                 [0.0, 0.0, -8.0],
-                1.0,
+                [1.0, 1.0, 1.0],
                 [8, 4, 16],
             ),
             [3, 1, 4]
@@ -8831,10 +9799,10 @@ mod tests {
             carried_cursor(
                 [100, 0, 0],
                 [0.0; 3],
-                1.0,
+                [1.0, 1.0, 1.0],
                 [120, 4, 4],
                 [0.0; 3],
-                1.0,
+                [1.0, 1.0, 1.0],
                 [8, 4, 4],
             )[0],
             7
@@ -8911,6 +9879,91 @@ mod tests {
             "top {top_gap} bottom {bottom_gap}"
         );
         assert!(layout[0].cell.h > layout[4].cell.h);
+    }
+
+    #[test]
+    fn window_range_spans_a_duplicated_vertex() {
+        let line = |a: f32, b: f32| LineRec {
+            a: [a, 0.0, 0.0],
+            b: [b, 0.0, 0.0],
+            color: [0.0; 4],
+            thickness: 1.0,
+            id: 0,
+            pattern: LINE_SOLID,
+            phase: 0.0,
+        };
+        // xs = [0, 1, 1, 2]: the duplicate segment's `a` NaNs out — but the
+        // valid 1→2 segment must survive the window binary search.
+        let series = [line(0.0, 1.0), line(f32::NAN, 1.0), line(1.0, 2.0)];
+        assert_eq!(window_range(&series, 0.0, 2.0), (0, 3));
+    }
+
+    #[test]
+    fn header_panels_clamp_non_finite_extents() {
+        // serde_json writes NaN/inf as null, which the payload decoder
+        // refuses — one degenerate panel would sink the whole frame.
+        let scene = line_scene();
+        let mut panel = scene.panels[0].clone();
+        panel.xmin = f32::NAN;
+        panel.xmax = f32::INFINITY;
+        let headers = header_panels(&[panel]);
+        assert_eq!(headers[0].xmin, 0.0);
+        assert_eq!(headers[0].xmax, 0.0);
+    }
+
+    #[test]
+    fn a_drag_pans_the_panel_it_started_in() {
+        // Pointer capture keeps motion events flowing after the pointer
+        // leaves the start panel — re-hit-testing per event used to hijack
+        // the neighbor across the gutter.
+        let mut scene = line_scene();
+        let panel = scene.panels[0].clone();
+        scene.panels.push(panel);
+        scene.columns = 2;
+        let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(600, 480);
+        let left = layout[0].plot;
+        let right = layout[1].plot;
+        let home_left = plot.cameras[layout[0].panel];
+        let home_right = plot.cameras[layout[1].panel];
+        plot.apply(
+            600,
+            480,
+            &PlotInput {
+                x: left.x + left.w * 0.5,
+                y: left.y + left.h * 0.5,
+                dx: 10.0,
+                drag: true,
+                ..PlotInput::default()
+            },
+        );
+        plot.apply(
+            600,
+            480,
+            &PlotInput {
+                x: right.x + right.w * 0.5,
+                y: right.y + right.h * 0.5,
+                dx: 10.0,
+                drag: true,
+                ..PlotInput::default()
+            },
+        );
+        assert_ne!(plot.cameras[layout[0].panel], home_left);
+        assert_eq!(plot.cameras[layout[1].panel], home_right);
+        // Releasing drops the capture — a new drag in the right panel pans it.
+        plot.apply(600, 480, &PlotInput::default());
+        plot.apply(
+            600,
+            480,
+            &PlotInput {
+                x: right.x + right.w * 0.5,
+                y: right.y + right.h * 0.5,
+                dx: 10.0,
+                drag: true,
+                ..PlotInput::default()
+            },
+        );
+        assert_ne!(plot.cameras[layout[1].panel], home_right);
     }
 
     #[test]
@@ -9007,6 +10060,26 @@ mod tests {
         assert_eq!(plot.row_weights, weights);
         assert_eq!(plot.cameras[0], home);
         assert_ne!(plot.cameras[4], line);
+    }
+
+    #[test]
+    fn an_out_of_range_solo_index_keeps_every_panel() {
+        // A garbage solo index must not filter every panel away — the canvas
+        // would stay blank forever with no way back.
+        let mut plot = Plot::new(&line_scene(), [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        plot.set_solo(Some(usize::MAX));
+        assert!(!plot.layout(600, 480).is_empty());
+    }
+
+    #[test]
+    fn a_non_object_paint_spec_changes_nothing() {
+        // Malformed or non-object JSON must be rejected outright — parsing it
+        // as Null and applying defaults silently resets the scale.
+        let scene = dose_scene(4, vec![1.0; 64], 1, 0);
+        let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        assert!(plot.paint("not json").is_empty());
+        assert!(plot.paint("[1,2]").is_empty());
+        assert!(!plot.paint("{}").is_empty());
     }
 
     #[test]
@@ -9484,6 +10557,40 @@ mod tests {
     }
 
     #[test]
+    fn a_reuse_lines_payload_defers_slice_guides_until_the_splice() {
+        // Dose-plane guide ranges index the full line buffer — on a
+        // reuse_lines payload marks.lines is suffix-only at attach_parts
+        // time, so the capture must run after the splice.
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[0].series.push(Series::Polyline {
+            xs: vec![0.0, 1.0],
+            ys: vec![0.0, 1.0],
+            color: [1.0; 4],
+            thickness: 1.0,
+        });
+        scene.panels[1].series.push(Series::Polyline {
+            xs: vec![5.0, 6.0],
+            ys: vec![5.0, 6.0],
+            color: [1.0; 4],
+            thickness: 1.0,
+        });
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let mut previous = Plot::from_payload(&bytes).unwrap();
+        let token = previous.line_token.to_string();
+        let again =
+            crate::encode_plot_reusing(&scene, [0.0; 4], [1.0; 4], "final", Some(&token)).unwrap();
+        let mut plot = Plot::from_payload(&again).unwrap();
+        assert!(plot.reuse_lines);
+        plot.splice_cached_lines(&mut previous);
+        assert_eq!(
+            plot.guides[0].len(),
+            1,
+            "the axial guide captured on splice"
+        );
+        assert!(plot.pending_guides.is_empty());
+    }
+
+    #[test]
     fn dose_cells_from_one_decode_share_the_cube() {
         let mut scene = beam_scene(90.0);
         scene.volume.values[5] = 2.0;
@@ -9723,6 +10830,7 @@ mod tests {
         scene.volume.gantry = 90.0;
         let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
         let Ok(gpu) = crate::native_gpu() else {
+            eprintln!("skipping: no usable GPU adapter");
             return;
         };
         let (width, height) = (960u32, 640u32);
@@ -9931,6 +11039,47 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_companion_session_draws_no_profile() {
+        // Only the focused session may borrow the home volume — an empty
+        // companion used to draw the focused curve again in its color.
+        let mut scene = line_scene();
+        scene.panels[0].title = "Depth dose".into();
+        scene.panels[0].series.clear();
+        scene.panels[0].y_label = "Gy".into();
+        scene.volume = scan_kit_core::VolumeMark {
+            values: vec![1.0, 4.0],
+            shape: [1, 1, 2],
+            origin: [0.0; 3],
+            voxel: 1.0,
+            session_colors: vec![[0.1, 0.2, 0.8, 1.0], [0.9, 0.4, 0.1, 1.0]],
+            session_focus: 0,
+            sessions: vec![
+                scan_kit_core::SessionDose {
+                    values: Vec::new(),
+                    shape: [1, 1, 2],
+                    origin: [0.0; 3],
+                    voxel: 1.0,
+                },
+                scan_kit_core::SessionDose {
+                    values: Vec::new(),
+                    shape: [1, 1, 2],
+                    origin: [0.0; 3],
+                    voxel: 1.0,
+                },
+            ],
+            ..scan_kit_core::VolumeMark::default()
+        };
+        let plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let lines: Vec<_> = plot
+            .live
+            .iter()
+            .filter(|cloud| cloud.panel == 0)
+            .flat_map(|cloud| cloud.lines.iter())
+            .collect();
+        assert_eq!(lines.len(), 1, "focus line only, not one per empty session");
+    }
+
+    #[test]
     fn a_plan_is_dashed_on_the_measured_samples() {
         let mut scene = line_scene();
         scene.panels[0].title = "Depth dose".into();
@@ -10062,6 +11211,7 @@ mod tests {
     #[test]
     fn the_shader_dash_opens_gaps_on_the_stroke() {
         let Ok(gpu) = crate::native_gpu() else {
+            eprintln!("skipping: no usable GPU adapter");
             return;
         };
         let mut scene = line_scene();
@@ -10140,8 +11290,8 @@ mod tests {
             panel: 0,
         };
         let ink = [1.0, 1.0, 1.0, 1.0];
-        let shown = labels_for(&panel, &camera, &cell, ink, true);
-        let hidden = labels_for(&panel, &camera, &cell, ink, false);
+        let shown = labels_for(&panel, &camera, &cell, ink, true, None);
+        let hidden = labels_for(&panel, &camera, &cell, ink, false, None);
         let title_y = cell.cell.y + atlas().ascent;
         let on_title = |glyphs: &[GlyphRec]| {
             glyphs
@@ -10671,8 +11821,11 @@ mod tests {
         assert!(glyphs.len() > 4, "tick labels");
         let (_, ticks) = color_axis_quads(&plot, &layout[0], 0.0);
         let bar = color_bar_rect(&layout[0]);
+        // The first four quads are the bar frame — including them makes the
+        // fold equal the bound by construction, so skip to the real ticks.
         let lowest = ticks
             .iter()
+            .skip(4)
             .map(|tick| tick.a[1].max(tick.b[1]))
             .fold(bar.y, f32::max);
         assert!(
@@ -10934,12 +12087,12 @@ mod tests {
             hi: 1.0,
         }];
         let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [0.9, 0.9, 0.9, 1.0]);
-        let layout = plot.layout(64, 64);
-        let frame = plot.paint_cpu(64, 64, &layout);
+        let layout = plot.layout(256, 256);
+        let frame = plot.paint_cpu(256, 256, &layout);
         let rect = layout[0].plot;
         let x = (rect.x + rect.w * 0.5) as u32;
         let y = (rect.y + rect.h * 0.5) as u32;
-        let pixel = (y * 64 + x) as usize * 4;
+        let pixel = (y * 256 + x) as usize * 4;
         assert_eq!(&frame[pixel..pixel + 3], &[255, 255, 255]);
     }
 
@@ -11205,6 +12358,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_draw_range_is_clamped_to_the_point_buffer() {
+        let points: Vec<PointRec> = (0..4)
+            .map(|i| PointRec {
+                p: [i as f32, 0.0, 0.0],
+                radius: 1.0,
+                color: [0.0; 4],
+                id: i as u32,
+                time: 0.0,
+            })
+            .collect();
+        // An unadopted reuse payload can carry ranges past the buffer —
+        // clamp like the line draws instead of tripping vertex validation.
+        assert_eq!(visible_draws(&points, 2, 10, &[], None), vec![(2, 2)]);
+        assert!(visible_draws(&points, 9, 4, &[], None).is_empty());
+        let runs = vec![PointRun {
+            start: 3,
+            count: 6,
+            timed: false,
+            source: false,
+        }];
+        assert_eq!(visible_draws(&points, 0, 0, &runs, None), vec![(3, 1)]);
+    }
+
+    #[test]
     fn follow_time_counts_the_visible_density_without_replacing_points() {
         let mut xs = Vec::new();
         let mut ys = Vec::new();
@@ -11293,6 +12470,69 @@ mod tests {
     }
 
     #[test]
+    fn an_untimed_cloud_survives_a_playhead_move() {
+        // A cloud with no times used to claim timed:true — the first
+        // playhead move partitioned its NaN times to zero and rebinned the
+        // density texture to ramp-minimum.
+        let xs = vec![0.25, 1.25, 1.75, 0.5];
+        let ys = vec![0.25, 1.25, 0.75, 1.5];
+        let scene = PlotScene {
+            title: "density".into(),
+            panels: vec![Panel {
+                title: String::new(),
+                y_label: String::new(),
+                x_label: "x".into(),
+                xmin: 0.0,
+                xmax: 2.0,
+                ymin: 0.0,
+                ymax: 2.0,
+                series: vec![
+                    Series::Heatmap {
+                        values: vec![0.0; 4],
+                        cols: 2,
+                        rows: 2,
+                        ramp: 0,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        lo: 0.0,
+                        hi: 0.0,
+                    },
+                    Series::Cloud {
+                        xs,
+                        ys,
+                        times: Vec::new(),
+                        x0: 0.0,
+                        x1: 2.0,
+                        y0: 0.0,
+                        y1: 2.0,
+                        style: CloudStyle::Density,
+                        cutoff: 0.0,
+                    },
+                ],
+                x_labels: Vec::new(),
+                equal: false,
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: Vec::new(),
+            row_weights: Vec::new(),
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        let source = plot.marks.panels[0]
+            .point_runs
+            .iter()
+            .find(|run| run.source)
+            .expect("cloud source run");
+        assert!(!source.timed);
+        let initial = plot.marks.heatmaps.clone();
+        plot.follow_time(true, 0.0, 0.5, true);
+        assert_eq!(plot.marks.heatmaps, initial);
+    }
+
+    #[test]
     fn follow_time_draws_the_time_trace_inside_the_playhead() {
         let scene = PlotScene {
             title: "replay".into(),
@@ -11355,6 +12595,7 @@ mod tests {
     #[test]
     fn gpu_and_cpu_pictures_agree() {
         let Ok(gpu) = crate::native_gpu() else {
+            eprintln!("skipping: no usable GPU adapter");
             return;
         };
         let mut scene = line_scene();
@@ -11412,6 +12653,42 @@ mod tests {
         }
         let share = differ as f32 / (width * height) as f32;
         assert!(share < 0.001, "{:.2}% of pixels differ", share * 100.0);
+    }
+
+    #[test]
+    fn the_ground_quad_does_not_swallow_the_hover() {
+        let mut scene = line_scene();
+        scene.panels.truncate(1);
+        scene.panels[0].title = "Axial".into();
+        scene.panels[0].equal = false;
+        scene.panels[0].xmin = 0.0;
+        scene.panels[0].xmax = 2.0;
+        scene.panels[0].ymin = 0.0;
+        scene.panels[0].ymax = 2.0;
+        scene.panels[0].series = vec![Series::Heatmap {
+            values: vec![0.0; 4],
+            cols: 2,
+            rows: 2,
+            ramp: 0,
+            color: [1.0; 4],
+            lo: 0.0,
+            hi: 1.0,
+        }];
+        scene.volume = scan_kit_core::VolumeMark {
+            values: vec![1.0, 0.0, 0.0, 0.0],
+            shape: [2, 2, 1],
+            origin: [0.0, 0.0, 0.0],
+            voxel: 1.0,
+            ..scan_kit_core::VolumeMark::default()
+        };
+        let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        plot.apply(200, 160, &PlotInput::default());
+        let center = plot.project_data(0, 1.0, 1.0, 200, 160);
+        assert_eq!(
+            plot.hover(center[0], center[1]).3,
+            Some(0),
+            "the slice heatmap under the crosshair ground quad"
+        );
     }
 
     #[test]
@@ -11583,7 +12860,7 @@ mod tests {
             },
             panel: 0,
         };
-        let glyphs = labels_for(&panel, &camera, &cell, [1.0, 1.0, 1.0, 1.0], true);
+        let glyphs = labels_for(&panel, &camera, &cell, [1.0, 1.0, 1.0, 1.0], true, None);
         let row: Vec<_> = glyphs
             .iter()
             .filter(|glyph| (glyph.anchor[1]).abs() < 1e-3 && glyph.anchor[3] > 0.5)
@@ -11642,7 +12919,7 @@ mod tests {
             },
             panel: 0,
         };
-        let glyphs = labels_for(&panel, &camera, &cell, [1.0, 1.0, 1.0, 1.0], true);
+        let glyphs = labels_for(&panel, &camera, &cell, [1.0, 1.0, 1.0, 1.0], true, None);
         let center = cell.plot.x + cell.plot.w * 0.5;
         let named: Vec<_> = glyphs
             .iter()
@@ -11714,6 +12991,170 @@ mod tests {
             1,
             "the diagonal is drawn by one triangle"
         );
+    }
+
+    #[test]
+    fn a_seam_pixel_reports_the_triangle_that_painted_it() {
+        let mut scene = line_scene();
+        scene.panels[0].series = vec![
+            Series::Triangles {
+                xs: vec![0.0, 10.0, 0.0],
+                ys: vec![0.0, 10.0, 10.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            Series::Triangles {
+                xs: vec![0.0, 10.0, 10.0],
+                ys: vec![0.0, 0.0, 10.0],
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+        ];
+        let (width, height) = (180, 140);
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.apply(width, height, &PlotInput::default());
+        let left_id = {
+            let p = plot.project_data(0, 2.0, 7.0, width, height);
+            plot.hover(p[0], p[1]).3.expect("left interior")
+        };
+        let right_id = {
+            let p = plot.project_data(0, 7.0, 2.0, width, height);
+            plot.hover(p[0], p[1]).3.expect("right interior")
+        };
+        assert_ne!(left_id, right_id);
+        // The shared diagonal projects exactly onto its rasterized edge — the
+        // series that owns it under the top-left rule is the only valid hit.
+        let v = |x: f32, y: f32| plot.project_data(0, x, y, width, height);
+        // f32 rounding can push an independently-projected midpoint a hair off
+        // the edge — average the projected endpoints so the pixel sits on it.
+        let (e0, e1) = (v(0.0, 0.0), v(10.0, 10.0));
+        let seam = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5];
+        let left = owns_pixel_px(seam, v(0.0, 0.0), v(10.0, 10.0), v(0.0, 10.0));
+        let right = owns_pixel_px(seam, v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0));
+        assert_ne!(left, right, "the rasterizer assigns the seam once");
+        assert_eq!(
+            plot.hover(seam[0], seam[1]).3,
+            Some(if left { left_id } else { right_id })
+        );
+    }
+
+    #[test]
+    fn a_draw_range_past_the_line_buffer_still_hovers_the_painted_tail() {
+        let mut scene = line_scene();
+        scene.panels[0].series = vec![Series::Polyline {
+            xs: vec![1.0, 9.0, 9.0],
+            ys: vec![5.0, 5.0, 1.0],
+            color: [1.0; 4],
+            thickness: 1.5,
+        }];
+        let (width, height) = (180, 140);
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.apply(width, height, &PlotInput::default());
+        // The unadopted reuse_lines state the GPU draw clamps for: the batch
+        // still claims two segments while the buffer holds one.
+        assert_eq!(plot.marks.lines.len(), 2);
+        plot.marks.lines.truncate(1);
+        let on_tail = plot.project_data(0, 5.0, 5.0, width, height);
+        assert_eq!(plot.hover(on_tail[0], on_tail[1]).3, Some(0));
+    }
+
+    #[test]
+    fn a_translucent_solid_stroke_paints_once_without_gaps() {
+        let mut scene = line_scene();
+        scene.panels[0].series = vec![Series::Polyline {
+            xs: vec![1.0, 9.0],
+            ys: vec![2.0, 8.0],
+            color: [1.0, 0.0, 0.0, 0.4],
+            thickness: 3.0,
+        }];
+        let (width, height) = (180, 140);
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.apply(width, height, &PlotInput::default());
+        let layout = plot.layout(width, height);
+        let cpu = plot.paint_cpu(width, height, &layout);
+        let a = plot.project_data(0, 1.0, 2.0, width, height);
+        let b = plot.project_data(0, 9.0, 8.0, width, height);
+        for i in 0..=200 {
+            let t = i as f32 / 200.0;
+            let x = (a[0] + (b[0] - a[0]) * t).round() as u32;
+            let y = (a[1] + (b[1] - a[1]) * t).round() as u32;
+            let at = ((y * width + x) * 4) as usize;
+            assert!(cpu[at] > 30, "stamp gap on the spine at t={t}");
+            // One blend of alpha 0.4 is ~102 — overlapping stamps used to
+            // reach ~200, and the alpha channel used to be forced to 255.
+            assert!(cpu[at] < 150, "compounded stamp at t={t}: {}", cpu[at]);
+            assert!(cpu[at + 3] < 200, "alpha must accumulate: {}", cpu[at + 3]);
+        }
+    }
+
+    #[test]
+    fn a_clipped_dash_keeps_the_full_segment_phase() {
+        let mut scene = line_scene();
+        scene.panels[0].series.clear();
+        scene.panels[0].xmin = 0.0;
+        scene.panels[0].xmax = 80.0;
+        scene.panels[0].ymin = 0.0;
+        scene.panels[0].ymax = 24.0;
+        let (width, height) = (160u32, 80u32);
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.apply(width, height, &PlotInput::default());
+        // A dash entering from far offscreen — the pattern phases from the
+        // true segment start, not from the clip boundary, like fs_line.
+        let a_px = plot.project_data(0, -60.0, 12.0, width, height)[0];
+        plot.live.push(LiveCloud {
+            panel: 0,
+            quads: Vec::new(),
+            lines: vec![LineRec {
+                a: [-60.0, 12.0, 0.0],
+                b: [76.0, 12.0, 0.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+                thickness: 2.0,
+                id: 0,
+                pattern: LINE_DASH,
+                phase: 0.0,
+            }],
+            dose: false,
+            crosshair: false,
+        });
+        let layout = plot.layout(width, height);
+        let frame = plot.paint_cpu(width, height, &layout);
+        let b_px = plot.project_data(0, 76.0, 12.0, width, height);
+        let y = b_px[1].round() as u32;
+        let plot_rect = layout[0].plot;
+        let last_x = (b_px[0] - 1.0).min(plot_rect.x + plot_rect.w - 1.0) as u32;
+        for x in (plot_rect.x as u32 + 1)..last_x {
+            let along = (x as f32 + 0.5) - a_px;
+            let coverage = pattern_coverage(0.0, 1.0, along, LINE_DASH);
+            let alpha = frame[((y * width + x) * 4 + 3) as usize];
+            if coverage > 0.9 {
+                assert!(alpha > 64, "dash dropped at x={x} along={along}");
+            } else if coverage <= 0.0 {
+                assert!(alpha <= 4, "dash painted in a gap at x={x} along={along}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_does_not_hide_the_untimed_fallback_span() {
+        let mut scene = line_scene();
+        scene.panels[0].series = vec![Series::Points {
+            xs: vec![5.0],
+            ys: vec![5.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+            radius: 4.0,
+            times: vec![7.0],
+        }];
+        let (width, height) = (180, 140);
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.apply(width, height, &PlotInput::default());
+        // A decoded batch with no run records falls back to one untimed span —
+        // the GPU draw ignores the window for it and so must the CPU path.
+        plot.marks.panels[0].point_runs.clear();
+        plot.time_window = Some((100.0, 200.0));
+        let layout = plot.layout(width, height);
+        let cpu = plot.paint_cpu(width, height, &layout);
+        let p = plot.project_data(0, 5.0, 5.0, width, height);
+        let (x, y) = (p[0].round() as u32, p[1].round() as u32);
+        assert!(cpu[((y * width + x) * 4) as usize] > 200);
+        assert_eq!(plot.hover(p[0], p[1]).3, Some(0));
     }
 
     #[test]
@@ -12039,6 +13480,7 @@ mod tests {
             ..scan_kit_core::VolumeMark::default()
         };
         let Ok(gpu) = crate::native_gpu() else {
+            eprintln!("skipping: no usable GPU adapter");
             return;
         };
         let mut plot = Plot::new(&scene, [0.1, 0.1, 0.1, 1.0], [1.0, 1.0, 1.0, 1.0]);
@@ -12095,7 +13537,7 @@ mod tests {
             let volume = scan_kit_core::Volume {
                 origin: [0.0, 0.0, 0.0],
                 shape: [n, n, n],
-                voxel: 1.0,
+                spacing: [1.0; 3],
                 values: values.clone(),
             };
             let start = std::time::Instant::now();
@@ -12112,7 +13554,7 @@ mod tests {
                 Vec::new(),
                 [n as u32, n as u32, n as u32],
                 [0.0, 0.0, 0.0],
-                1.0,
+                [1.0, 1.0, 1.0],
                 1,
                 0.0,
                 1.0,
@@ -12178,6 +13620,182 @@ mod tests {
         for (side_w, side_h) in [(640u32, 480u32), (1280, 960), (1920, 1080)] {
             let ms = gpu_frame_ms(&mut plot, side_w, side_h, 6);
             eprintln!("gpu 3d-only {side_w}x{side_h}: {ms:.2} ms");
+        }
+    }
+    #[test]
+    fn axis_ticks_caps_an_astronomical_range() {
+        // Payload extents can exceed i32 — the cast saturated and the count
+        // wrapped into an unbounded loop.
+        let ticks = axis_ticks(-2.5e10, 2.5e10);
+        assert!(ticks.len() <= 98, "{} ticks", ticks.len());
+        assert!(
+            ticks
+                .iter()
+                .all(|(value, _)| *value >= -2.5e10 - 1e-3 && *value <= 2.5e10 + 1e-3),
+            "{ticks:?}"
+        );
+        // Positions merge at f32 precision this far out — non-decreasing
+        // inside the range is what the order can pin.
+        assert!(ticks.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        // Past the i64-cast range only the box ends survive.
+        assert_eq!(
+            axis_ticks(1e30, 2e30),
+            vec![(1e30f32, true), (2e30f32, true)]
+        );
+    }
+
+    #[test]
+    fn an_all_nan_heatmap_produces_no_pixels() {
+        // lo=f32::MAX and hi=f32::MIN are both finite — the old guard could
+        // never fire and baked an opaque quad.
+        assert!(heatmap_bytes(&[f32::NAN; 4], 2, 2, 0, [1.0; 4], 0.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_false_auto_window_stays_manual() {
+        // {"auto": false} is a JSON bool, not a string — it used to fall into
+        // the default arm and invert to auto.
+        let mut scene = line_scene();
+        let n = 4usize;
+        scene.volume = scan_kit_core::VolumeMark {
+            values: vec![1.0; n * n * n],
+            shape: [n as u32, n as u32, n as u32],
+            origin: [0.0, 0.0, 0.0],
+            voxel: 1.0,
+            ramp: 1,
+            hi: 4.0,
+            mode: 1,
+            unit: "Gy".into(),
+            ..scan_kit_core::VolumeMark::default()
+        };
+        let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        plot.paint(r#"{"auto": false, "level": "2"}"#);
+        let grid = plot.dose.as_ref().unwrap();
+        assert!(
+            (grid.hi - 2.0).abs() < 1e-4,
+            "manual window applies: {}",
+            grid.hi
+        );
+    }
+
+    #[test]
+    fn a_degenerate_triangle_covers_nothing() {
+        let v = [10.0f32, 10.0];
+        assert!(!owns_pixel_px(v, v, v, v));
+        assert!(!owns_pixel_px(v, v, v, [20.0, 20.0]));
+        assert!(!owns_pixel_px(v, [f32::NAN, 0.0], [0.0, 0.0], [1.0, 1.0]));
+        assert!(owns_pixel_px(v, [0.0, 0.0], [20.0, 0.0], [0.0, 20.0]));
+    }
+
+    #[test]
+    fn a_heatmap_beyond_the_decoder_bound_is_dropped() {
+        // cols*rows*4 used to allocate before the 4096 check the decoder
+        // enforces — the build path must reject oversized planes first.
+        assert!(heatmap_bytes(&[1.0], 5000, 1, 0, [1.0; 4], 0.0, 2.0).is_empty());
+        assert!(heatmap_bytes(&[1.0], 1, 5000, 0, [1.0; 4], 0.0, 2.0).is_empty());
+        assert!(!heatmap_bytes(&[1.0], 1, 1, 0, [1.0; 4], 0.0, 2.0).is_empty());
+    }
+
+    #[test]
+    fn an_infinite_line_endpoint_cannot_walk_the_frame_forever() {
+        // A vertex at ±f32::MAX projects to ±inf — the stroke step count must
+        // be bounded by the clip box, not the projected span.
+        let mut scene = line_scene();
+        scene.panels[0].series = vec![Series::Polyline {
+            xs: vec![-3.0e38, 3.0e38],
+            ys: vec![5.0, 5.0],
+            color: [1.0; 4],
+            thickness: 1.5,
+        }];
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        let layout = plot.layout(320, 240);
+        let frame = plot.paint_cpu(320, 240, &layout);
+        assert_eq!(frame.len(), 320 * 240 * 4);
+    }
+
+    #[test]
+    fn a_rotated_slice_labels_the_source_millimetres() {
+        // Axial bounds [0,10]x[0,20], turns=1: the x edge shows source-Y
+        // (range 0..20), each value v mapped to display x = v * w / h = v/2.
+        let panel = Panel {
+            title: "Axial".into(),
+            y_label: "X (mm)".into(),
+            x_label: "Y (mm)".into(),
+            xmin: 0.0,
+            xmax: 10.0,
+            ymin: 0.0,
+            ymax: 20.0,
+            series: Vec::new(),
+            x_labels: Vec::new(),
+            equal: false,
+        };
+        let camera = Camera::new(0.0, 10.0, 0.0, 20.0);
+        let cell = Cell {
+            cell: PlotRect {
+                x: 8.0,
+                y: 4.0,
+                w: 180.0,
+                h: 220.0,
+            },
+            plot: PlotRect {
+                x: 70.0,
+                y: 16.0,
+                w: 100.0,
+                h: 200.0,
+            },
+            panel: 0,
+        };
+        let bounds = [0.0, 10.0, 0.0, 20.0];
+        let glyphs = labels_for(
+            &panel,
+            &camera,
+            &cell,
+            [1.0, 1.0, 1.0, 1.0],
+            true,
+            Some((bounds, 1)),
+        );
+        // X-edge labels: data-x positions (anchor z==0 path uses anchor[0])
+        let xs: Vec<f32> = glyphs
+            .iter()
+            .filter(|g| (g.anchor[1] - 0.0).abs() < 1e-3 && g.anchor[3] > 0.5)
+            .map(|g| g.anchor[0])
+            .collect();
+        // Source-y ticks over 0..20 (step 5), displayed at v/2.
+        for (v, at) in [(0.0f32, 0.0f32), (10.0, 5.0), (20.0, 10.0)] {
+            assert!(
+                xs.iter().any(|x| (*x - at).abs() < 1e-3),
+                "source-y {v} should label at display x {at}: {xs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crafted_pattern_word_quantizes_to_the_shader_thresholds() {
+        // Word 3 is a free f32 on the wire — decode must land it on the same
+        // solid/dash/dot thresholds the WGSL uses or CPU paint, GPU paint,
+        // and pick disagree on a crafted payload.
+        let rec = LineRec {
+            a: [0.0; 3],
+            b: [1.0, 0.0, 0.0],
+            color: [0.0; 4],
+            thickness: 1.0,
+            id: 0,
+            pattern: LINE_SOLID,
+            phase: 0.0,
+        };
+        let mut bytes = encode_lines(&[rec]);
+        for (crafted, want) in [
+            (0.0f32, LINE_SOLID),
+            (0.49, LINE_SOLID),
+            (0.5, LINE_DASH),
+            (1.5, LINE_DASH),
+            (1.51, LINE_DOT),
+            (3.0, LINE_DOT),
+            (f32::NAN, LINE_DASH),
+            (f32::INFINITY, LINE_DOT),
+        ] {
+            bytes[12..16].copy_from_slice(&crafted.to_le_bytes());
+            assert_eq!(decode_lines(&bytes)[0].pattern, want, "{crafted}");
         }
     }
 }

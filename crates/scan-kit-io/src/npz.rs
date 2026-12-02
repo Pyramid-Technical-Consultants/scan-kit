@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 /// One `.npy` array: dtype string, C-order shape, raw little-endian payload.
@@ -83,18 +83,28 @@ impl Npy {
     pub fn strings(&self) -> Result<Vec<String>, String> {
         let n = self.count()?;
         let width = self.itemsize()?;
+        if !self.descr.starts_with("<U") {
+            return Err(format!("npz strings need <U, got {}", self.descr));
+        }
+        if width == 0 {
+            return Err(format!("npz strings need <U1 or wider, got {}", self.descr));
+        }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let bytes = &self.data[i * width..(i + 1) * width];
             let mut chars = Vec::new();
             for chunk in bytes.chunks(4) {
-                let unit = u32::from_le_bytes(chunk.try_into().unwrap());
+                let unit = u32::from_le_bytes(
+                    chunk
+                        .try_into()
+                        .map_err(|_| "npz string width is not a u32 multiple")?,
+                );
                 if unit == 0 {
                     break;
                 }
-                if let Some(ch) = char::from_u32(unit) {
-                    chars.push(ch);
-                }
+                // An invalid code unit (surrogate, >0x10FFFF) means a corrupt
+                // payload — mark it rather than silently shortening the name.
+                chars.push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
             }
             out.push(chars.into_iter().collect());
         }
@@ -127,37 +137,81 @@ impl Npy {
 pub fn read_npz(bytes: &[u8]) -> Result<BTreeMap<String, Npy>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| err.to_string())?;
     let mut files = BTreeMap::new();
+    // Per-member caps still let a crafted archive request N - 4 GiB —
+    // bound the decompressed total like the session readers do.
+    let mut total = 0u64;
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).map_err(|err| err.to_string())?;
-        let name = file.name().map_err(|err| err.to_string())?;
-        let name = name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(".npy")
-            .to_owned();
+        // Same rule as the session readers — one undecodable member must not
+        // brick every read. np.load opens members lazily, so a stray
+        // unsupported-compression note.txt is not a corrupt archive.
+        let Ok(mut file) = archive.by_index(index) else {
+            continue;
+        };
+        // A member name that is not UTF-8 cannot be a .npy array — skip it
+        // like the stray-note rule below instead of failing the archive.
+        let Ok(name) = file.name() else {
+            continue;
+        };
+        // Metadata-fork members (__MACOSX/x.npy) flatten to the same basename
+        // as the real array — skip them before they collide or win.
+        if name.split(['/', '\\']).any(|part| part == "__MACOSX") {
+            continue;
+        }
+        let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+        // np.load only exposes .npy members — a stray note.txt or __MACOSX
+        // entry must not fail the whole archive.
+        let Some(name) = base.strip_suffix(".npy") else {
+            continue;
+        };
+        let name = name.to_owned();
         if name.is_empty() {
             continue;
         }
-        let mut raw = Vec::new();
-        file.read_to_end(&mut raw).map_err(|err| err.to_string())?;
-        files.insert(name, parse_npy(&raw)?);
+        let raw = crate::discover::read_capped(
+            &mut file,
+            &name,
+            crate::discover::MAX_MEMBER_BYTES.saturating_sub(total),
+        )?;
+        total = total.saturating_add(raw.len() as u64);
+        if total > crate::discover::MAX_MEMBER_BYTES {
+            return Err("the npz archive is too large".into());
+        }
+        if files.insert(name.clone(), parse_npy(&raw)?).is_some() {
+            return Err(format!("duplicate npz member {name}"));
+        }
     }
     Ok(files)
 }
 
 pub fn load_npz(path: &Path) -> Result<BTreeMap<String, Npy>, String> {
-    read_npz(&fs::read(path).map_err(|err| format!("{path:?}: {err}"))?)
+    let mut file = fs::File::open(path).map_err(|err| format!("{path:?}: {err}"))?;
+    let name = path.display().to_string();
+    read_npz(&crate::discover::read_capped(
+        &mut file,
+        &name,
+        crate::discover::MAX_MEMBER_BYTES,
+    )?)
 }
 
 /// Write a deflated `.npz` (`np.savez_compressed` compatible); each pair's
 /// string becomes the entry name without its `.npy` suffix.
 pub fn write_npz(path: &Path, entries: &[(String, Npy)]) -> Result<(), String> {
-    let file = fs::File::create(path).map_err(|err| format!("{path:?}: {err}"))?;
-    let mut writer = zip::ZipWriter::new(file);
+    // Build the archive in memory and land it atomically — a mid-write
+    // error must not leave a truncated zip at the destination.
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     for (name, entry) in entries {
+        // The reader keys members on the basename — a separator in `name`
+        // would write `a/b.npy` and read it back as `b`.
+        if name.contains(['/', '\\']) {
+            return Err(format!("npz entry name holds a separator: {name}"));
+        }
+        // An empty name writes `.npy`, which the reader's basename strip
+        // silently drops — refuse it instead.
+        if name.is_empty() {
+            return Err("npz entry name is empty".into());
+        }
         writer
             .start_file(format!("{name}.npy"), options)
             .map_err(|err| err.to_string())?;
@@ -165,8 +219,8 @@ pub fn write_npz(path: &Path, entries: &[(String, Npy)]) -> Result<(), String> {
             .write_all(&serialize_npy(entry)?)
             .map_err(|err| err.to_string())?;
     }
-    writer.finish().map_err(|err| err.to_string())?;
-    Ok(())
+    let done = writer.finish().map_err(|err| err.to_string())?;
+    scan_kit_core::atomic_write(path, &done.into_inner())
 }
 
 pub fn npy_f64(shape: &[usize], data: &[f64]) -> Npy {
@@ -248,7 +302,10 @@ fn serialize_npy(entry: &Npy) -> Result<Vec<u8>, String> {
     let header = format!("{header}{:pad$}\n", "", pad = pad);
     let mut out = Vec::with_capacity(10 + header.len() + entry.data.len());
     out.extend_from_slice(b"\x93NUMPY\x01\x00");
-    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    // v1 header length is u16 — a longer header must error, not wrap
+    // into a corrupt file (v2 exists for headers that big).
+    let header_len = u16::try_from(header.len()).map_err(|_| "npy header too long")?;
+    out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(&entry.data);
     Ok(out)
@@ -258,13 +315,19 @@ fn parse_npy(bytes: &[u8]) -> Result<Npy, String> {
     if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
         return Err("not an npy array".into());
     }
+    // Versions 1-3 are the only published layouts (1 uses a u16 header, 2
+    // and 3 share the u32 header) — anything newer must not be assumed.
+    if !matches!(bytes[6], 1..=3) {
+        return Err(format!("unsupported npy version {}", bytes[6]));
+    }
     let (header_len, header_at) = if bytes[6] == 1 {
         (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
     } else {
-        (
-            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
-            12,
-        )
+        let header_len = bytes
+            .get(8..12)
+            .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()))
+            .ok_or("npy header")?;
+        (header_len as usize, 12)
     };
     let header = std::str::from_utf8(
         bytes
@@ -272,8 +335,27 @@ fn parse_npy(bytes: &[u8]) -> Result<Npy, String> {
             .ok_or("npy header")?,
     )
     .map_err(|err| err.to_string())?;
-    if header.contains("fortran_order': True") {
-        return Err("fortran npy".into());
+    // Anchor on the key, not one exact serialization — a non-NumPy writer
+    // may emit `"fortran_order": True` or `'fortran_order' : True`, and a
+    // Fortran-order array read as C-order is a silent transposition.
+    if let Some((_, rest)) = header.split_once("fortran_order") {
+        // Fail closed — NumPy treats any truthy literal as Fortran order,
+        // so anything not an explicit False is rejected, not pattern-matched.
+        // The value follows the key's ':'. A quoted 'False' is a truthy
+        // string to NumPy — still Fortran order — and 'Falsehood' must not
+        // pass on its prefix either.
+        let after = rest.split_once(':').map(|(_, tail)| tail).unwrap_or("");
+        let value = after.trim_start();
+        if value.starts_with('\'') || value.starts_with('"') {
+            return Err("fortran npy".into());
+        }
+        let tail = value
+            .strip_prefix("False")
+            .or_else(|| value.strip_prefix("false"))
+            .ok_or("fortran npy")?;
+        if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("fortran npy".into());
+        }
     }
     let descr = quoted(header, "descr")?;
     let shape = shape_of(&quoted_or_tuple(header, "shape")?)?;
@@ -281,29 +363,37 @@ fn parse_npy(bytes: &[u8]) -> Result<Npy, String> {
     Ok(Npy { descr, shape, data })
 }
 
-fn quoted(header: &str, key: &str) -> Result<String, String> {
-    let needle = format!("'{key}':");
-    let rest = header
-        .split_once(&needle)
-        .ok_or_else(|| format!("npy {key}"))?
-        .1
-        .trim_start();
-    let rest = rest
-        .strip_prefix('\'')
+// NumPy parses the header with ast.literal_eval, so either quote char and
+// optional whitespace around the colon are spec-valid.
+fn value_at<'a>(header: &'a str, key: &str) -> Result<&'a str, String> {
+    let single = format!("'{key}'");
+    let double = format!("\"{key}\"");
+    let (_, rest) = header
+        .split_once(&single)
+        .or_else(|| header.split_once(&double))
         .ok_or_else(|| format!("npy {key}"))?;
-    Ok(rest.split('\'').next().unwrap_or("").to_owned())
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':').ok_or_else(|| format!("npy {key}"))?;
+    Ok(rest.trim_start())
+}
+
+fn quoted(header: &str, key: &str) -> Result<String, String> {
+    let rest = value_at(header, key)?;
+    let mark = rest
+        .chars()
+        .next()
+        .filter(|c| *c == '\'' || *c == '"')
+        .ok_or_else(|| format!("npy {key}"))?;
+    Ok(rest[1..].split(mark).next().unwrap_or("").to_owned())
 }
 
 fn quoted_or_tuple(header: &str, key: &str) -> Result<String, String> {
-    let needle = format!("'{key}':");
-    let rest = header
-        .split_once(&needle)
-        .ok_or_else(|| format!("npy {key}"))?
-        .1
-        .trim_start();
-    if let Some(inner) = rest.strip_prefix('(') {
-        let body = inner.split(')').next().unwrap_or("");
-        return Ok(format!("({body})"));
+    let rest = value_at(header, key)?;
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(inner) = rest.strip_prefix(open) {
+            let body = inner.split(close).next().unwrap_or("");
+            return Ok(format!("({body})"));
+        }
     }
     quoted(header, key)
 }
@@ -323,8 +413,9 @@ fn itemsize(descr: &str) -> Result<usize, String> {
     if let Some(width) = descr.strip_prefix("<U") {
         return width
             .parse::<usize>()
-            .map(|n| n * 4)
-            .map_err(|err| err.to_string());
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("npy itemsize {descr}"));
     }
     match descr {
         "<f8" | "<i8" => Ok(8),
@@ -404,7 +495,7 @@ mod tests {
         for v in [0.0f32, 1.0, -1.0, 0.5, 65_504.0, 6e-5, 1e-8, f32::INFINITY] {
             let h = f32_to_f16(v);
             let back = f16_to_f32(h);
-            if v.is_finite() && v.abs() >= 6e-5 && v.abs() < 65_504.0 {
+            if v.is_finite() && v.abs() >= 6e-5 && v.abs() <= 65_504.0 {
                 assert!((back - v).abs() <= v.abs() * 0.001 + 1e-7, "{v} -> {back}");
             } else {
                 assert_eq!(back.is_infinite(), v.is_infinite(), "{v}");
@@ -455,21 +546,101 @@ mod tests {
         assert!(npy.f64s().is_err());
     }
 
+    #[test]
+    fn a_truncated_v2_header_errors_instead_of_panicking() {
+        // 10 and 11 bytes reach the v2 u32 header-length read short.
+        for len in [10usize, 11] {
+            let mut bytes = b"\x93NUMPY\x02\x00".to_vec();
+            bytes.extend_from_slice(&[0, 0, 0, 0, 0][..len - 8]);
+            assert!(parse_npy(&bytes).is_err(), "len {len}");
+        }
+    }
+
     /// What `np.savez_compressed` wrote, `load_npz` must read back.
     #[test]
     fn reads_a_python_npz() {
-        let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/goldens");
-        if !goldens.is_dir() {
-            return;
-        }
-        let path = goldens.join("aluminum_100_s4.npz");
-        if !path.is_file() {
-            return;
-        }
+        // The golden is committed — a missing fixture must fail loudly, not
+        // quietly report a pass.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../validation/goldens/aluminum_100_s4.npz");
         let files = load_npz(&path).unwrap();
         assert_eq!(files["medium"].scalar_string().unwrap(), "aluminum");
         assert_eq!(files["dose"].shape.len(), 3);
         assert!(files["dose"].f16s().unwrap().iter().all(|v| v.is_finite()));
         assert_eq!(files["crop"].shape, vec![2, 3]);
+    }
+
+    #[test]
+    fn a_zero_width_unicode_array_errors_instead_of_allocating() {
+        let npy = Npy {
+            descr: "<U0".into(),
+            shape: vec![4_000_000_000],
+            data: Vec::new(),
+        };
+        assert!(npy.strings().is_err());
+    }
+
+    #[test]
+    fn stray_zip_members_are_not_arrays() {
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("note.txt", options).unwrap();
+            std::io::Write::write_all(&mut writer, b"not an array").unwrap();
+            writer.start_file("ok.npy", options).unwrap();
+            std::io::Write::write_all(&mut writer, &serialize_npy(&npy_f64(&[1], &[1.0])).unwrap())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let files = read_npz(&buf).unwrap();
+        assert_eq!(files["ok"].f64s().unwrap(), vec![1.0]);
+        assert!(!files.contains_key("note.txt"));
+    }
+
+    #[test]
+    fn a_nonstandard_fortran_header_still_errors() {
+        let make = |header: &str| {
+            let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+            bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            bytes
+        };
+        assert!(parse_npy(&make(
+            "{'descr': '<f8', 'fortran_order':True, 'shape': (2, 2), }"
+        ))
+        .is_err());
+        assert!(parse_npy(&make(
+            "{\"descr\": \"<f8\", \"fortran_order\": true, \"shape\": (2, 2), }"
+        ))
+        .is_err());
+        assert!(parse_npy(&make(
+            "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 2), }"
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn an_unknown_npy_version_is_rejected() {
+        // Versions past 3 have no published layout — assuming the v2 header
+        // shape on a future file reads its header bytes as data.
+        let mut bytes = b"\x93NUMPY".to_vec();
+        bytes.extend_from_slice(&[4, 0]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let err = parse_npy(&bytes).unwrap_err();
+        assert!(err.contains("version"), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_header_is_an_error_not_a_wrap() {
+        // A shape with ~20k dims needs a >64 KiB header - the u16 length
+        // must error rather than wrap into a corrupt .npy.
+        let npy = Npy {
+            descr: "x".repeat(70_000),
+            shape: vec![1],
+            data: Vec::new(),
+        };
+        assert!(serialize_npy(&npy).is_err());
     }
 }

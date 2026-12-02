@@ -50,6 +50,7 @@ import { dismissNotice, logError, notify, notifyError } from "@/notify";
 import { usePageLoad } from "@/page-load";
 import { driveTask, type Report } from "@/task-client";
 import { type CheckPaint } from "@/session-checkbox";
+import { selectionFromLibrary } from "@/session-colors";
 import { SessionContextMenu } from "@/session-menu";
 import {
   MAX_SELECTED,
@@ -67,6 +68,7 @@ import {
   type Sort,
   type SortKey,
 } from "@/LibraryTable";
+import { withoutEdit } from "@/note-history";
 import {
   Menubar,
   MenubarCheckboxItem,
@@ -102,10 +104,12 @@ function layerOpen(target: EventTarget | null): boolean {
   ) {
     return true;
   }
+  // No data-open qualifier: Base UI swaps it for data-closed during the
+  // exit animation, when the layer is still mounted and Escape/Ctrl+Q
+  // must still be swallowed.
   return (
-    document.querySelector(
-      "[role='dialog'][data-open], [role='menu'][data-open], [role='listbox'][data-open]",
-    ) != null
+    document.querySelector("[role='dialog'], [role='menu'], [role='listbox']") !=
+    null
   );
 }
 
@@ -134,9 +138,9 @@ const LAUNCHER_VIEWS = [
 
 type LauncherView = (typeof LAUNCHER_VIEWS)[number];
 
-/** Mirror of `location::is_remote_location`: URI scheme >1 char, not `file`. */
+/** Mirror of `location::is_remote_location`: URI `scheme://`, >1 char, not `file`. */
 function isRemoteSpec(spec: string): boolean {
-  const match = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(spec.trim());
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(spec.trim());
   if (match == null) {
     return false;
   }
@@ -281,7 +285,6 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [rows, setRows] = useState<LibraryRow[]>([]);
   const [exams, setExams] = useState<ExamRow[]>([]);
-  const folder = locations[0] ?? null;
   const [sort, setSort] = useState<Sort>({ key: "date", direction: "desc" });
   const [about, setAbout] = useState<About | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -294,15 +297,55 @@ export default function App() {
   const [tab, setTab] = useState<LauncherView>("Data Analysis");
   const [analysis, setAnalysis] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<SessionMenu | null>(null);
+  const [trashConfirm, setTrashConfirm] = useState<{
+    sessionId: string;
+    folderId?: string;
+    library: string;
+    remote: boolean;
+    paths: string[];
+  } | null>(null);
   const [selectionOrder, setSelectionOrder] = useState<string[]>([]);
+  useEffect(() => {
+    selectionLive.current = selectionOrder;
+  }, [selectionOrder]);
   const [libraryReport, setLibraryReport] = useState<Report | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   usePageLoad(libraryLoading, libraryReport?.done ?? 0, libraryReport?.total ?? 0);
   const libraryToken = useRef<object>({});
+  const catalogEpoch = useRef(0);
+  const selectionLive = useRef<string[]>([]);
+  const selectionWrites = useRef(0);
+  const rowsRef = useRef(rows);
+  useEffect(() => {
+    rowsRef.current = rows;
+  }, [rows]);
+  // The optimistic set during an in-flight write — a separate ref because
+  // selectionLive is effect-synced, and effect-touched refs may only be
+  // written inside effects.
+  const selectionPending = useRef<string[] | null>(null);
+  const selectionSeq = useRef(0);
+  const trashRequestSeq = useRef(0);
   const loadDepth = useRef(0);
   const noteBusy = useRef(false);
+  const trashing = useRef(false);
   const pendingLocations = useRef<string[]>([]);
+  const passwordSubmitted = useRef(false);
   const selectedIds = selectionOrder;
+  // Sessions can live in any indexed location — anchor analysis to the
+  // first selected row's own library, not locations[0].
+  const folder = rows.find((row) => row.session_id === selectedIds[0])?.library ?? locations[0] ?? null;
+  // Sessions the association scan may propose — the library the analysis
+  // actually reads, memoized so the effect downstream does not re-run per
+  // render.
+  const libraryCandidates = useMemo(
+    () =>
+      folder == null
+        ? []
+        : rows
+            .filter((row) => (row.library ?? locations[0]) === folder)
+            .map((row) => row.session_id),
+    [rows, folder, locations],
+  );
   const canAnalyze = folder != null && selectedIds.length >= 1 && selectedIds.length <= MAX_SELECTED;
   const noRows = catalog === "Sessions" ? rows.length === 0 : exams.length === 0;
   const catalogWaiting = noRows && (!locationsKnown || libraryLoading);
@@ -324,6 +367,17 @@ export default function App() {
       }),
     [order, rows],
   );
+
+  // Positional selection is meaningless when the displayed order changes —
+  // a re-sort permutes order without touching rows, so key on displayIds.
+  // A rows array rebuilt in place (checkbox toggle, note commit) keeps the
+  // sequence and must not wipe the highlight.
+  const rowKey = useMemo(() => displayIds.join("\0"), [displayIds]);
+  const [prevKey, setPrevKey] = useState(rowKey);
+  if (prevKey !== rowKey) {
+    setPrevKey(rowKey);
+    setGridSelection(emptyGridSelection);
+  }
 
   const beginCatalogLoad = useCallback(() => {
     loadDepth.current += 1;
@@ -363,6 +417,11 @@ export default function App() {
           () => libraryToken.current !== mine,
         );
       } finally {
+        // A failed load throws out of driveTask — drop its last fraction so
+        // the next load does not open on the previous one's progress.
+        if (libraryToken.current === mine) {
+          setLibraryReport(null);
+        }
         endCatalogLoad();
       }
     },
@@ -371,14 +430,33 @@ export default function App() {
 
   const applyCatalog = useCallback((payload: CatalogPayload) => {
     setLocations(payload.locations);
-    setRows(payload.rows);
     setExams(payload.exams);
-    setSelectionOrder(payload.selected);
+    // A selection write is in flight — its optimistic state is newer than this
+    // payload, so keep it instead of reverting the checkmark mid-write.
+    if (selectionWrites.current > 0) {
+      const live = new Set(selectionPending.current ?? selectionLive.current);
+      setRows(payload.rows.map((item) => ({ ...item, selected: live.has(item.session_id) })));
+    } else {
+      setRows(payload.rows);
+      // A stored selection id can outlive its row (files deleted outside
+      // the app) — a phantom id keeps the row "checked" invisibly and
+      // anchors `folder` to the wrong library.
+      setSelectionOrder(selectionFromLibrary(payload.rows, payload.selected));
+    }
   }, []);
 
-  const pullCatalog = useCallback(async () => {
-    applyCatalog(await invoke<CatalogPayload>("scan_kit_read_catalog"));
-  }, [applyCatalog]);
+  const pullCatalog = useCallback(
+    async (epoch?: number) => {
+      const payload = await invoke<CatalogPayload>("scan_kit_read_catalog");
+      // A superseding open/indexMany that started during this pull — even
+      // one that later failed — must not lose to this stale snapshot.
+      if (epoch != null && catalogEpoch.current !== epoch) {
+        return;
+      }
+      applyCatalog(payload);
+    },
+    [applyCatalog],
+  );
 
   const indexLocation = useCallback(
     async (path: string): Promise<"ok" | "auth" | "error"> => {
@@ -400,15 +478,19 @@ export default function App() {
 
   const openLocation = useCallback(
     async (path: string) => {
+      // Newest action wins — a running indexMany stops at the next root
+      // instead of reclaiming the token and cancelling this load.
+      const epoch = ++catalogEpoch.current;
       beginCatalogLoad();
       try {
         const result = await indexLocation(path);
-        if (result !== "ok") {
+        // A superseding open/indexMany must not let this stale pull
+        // overwrite the newer catalog.
+        if (result !== "ok" || catalogEpoch.current !== epoch) {
           return;
         }
         try {
-          await pullCatalog();
-          dismissNotice();
+          await pullCatalog(epoch);
           setUndo([]);
           setRedo([]);
           setLocationDraft("");
@@ -424,6 +506,7 @@ export default function App() {
 
   const indexMany = useCallback(
     async (roots: string[]) => {
+      const epoch = ++catalogEpoch.current;
       beginCatalogLoad();
       let stopped = -1;
       try {
@@ -432,20 +515,29 @@ export default function App() {
           if (root == null) {
             continue;
           }
+          if (catalogEpoch.current !== epoch) {
+            break;
+          }
           const result = await indexLocation(root);
           if (result === "auth") {
             stopped = index;
             break;
           }
         }
-        pendingLocations.current = stopped >= 0 ? roots.slice(stopped + 1) : [];
-        try {
-          await pullCatalog();
-          dismissNotice();
-          setUndo([]);
-          setRedo([]);
-        } catch (error: unknown) {
-          notifyError(error);
+        if (catalogEpoch.current === epoch) {
+          pendingLocations.current = stopped >= 0 ? roots.slice(stopped + 1) : [];
+          try {
+            await pullCatalog(epoch);
+            dismissNotice();
+            setUndo([]);
+            setRedo([]);
+          } catch (error: unknown) {
+            notifyError(error);
+          }
+        } else {
+          // A superseded run must not leave stale pending roots — the next
+          // password submit would re-index removed locations.
+          pendingLocations.current = [];
         }
       } finally {
         endCatalogLoad();
@@ -460,8 +552,24 @@ export default function App() {
 
   const removeLocation = useCallback(
     async (path: string) => {
+      // Bump first — a queued indexMany would re-register the forgotten
+      // root inside index_library's transaction and republish it.
+      const epoch = ++catalogEpoch.current;
+      pendingLocations.current = [];
+      // A running index of this root would finish after the forget and
+      // republish it — the next poll must see the superseded token.
+      libraryToken.current = {};
       try {
-        applyCatalog(await invoke<CatalogPayload>("scan_kit_forget_data_dir", { path }));
+        const payload = await invoke<CatalogPayload>("scan_kit_forget_data_dir", { path });
+        // A newer open/indexMany that landed during the invoke already
+        // pulled — its catalog is fresher than this pre-commit snapshot.
+        if (catalogEpoch.current === epoch) {
+          applyCatalog(payload);
+          setUndo([]);
+          setRedo([]);
+          setSessionMenu(null);
+          setTrashConfirm(null);
+        }
       } catch (error: unknown) {
         notifyError(error);
       }
@@ -512,6 +620,15 @@ export default function App() {
         if (roots.length === 0) {
           return;
         }
+        // Show the cached catalog right away so massive or slow locations do
+        // not leave the session list blank while indexing refreshes.
+        const initialEpoch = catalogEpoch.current;
+        await pullCatalog(initialEpoch).catch((error: unknown) => {
+          logError(error);
+        });
+        if (!active || catalogEpoch.current !== initialEpoch) {
+          return;
+        }
         await indexMany(roots);
       })
       .catch((error: unknown) => {
@@ -525,7 +642,7 @@ export default function App() {
       libraryToken.current = {};
       cancelAnimationFrame(frame);
     };
-  }, [indexMany]);
+  }, [indexMany, pullCatalog]);
 
   useEffect(() => {
     const node = host.current;
@@ -574,7 +691,9 @@ export default function App() {
         const save = () => {
           window.clearTimeout(timer);
           timer = window.setTimeout(() => {
-            void persistGeometry();
+            // Geometry persistence is best-effort — a rejection (teardown,
+            // absent plugin) must not land as an unhandled rejection.
+            void persistGeometry().catch(() => {});
           }, 400);
         };
         const geometry = await invoke<Geometry>("scan_kit_window_geometry");
@@ -584,27 +703,37 @@ export default function App() {
         } else if (active) {
           await persistGeometry();
         }
-        const resized = await win.onResized(save);
-        const moved = await win.onMoved(save);
-        const closing = await win.onCloseRequested(async (event) => {
-          event.preventDefault();
-          window.clearTimeout(timer);
-          try {
-            await persistGeometry();
-          } catch {
-            // A failed geometry write still lets the window close.
-          }
-          await win.destroy();
-        });
-        if (active) {
-          unlisten = [resized, moved, closing];
-        } else {
-          resized();
-          moved();
-          closing();
+        // Push each unlisten as its registration lands — a mid-sequence
+        // throw must still undo the ones already wired up.
+        unlisten.push(await win.onResized(save));
+        unlisten.push(await win.onMoved(save));
+        unlisten.push(
+          await win.onCloseRequested(async (event) => {
+            event.preventDefault();
+            window.clearTimeout(timer);
+            try {
+              // The store write can wait on a scan's lock for seconds — cap
+              // it or closing the window visibly stalls behind an index.
+              await Promise.race([
+                persistGeometry(),
+                new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+              ]);
+            } catch {
+              // A failed geometry write still lets the window close.
+            } finally {
+              await win.destroy().catch(() => {});
+            }
+          }),
+        );
+        if (!active) {
+          unlisten.forEach((fn) => fn());
+          unlisten = [];
         }
       } catch {
-        // Vite in a browser has no window plugin. The menu still renders.
+        // Undo whatever did register before the throw. Vite in a browser
+        // has no window plugin; the menu still renders.
+        unlisten.forEach((fn) => fn());
+        unlisten = [];
       }
     })();
     return () => {
@@ -630,7 +759,9 @@ export default function App() {
         return;
       }
       const key = event.key.toLowerCase();
-      const ctrl = event.ctrlKey;
+      // Alt/Meta make the chord somebody else's — Ctrl+Alt+Q must not quit,
+      // and AltGr reports ctrlKey+altKey on Windows layouts.
+      const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
       const typing = typingTarget(event.target);
       if (event.key === "Escape") {
         if (event.repeat || typing) {
@@ -647,9 +778,7 @@ export default function App() {
           return;
         }
         event.preventDefault();
-        if (folder != null) {
-          void openLocation(folder);
-        }
+        void refreshLocations();
         return;
       }
       if (!ctrl || typing) {
@@ -680,7 +809,7 @@ export default function App() {
         event.preventDefault();
         return;
       }
-      if (key === "6") {
+      if (key === "6" && !event.shiftKey) {
         if (!event.repeat) {
           selectTab("Debug");
         }
@@ -718,31 +847,32 @@ export default function App() {
     [selectTab],
   );
 
-  const [trashConfirm, setTrashConfirm] = useState<{
-    sessionId: string;
-    library: string;
-    remote: boolean;
-    paths: string[];
-  } | null>(null);
-
   const requestTrash = useCallback(
-    async (sessionId: string) => {
-      const row = rows.find((item) => item.session_id === sessionId);
-      const library = row?.library ?? locations[0];
-      if (library == null) {
+    async (sessionId: string, library: string) => {
+      const row = rows.find((item) => item.session_id === sessionId && item.library === library);
+      const path = row?.library ?? library;
+      if (path == null) {
         return;
       }
+      const request = ++trashRequestSeq.current;
       try {
         const result = await invoke<{ paths: string[] }>("scan_kit_session_storage_paths", {
-          path: library,
+          path,
           sessionId: row?.folder_id ?? sessionId,
         });
+        // A newer trash request wins — a slow lookup resolving late must not
+        // retarget or resurrect the confirmation for a session the user has
+        // moved past.
+        if (request !== trashRequestSeq.current) {
+          return;
+        }
         if (result.paths.length === 0) {
           notify(`Nothing on disk for session ${sessionId}`);
           return;
         }
         setTrashConfirm({
           sessionId,
+          folderId: row?.folder_id,
           library,
           remote: isRemoteSpec(library),
           paths: result.paths,
@@ -751,26 +881,47 @@ export default function App() {
         notifyError(error);
       }
     },
-    [rows, locations],
+    [rows, setTrashConfirm],
   );
 
   const confirmTrash = useCallback(async () => {
     const pending = trashConfirm;
-    if (pending == null) {
+    if (pending == null || trashing.current) {
       return;
     }
+    trashing.current = true;
+    // A catalog pull in flight snapshots the row before the backend removes
+    // it — supersede it so the trashed session cannot resurrect.
+    ++catalogEpoch.current;
     setTrashConfirm(null);
     try {
-      const row = rows.find((item) => item.session_id === pending.sessionId);
       const result = await invoke<{ removed: number; errors: string[] }>(
         "scan_kit_trash_session",
-        { path: pending.library, sessionId: row?.folder_id ?? pending.sessionId },
+        { path: pending.library, sessionId: pending.folderId ?? pending.sessionId },
       );
-      setRows((items) => items.filter((item) => item.session_id !== pending.sessionId));
-      setSelectionOrder((ids) => ids.filter((id) => id !== pending.sessionId));
       if (result.errors.length > 0) {
+        // Files remain on disk — the catalog row stays (and keeps its
+        // note/selection) so a later retry sees the same session.
         notifyError(`Some session files could not be removed:\n${result.errors.join("\n")}`);
+      } else if (result.removed === 0) {
+        notify(`No files found for session ${pending.sessionId}`);
       } else {
+        // session_id is not unique across locations — drop the id only
+        // when no remaining row still lists it.
+        setRows((current) =>
+          current.filter(
+            (item) => item.session_id !== pending.sessionId || item.library !== pending.library,
+          ),
+        );
+        setSelectionOrder((ids) =>
+          ids.filter(
+            (id) =>
+              id !== pending.sessionId ||
+              rowsRef.current.some(
+                (item) => item.session_id === id && item.library !== pending.library,
+              ),
+          ),
+        );
         notify(
           pending.remote
             ? `Deleted session ${pending.sessionId}`
@@ -779,8 +930,10 @@ export default function App() {
       }
     } catch (error) {
       notifyError(error);
+    } finally {
+      trashing.current = false;
     }
-  }, [trashConfirm, rows]);
+  }, [trashConfirm, setTrashConfirm]);
 
   const commitSelection = useCallback((next: { ids: string[]; capped: boolean }) => {
     if (locations.length === 0) {
@@ -795,27 +948,73 @@ export default function App() {
       }
       return;
     }
+    // Apply before the invokes so a second check computes from this set, not
+    // stale state; the remote write catches up and a failure rolls back.
+    const before = selectionOrder;
+    const chosen = new Set(next.ids);
+    // The pull-side guard reads selectionPending synchronously — a passive
+    // effect would leave the old set visible to a catalog that lands mid-write.
+    selectionPending.current = next.ids;
+    setSelectionOrder(next.ids);
+    setRows((items) => items.map((item) => ({ ...item, selected: chosen.has(item.session_id) })));
+    const write = ++selectionSeq.current;
+    const catalogAt = catalogEpoch.current;
     void (async () => {
-      for (const root of locations) {
-        const sessionIds = next.ids.flatMap((id) => {
-          const row = rows.find((item) => item.session_id === id);
-          if ((row?.library ?? locations[0]) !== root) {
-            return [];
+      selectionWrites.current += 1;
+      try {
+        for (const root of locations) {
+          // A newer selection supersedes this loop — stop before the next
+          // root so the last write to land is always the newest. A location
+          // forgotten mid-write must not get a ghost selection persisted.
+          if (selectionSeq.current !== write || catalogEpoch.current !== catalogAt) {
+            return;
           }
-          return [row?.folder_id ?? id];
-        });
-        await invoke("scan_kit_select_sessions", { path: root, sessionIds });
+          const sessionIds = rowsRef.current.flatMap((row) => {
+            if (!chosen.has(row.session_id) || (row.library ?? locations[0]) !== root) {
+              return [];
+            }
+            return [row.folder_id ?? row.session_id];
+          });
+          await invoke("scan_kit_select_sessions", { path: root, sessionIds });
+        }
+        if (next.capped) {
+          notify("At most five sessions can be selected.", "selection");
+        } else {
+          dismissNotice("selection");
+        }
+      } finally {
+        selectionWrites.current -= 1;
+        if (selectionWrites.current === 0) {
+          selectionPending.current = null;
+          // A pull that landed mid-write may have shrunk the catalog -
+          // drop optimistic ids that no longer list. Idempotent, so the
+          // last-settling write always runs it even when an older commit
+          // (not the newest token) is the one that drains the counter.
+          const listed = new Set(rowsRef.current.map((row) => row.session_id));
+          setSelectionOrder((ids) => ids.filter((id) => listed.has(id)));
+        }
       }
-      const chosen = new Set(next.ids);
-      setSelectionOrder(next.ids);
-      setRows((items) => items.map((item) => ({ ...item, selected: chosen.has(item.session_id) })));
-      if (next.capped) {
-        notify("At most five sessions can be selected.", "selection");
-      } else {
-        dismissNotice("selection");
+    })().catch((error: unknown) => {
+      // Roll back only if nothing newer landed — the write token is set
+      // synchronously at apply time, so a later commit supersedes this
+      // failure even when it has already settled.
+      const stillMine = selectionSeq.current === write;
+      if (stillMine) {
+        // A pull that landed mid-write may have shrunk the catalog — only
+        // restore ids that still list, like the drain filter does.
+        const listed = new Set(rowsRef.current.map((row) => row.session_id));
+        const kept = before.filter((id) => listed.has(id));
+        const restore = new Set(kept);
+        setSelectionOrder(kept);
+        setRows((items) =>
+          items.map((item) => ({ ...item, selected: restore.has(item.session_id) })),
+        );
+        // Only this generation's failure is news — a superseded write's
+        // error would toast after the newer commit already won.
+        notifyError(error);
       }
-    })().catch((error: unknown) => notifyError(error));
-  }, [locations, rows, selectionOrder]);
+    });
+  }, [locations, selectionOrder]);
 
   const onRowCheck = useCallback(
     (sessionId: string, checked: boolean) => {
@@ -830,10 +1029,10 @@ export default function App() {
         displayIds,
         selectedIds,
         "all",
-        headerWillFill(rows.length, selectedIds.length),
+        headerWillFill(rows.length, rows.filter((row) => selectedIds.includes(row.session_id)).length),
       ),
     );
-  }, [commitSelection, displayIds, rows.length, selectedIds]);
+  }, [commitSelection, displayIds, rows, selectedIds]);
 
   // Automation surface for scripts/capture-doc-screenshots.mjs (CDP-driven doc shots).
   // The container outlives re-renders; AnalysisView parks its own `view` entry in it.
@@ -861,27 +1060,49 @@ export default function App() {
     });
   }, [openLocation, openAnalysis, selectTab, commitSelection, rows]);
 
-  const writeNote = useCallback(async (sessionId: string, note: string) => {
-    const row = rows.find((item) => item.session_id === sessionId);
-    const path = row?.library ?? locations[0];
+  const writeNote = useCallback(async (sessionId: string, library: string, note: string) => {
+    // session_id is not unique across locations - the note must commit to
+    // the copy the user clicked, not the first catalog match.
+    const row = rows.find((item) => item.session_id === sessionId && item.library === library);
+    const path = row?.library ?? library;
     if (path == null) {
       return;
     }
     await invoke("scan_kit_set_note", { path, sessionId: row?.folder_id ?? sessionId, note });
     setRows((current) =>
-      current.map((item) => (item.session_id === sessionId ? { ...item, note } : item)),
+      current.map((item) =>
+        item.session_id === sessionId && item.library === library ? { ...item, note } : item,
+      ),
     );
-  }, [locations, rows]);
+  }, [rows]);
 
+  // Two rapid edits must push undo entries in user order — invoke
+    // completion order is not guaranteed.
+  const noteChain = useRef<Promise<unknown>>(Promise.resolve());
+  // Shared with LibraryTable — undo/redo writes are note writes too, and an
+  // untracked one leaves the undone text pending: the reopened editor then
+  // prefills it and a retype compares equal to the stale capture.
+  const pendingNotes = useRef(new Map<string, string>());
   const commitNote = useCallback(
-    (edit: NoteEdit) => {
-      void writeNote(edit.sessionId, edit.after)
+    (edit: NoteEdit): Promise<boolean> => {
+      // Record the edit synchronously — an undo pressed while this write
+      // is still in flight must revert this edit, not the previous one.
+      setUndo((stack) => [...stack, edit]);
+      setRedo([]);
+      const run = noteChain.current.then(() =>
+        writeNote(edit.sessionId, edit.library, edit.after),
+      );
+      noteChain.current = run.catch(() => undefined);
+      return run
         .then(() => {
-          setUndo((stack) => [...stack, edit]);
-          setRedo([]);
           dismissNotice();
+          return true;
         })
-        .catch((error: unknown) => notifyError(error));
+        .catch((error: unknown) => {
+          setUndo((stack) => withoutEdit(stack, edit));
+          notifyError(error);
+          return false;
+        });
     },
     [writeNote],
   );
@@ -894,7 +1115,12 @@ export default function App() {
     );
   }, []);
 
+  const folderDialog = useRef(false);
   async function chooseFolder() {
+    if (folderDialog.current) {
+      return;
+    }
+    folderDialog.current = true;
     try {
       const selected = await open({
         directory: true,
@@ -906,11 +1132,29 @@ export default function App() {
       }
     } catch (error) {
       notifyError(error);
+    } finally {
+      folderDialog.current = false;
     }
   }
 
   async function applyNote(edit: NoteEdit, note: string) {
-    await writeNote(edit.sessionId, note);
+    // Same chain commitNote uses — an undo must not race an in-flight
+    // commit or the persisted text and the stacks diverge.
+    const key = `${edit.library}\0${edit.sessionId}`;
+    pendingNotes.current.set(key, note);
+    const run = noteChain.current.then(() =>
+      writeNote(edit.sessionId, edit.library, note),
+    );
+    noteChain.current = run.catch(() => undefined);
+    try {
+      await run;
+    } catch (error) {
+      // A rejected write must not poison the entry — the rows never moved.
+      if (pendingNotes.current.get(key) === note) {
+        pendingNotes.current.delete(key);
+      }
+      throw error;
+    }
   }
 
   function undoNote() {
@@ -921,7 +1165,7 @@ export default function App() {
     noteBusy.current = true;
     void applyNote(edit, edit.before)
       .then(() => {
-        setUndo((stack) => stack.slice(0, -1));
+        setUndo((stack) => withoutEdit(stack, edit));
         setRedo((stack) => [...stack, edit]);
       })
       .catch((error: unknown) => notifyError(error))
@@ -938,7 +1182,7 @@ export default function App() {
     noteBusy.current = true;
     void applyNote(edit, edit.after)
       .then(() => {
-        setRedo((stack) => stack.slice(0, -1));
+        setRedo((stack) => withoutEdit(stack, edit));
         setUndo((stack) => [...stack, edit]);
       })
       .catch((error: unknown) => notifyError(error))
@@ -1067,12 +1311,15 @@ export default function App() {
         <TabsContent value="Data Analysis" className="flex min-h-0 flex-col overflow-hidden">
           {analysis != null && folder != null ? (
             <AnalysisView
+              key={analysis}
               viewId={analysis}
               folder={folder}
               sessions={selectedIds.map((id) => ({
                 id,
                 note: rows.find((row) => row.session_id === id)?.note ?? "",
               }))}
+              libraryCandidates={libraryCandidates}
+              onAddSession={(id) => onRowCheck(id, true)}
               onBack={() => setAnalysis(null)}
               onOpenView={setAnalysis}
             />
@@ -1114,6 +1361,7 @@ export default function App() {
               onChange={(value) => {
                 if (value === "Sessions" || value === "Exams") {
                   setCatalog(value);
+                  setSessionMenu(null);
                 }
               }}
             />
@@ -1159,6 +1407,7 @@ export default function App() {
                 onHeaderCheck={onHeaderCheck}
                 onCommitNote={commitNote}
                 onOpenMenu={setSessionMenu}
+                pendingNotes={pendingNotes}
               />
             ) : null}
             {!catalogWaiting && emptyMessage == null && theme != null && size.width > 0 && size.height > 0 && catalog === "Exams" ? (
@@ -1182,23 +1431,28 @@ export default function App() {
                   sessionMenu.rowIds.length > 0 &&
                   sessionMenu.rowIds.every((id) => selectedIds.includes(id))
                 }
-                remote={isRemoteSpec(
-                  rows.find((item) => item.session_id === sessionMenu.sessionId)?.library ??
-                    locations[0] ??
-                    "",
-                )}
+                remote={isRemoteSpec(sessionMenu.library)}
                 onClose={() => setSessionMenu(null)}
                 onCopy={(id) => {
+                  if (navigator.clipboard == null) {
+                    notifyError("Could not copy the session id");
+                    return;
+                  }
                   void navigator.clipboard.writeText(id).then(
                     () => notify(`Copied session ${id}`),
                     () => notifyError("Could not copy the session id"),
                   );
                 }}
-                onTune={() => selectTab("Configuration Tuning")}
+                onTune={() => {
+                  if (!sessionMenu.rowIds.every((id) => selectedIds.includes(id))) {
+                    commitSelection(toggleListedSessions(selectedIds, sessionMenu.rowIds));
+                  }
+                  selectTab("Configuration Tuning");
+                }}
                 onToggleRows={() => {
                   commitSelection(toggleListedSessions(selectedIds, sessionMenu.rowIds));
                 }}
-                onTrash={() => void requestTrash(sessionMenu.sessionId)}
+                onTrash={() => void requestTrash(sessionMenu.sessionId, sessionMenu.library)}
               />
             ) : null}
           </div>
@@ -1208,16 +1462,16 @@ export default function App() {
         <TabsContent value="Debug" className="flex min-h-0 flex-col overflow-hidden">
           <DebugLog />
         </TabsContent>
-        <TabsContent value="Plan Synthesis" className="flex min-h-0 flex-col overflow-hidden">
+        <TabsContent value="Plan Synthesis" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <PlanSynthesis />
         </TabsContent>
-        <TabsContent value="Phantom Synthesis" className="flex min-h-0 flex-col overflow-hidden">
+        <TabsContent value="Phantom Synthesis" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <PhantomSynthesis />
         </TabsContent>
-        <TabsContent value="Plan Runner" className="flex min-h-0 flex-col overflow-hidden">
+        <TabsContent value="Plan Runner" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <PlanRunner />
         </TabsContent>
-        <TabsContent value="Configuration Tuning" className="flex min-h-0 flex-col overflow-hidden">
+        <TabsContent value="Configuration Tuning" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <ConfigTuning
             folder={folder ?? ""}
             sessions={selectedIds.map((id) => ({
@@ -1404,6 +1658,8 @@ export default function App() {
         open={passwordFor != null}
         onOpenChange={(open) => {
           if (!open) {
+            pendingLocations.current = [];
+            passwordSubmitted.current = false;
             setPasswordFor(null);
             setPassword("");
           }
@@ -1414,25 +1670,37 @@ export default function App() {
             className="grid gap-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (passwordFor == null) {
+              if (passwordFor == null || passwordSubmitted.current) {
                 return;
               }
               const spec = passwordFor;
+              passwordSubmitted.current = true;
               void invoke("scan_kit_remember_password", { path: spec, password })
                 .then(() => {
+                  // Closing the dialog mid-invoke cleared the pending list —
+                  // indexing now would resurrect a location the user cancelled.
+                  if (!passwordSubmitted.current) {
+                    return;
+                  }
                   setPassword("");
                   setPasswordFor(null);
+                  // onOpenChange does not fire for this programmatic close —
+                  // re-arm here or the next prompt's submit is dead.
+                  passwordSubmitted.current = false;
                   const rest = pendingLocations.current;
                   pendingLocations.current = [];
                   return indexMany([spec, ...rest]);
                 })
-                .catch((error: unknown) => notifyError(error));
+                .catch((error: unknown) => {
+                  passwordSubmitted.current = false;
+                  notifyError(error);
+                });
             }}
           >
             <DialogHeader>
               <DialogTitle>Password</DialogTitle>
               <DialogDescription>
-                {passwordFor} needs a password. It stays in memory for this session.
+                {passwordFor?.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1") ?? ""} needs a password. It stays in memory for this session.
               </DialogDescription>
             </DialogHeader>
             <Input

@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use scan_kit_core::{index, robust_high, sample, scan_volume, Volume, BRICK};
+use scan_kit_core::{index, robust_high, sample, scan_volume, Volume};
 #[cfg(not(target_arch = "wasm32"))]
 use scan_kit_core::{ray_rgba, RayView};
 
@@ -17,8 +17,8 @@ use scan_kit_core::{ray_rgba, RayView};
 #[derive(Clone, Debug)]
 pub struct DoseGrid {
     pub volume: Arc<Volume>,
-    pub ct: Vec<f32>,
-    pub labels: Vec<u8>,
+    pub ct: Arc<Vec<f32>>,
+    pub labels: Arc<Vec<u8>>,
     pub peak: f32,
     /// Max |dose|. Slice texels store `0.5 + 0.5 * dose/span`, so a difference keeps its sign.
     pub span: f32,
@@ -38,13 +38,13 @@ pub struct DoseGrid {
     pub filter: u8,
     pub atlas_shape: [usize; 3],
     /// Dilated max-|dose| bricks. A zero is safe to leap in the 3D march.
-    pub bricks: Vec<f32>,
+    pub bricks: Arc<Vec<f32>>,
     pub brick_shape: [usize; 3],
     /// Brightest axis-aligned line integral, dose × mm.
     pub line_scale: f32,
     pub peak_at: [usize; 3],
     /// Axial, coronal, and sagittal integrals in dose × mm.
-    pub integrals: [Vec<f32>; 3],
+    pub integrals: Arc<[Vec<f32>; 3]>,
     pub integral_peaks: [f32; 3],
     /// Degrees about +X. Zero keeps the lattice box.
     pub gantry: f32,
@@ -84,20 +84,7 @@ pub struct ViewSample {
 }
 
 fn scan_fits(scan: &scan_kit_core::VolumeScan, shape: [usize; 3]) -> bool {
-    let [nx, ny, nz] = shape;
-    let expect = [
-        nx.div_ceil(BRICK).max(1),
-        ny.div_ceil(BRICK).max(1),
-        nz.div_ceil(BRICK).max(1),
-    ];
-    let bricks = expect[0]
-        .saturating_mul(expect[1])
-        .saturating_mul(expect[2]);
-    scan.brick_shape == expect
-        && scan.bricks.len() == bricks
-        && scan.integrals[0].len() == nx.saturating_mul(ny)
-        && scan.integrals[1].len() == nx.saturating_mul(nz)
-        && scan.integrals[2].len() == ny.saturating_mul(nz)
+    scan.covers(shape)
 }
 
 pub fn grid_from(
@@ -106,7 +93,7 @@ pub fn grid_from(
     labels: Vec<u8>,
     shape: [u32; 3],
     origin: [f32; 3],
-    voxel: f32,
+    spacing: [f32; 3],
     ramp: u8,
     lo: f32,
     hi: f32,
@@ -117,7 +104,10 @@ pub fn grid_from(
     scan: Option<scan_kit_core::VolumeScan>,
 ) -> Option<DoseGrid> {
     let shape_us = [shape[0] as usize, shape[1] as usize, shape[2] as usize];
-    let n = shape_us[0] * shape_us[1] * shape_us[2];
+    // Three u32 axes can overflow usize before the length check sees them.
+    let n = shape_us
+        .iter()
+        .try_fold(1usize, |acc, axis| acc.checked_mul(*axis))?;
     if n == 0 || values.len() < n {
         return None;
     }
@@ -126,7 +116,7 @@ pub fn grid_from(
     let volume = Volume {
         origin,
         shape: shape_us,
-        voxel: voxel.max(1e-3),
+        spacing: spacing.map(|mm| mm.max(1e-3)),
         values,
     };
     let scan = match scan {
@@ -137,26 +127,26 @@ pub fn grid_from(
     Some(DoseGrid {
         atlas_shape: fit_shape(shape_us),
         volume: Arc::new(volume),
-        bricks: scan.bricks,
+        bricks: Arc::new(scan.bricks),
         brick_shape: scan.brick_shape,
         line_scale: scan.line_scale,
         peak_at: scan.peak_at,
-        integrals: scan.integrals,
+        integrals: Arc::new(scan.integrals),
         integral_peaks: scan.integral_peaks,
-        ct: if ct.len() >= n {
+        ct: Arc::new(if ct.len() >= n {
             let mut ct = ct;
             ct.truncate(n);
             ct
         } else {
             Vec::new()
-        },
-        labels: if labels.len() >= n {
+        }),
+        labels: Arc::new(if labels.len() >= n {
             let mut labels = labels;
             labels.truncate(n);
             labels
         } else {
             Vec::new()
-        },
+        }),
         peak: scan.peak.max(1e-6),
         span,
         ramp,
@@ -190,7 +180,7 @@ pub fn fit_shape(shape: [usize; 3]) -> [usize; 3] {
         let tiles = tile_count(fitted[2]);
         let tiles_y = fitted[2].div_ceil(tiles.max(1));
         let wide =
-            tiles.saturating_mul(fitted[0]) <= 2048 && tiles_y.saturating_mul(fitted[1]) <= 2048;
+            tiles.saturating_mul(fitted[0]) <= 2048 && tiles_y.saturating_mul(fitted[1]) <= 2047;
         if wide || fitted.iter().all(|axis| *axis <= 8) {
             break;
         }
@@ -328,33 +318,16 @@ fn fill_atlas(
     let [fx, fy, fz] = grid.volume.shape;
     let values = &grid.volume.values;
     let span = grid.span;
-    let x_of: Vec<usize> = (0..nx)
-        .map(|x| {
-            if fx == nx {
-                x
-            } else {
-                (x * fx / nx).min(fx - 1)
-            }
-        })
-        .collect();
-    let y_of: Vec<usize> = (0..ny)
-        .map(|y| {
-            if fy == ny {
-                y
-            } else {
-                (y * fy / ny).min(fy - 1)
-            }
-        })
-        .collect();
-    let z_of: Vec<usize> = (0..nz)
-        .map(|z| {
-            if fz == nz {
-                z
-            } else {
-                (z * fz / nz).min(fz - 1)
-            }
-        })
-        .collect();
+    let scale_map = |i: usize, real: usize, fitted: usize| {
+        if fitted == real {
+            i
+        } else {
+            ((i as u64 * real as u64) / fitted as u64).min(real as u64 - 1) as usize
+        }
+    };
+    let x_of: Vec<usize> = (0..nx).map(|x| scale_map(x, fx, nx)).collect();
+    let y_of: Vec<usize> = (0..ny).map(|y| scale_map(y, fy, ny)).collect();
+    let z_of: Vec<usize> = (0..nz).map(|z| scale_map(z, fz, nz)).collect();
     if grid.ct.is_empty() {
         for z in 0..nz {
             let tx = z % tiles;
@@ -421,6 +394,7 @@ pub fn shade_uv(
     grid: &DoseGrid,
     view: &ViewSample,
     plane: Option<&PlaneImage>,
+    limits: (f32, f32),
     uv: [f32; 2],
 ) -> [f32; 4] {
     if view.plane == 3 {
@@ -439,11 +413,9 @@ pub fn shade_uv(
     // integer depth the shader's z weights collapse onto this slice.
     let filter = if view.integral { 0 } else { grid.filter };
     let dose = image_sample(&image.values, image.cols, image.rows, x, y, filter);
-    let (lo, hi) = if image.own {
-        integral_limits(grid, view.plane)
-    } else {
-        window(grid)
-    };
+    // The caller computes the window once per plane — integral_limits is an
+    // O(voxels) scan that must not run per pixel.
+    let (lo, hi) = if image.own { limits } else { window(grid) };
     let t = ((dose * grid.gain - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
     let rgb = sample(grid.ramp, t);
     let under = ct_under(grid, view, film);
@@ -490,7 +462,7 @@ pub fn page(grid: &DoseGrid, plane: u8, index: usize, delta: i32) -> usize {
         2 => grid.volume.shape[0],
         _ => grid.volume.shape[2],
     };
-    (index as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize
+    (index as i64 + delta as i64).clamp(0, n.saturating_sub(1) as i64) as usize
 }
 
 /// Boundary segments of each structure on this slice, in millimetres.
@@ -513,7 +485,7 @@ pub fn outlines(grid: &DoseGrid, plane: u8, index: usize) -> Vec<(u8, [f32; 2], 
     };
     let mut lines = Vec::new();
     let origin = grid.volume.origin;
-    let voxel = grid.volume.voxel;
+    let (across, up_step) = plane_steps(plane, grid.volume.spacing);
     for row in 0..rows {
         for col in 0..cols {
             let id = grid.labels.get(label_at(col, row)).copied().unwrap_or(0);
@@ -536,32 +508,38 @@ pub fn outlines(grid: &DoseGrid, plane: u8, index: usize) -> Vec<(u8, [f32; 2], 
             } else {
                 0
             };
-            let (x0, y0) = plane_mm(plane, origin, voxel, col, row);
+            let (x0, y0) = plane_mm(plane, origin, across, up_step, col, row);
             if right != id && lines.len() < 4000 {
-                lines.push((id, [x0 + voxel, y0], [x0 + voxel, y0 + voxel]));
+                lines.push((id, [x0 + across, y0], [x0 + across, y0 + up_step]));
             }
             if up != id && lines.len() < 4000 {
-                lines.push((id, [x0, y0 + voxel], [x0 + voxel, y0 + voxel]));
+                lines.push((id, [x0, y0 + up_step], [x0 + across, y0 + up_step]));
             }
         }
     }
     lines
 }
 
-fn plane_mm(plane: u8, origin: [f32; 3], voxel: f32, col: usize, row: usize) -> (f32, f32) {
+fn plane_steps(plane: u8, spacing: [f32; 3]) -> (f32, f32) {
     match plane {
-        1 => (
-            origin[0] + col as f32 * voxel,
-            origin[2] + row as f32 * voxel,
-        ),
-        2 => (
-            origin[1] + col as f32 * voxel,
-            origin[2] + row as f32 * voxel,
-        ),
-        _ => (
-            origin[0] + col as f32 * voxel,
-            origin[1] + row as f32 * voxel,
-        ),
+        1 => (spacing[0], spacing[2]),
+        2 => (spacing[1], spacing[2]),
+        _ => (spacing[0], spacing[1]),
+    }
+}
+
+fn plane_mm(
+    plane: u8,
+    origin: [f32; 3],
+    across: f32,
+    up: f32,
+    col: usize,
+    row: usize,
+) -> (f32, f32) {
+    match plane {
+        1 => (origin[0] + col as f32 * across, origin[2] + row as f32 * up),
+        2 => (origin[1] + col as f32 * across, origin[2] + row as f32 * up),
+        _ => (origin[0] + col as f32 * across, origin[1] + row as f32 * up),
     }
 }
 
@@ -570,7 +548,7 @@ fn shade_ray(grid: &DoseGrid, view: &ViewSample, uv: [f32; 2]) -> [f32; 4] {
     let (lo, hi) = window(grid);
     ray_rgba(
         &grid.volume,
-        &grid.bricks,
+        grid.bricks.as_slice(),
         grid.brick_shape,
         RayView {
             azimuth: view.azimuth,
@@ -803,7 +781,7 @@ mod tests {
             Vec::new(),
             [2, 1, 2],
             [0.0, 0.0, 0.0],
-            1.0,
+            [1.0, 1.0, 1.0],
             0,
             0.0,
             2.0,
@@ -831,7 +809,7 @@ mod tests {
             Vec::new(),
             [2, 1, 1],
             [0.0, 0.0, 0.0],
-            1.0,
+            [1.0, 1.0, 1.0],
             0,
             -2.0,
             2.0,
@@ -877,7 +855,7 @@ mod tests {
             Vec::new(),
             [2, 1, 1],
             [0.0, 0.0, 0.0],
-            1.0,
+            [1.0, 1.0, 1.0],
             1,
             0.0,
             10.0,
@@ -905,7 +883,13 @@ mod tests {
         assert_eq!((plane.cols, plane.rows), (2, 1));
         assert_eq!(plane.values[0], 10.0);
         let shown = unturn_uv([0.25, 0.5], 1);
-        let color = shade_uv(&grid, &view, Some(&plane), [shown[0] * FILM_X, shown[1]]);
+        let color = shade_uv(
+            &grid,
+            &view,
+            Some(&plane),
+            integral_limits(&grid, view.plane),
+            [shown[0] * FILM_X, shown[1]],
+        );
         let hot = sample(1, 1.0);
         assert!((color[0] - hot[0]).abs() < 1e-3);
         assert!((color[1] - hot[1]).abs() < 1e-3);
@@ -937,7 +921,7 @@ mod tests {
             Vec::new(),
             [3, 1, 1],
             [0.0, 0.0, 0.0],
-            1.0,
+            [1.0, 1.0, 1.0],
             1,
             -4.0,
             4.0,
@@ -965,7 +949,13 @@ mod tests {
             center: [0.0; 3],
         };
         let plane = prepare_plane(&grid, &view).unwrap();
-        let color = shade_uv(&grid, &view, Some(&plane), [0.5 * FILM_X, 0.5]);
+        let color = shade_uv(
+            &grid,
+            &view,
+            Some(&plane),
+            integral_limits(&grid, view.plane),
+            [0.5 * FILM_X, 0.5],
+        );
         let expected = sample(1, 0.375);
         assert!((color[0] - expected[0]).abs() < 1e-3);
         assert!((color[1] - expected[1]).abs() < 1e-3);
@@ -979,11 +969,32 @@ mod tests {
         gamma.unit = "γ".into();
         remember_window(&mut gamma, 0.0, 2.0);
         (gamma.lo, gamma.hi) = (0.0, 2.0);
-        gamma.integrals[0] = vec![0.5, 1.5, 3.0];
+        gamma.integrals = Arc::new([vec![0.5, 1.5, 3.0], Vec::new(), Vec::new()]);
         assert_eq!(
             integral_limits(&gamma, 0),
             (0.0, 2.0),
             "γ = 1 stays mid-ramp"
         );
+    }
+    #[test]
+    fn a_shape_product_that_overflows_is_rejected() {
+        // u32::MAX^3 wraps usize before the length check can see it.
+        assert!(grid_from(
+            vec![0.0; 2],
+            Vec::new(),
+            Vec::new(),
+            [u32::MAX; 3],
+            [0.0; 3],
+            [1.0; 3],
+            0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            0,
+            0,
+            None,
+        )
+        .is_none());
     }
 }

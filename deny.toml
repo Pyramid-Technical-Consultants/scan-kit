@@ -17,6 +17,8 @@ ignore = [
     { id = "RUSTSEC-2026-0192", reason = "transitive via fontdue; no upgrade" },
     # krilla 0.8 shapes report text with rustybuzz; no krilla release switches to harfrust yet.
     { id = "RUSTSEC-2026-0206", reason = "transitive via krilla; no upgrade" },
+    # chrono 0.4 is unmaintained. scan-kit-io calls it, and rmcp, suppaftp, and trash still require it.
+    { id = "RUSTSEC-2026-0543", reason = "direct and transitive; no upgrade" },
 ]
 
 [licenses]
@@ -32,6 +34,8 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     "BSL-1.0",
+    # libbz2-rs-sys license id (SPDX since license list 3.16).
+    "bzip2-1.0.6",
 ]
 confidence-threshold = 0.8
 

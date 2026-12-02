@@ -26,8 +26,15 @@ pub struct DeviceInfo {
 
 /// Scan a CIDR subnet for IGX devices and return the tool result payload.
 pub fn scan_subnet(cidr: &str) -> Result<Value, String> {
+    scan_subnet_with(cidr, &probe_device)
+}
+
+fn scan_subnet_with(
+    cidr: &str,
+    probe: &(dyn Fn(&str) -> Option<DeviceInfo> + Sync),
+) -> Result<Value, String> {
     let hosts = subnet_hosts(cidr)?;
-    let found = scan(&hosts, &probe_device);
+    let found = scan(&hosts, probe);
     Ok(json!({
         "devices": found
             .iter()
@@ -130,7 +137,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{probe_device, scan, scan_subnet, subnet_hosts, DeviceInfo};
+    use super::{probe_device, scan, scan_subnet_with, subnet_hosts, DeviceInfo};
 
     #[test]
     fn a_cidr_expands_to_its_hosts() {
@@ -213,13 +220,17 @@ mod tests {
     fn probe_device_returns_none_when_the_host_is_dead() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
         assert!(probe_device(&format!("127.0.0.1:{port}")).is_none());
     }
 
     #[test]
     fn scan_subnet_reports_a_devices_list() {
-        let result = scan_subnet("127.0.0.1").unwrap();
+        let result = scan_subnet_with("127.0.0.1", &|_| None).unwrap();
         assert_eq!(result["devices"], json!([]));
     }
 }

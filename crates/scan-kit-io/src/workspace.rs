@@ -139,7 +139,10 @@ pub(crate) fn assemble(space: Workspace) -> (Vec<Panel>, VolumeMark) {
         },
         shape: [nx as u32, ny as u32, nz as u32],
         origin: space.dose.origin,
-        voxel: space.dose.voxel,
+        // Panel extents clamp spacing via axis(); the raymarch mark must
+        // agree or a non-positive spacing paints a zero-step volume.
+        voxel: space.dose.spacing[0].max(1e-6),
+        spacing: space.dose.spacing,
         ramp: space.ramp,
         lo: space.lo,
         hi: space.hi,
@@ -159,6 +162,7 @@ pub(crate) fn assemble(space: Workspace) -> (Vec<Panel>, VolumeMark) {
         plans: Vec::new(),
         companions: Vec::new(),
         integrals: Vec::new(),
+        prepared: None,
     };
     (panels, mark)
 }
@@ -179,9 +183,9 @@ fn image_panel(space: &Workspace, cell: CellView) -> Panel {
             1,
             1,
             volume.origin[0],
-            volume.origin[0] + nx as f32 * volume.voxel,
+            volume.origin[0] + nx as f32 * volume.axis(0),
             volume.origin[2],
-            volume.origin[2] + nz as f32 * volume.voxel,
+            volume.origin[2] + nz as f32 * volume.axis(2),
         ),
         CellView::Sagittal => (
             "Sagittal",
@@ -189,9 +193,9 @@ fn image_panel(space: &Workspace, cell: CellView) -> Panel {
             1,
             1,
             volume.origin[1],
-            volume.origin[1] + ny as f32 * volume.voxel,
+            volume.origin[1] + ny as f32 * volume.axis(1),
             volume.origin[2],
-            volume.origin[2] + nz as f32 * volume.voxel,
+            volume.origin[2] + nz as f32 * volume.axis(2),
         ),
         CellView::Volume => (
             "3D",
@@ -199,9 +203,9 @@ fn image_panel(space: &Workspace, cell: CellView) -> Panel {
             1,
             1,
             volume.origin[0],
-            volume.origin[0] + nx as f32 * volume.voxel,
+            volume.origin[0] + nx as f32 * volume.axis(0),
             volume.origin[1],
-            volume.origin[1] + ny as f32 * volume.voxel,
+            volume.origin[1] + ny as f32 * volume.axis(1),
         ),
         CellView::Axial => (
             "Axial",
@@ -209,9 +213,9 @@ fn image_panel(space: &Workspace, cell: CellView) -> Panel {
             1,
             1,
             volume.origin[0],
-            volume.origin[0] + nx as f32 * volume.voxel,
+            volume.origin[0] + nx as f32 * volume.axis(0),
             volume.origin[1],
-            volume.origin[1] + ny as f32 * volume.voxel,
+            volume.origin[1] + ny as f32 * volume.axis(1),
         ),
     };
     let series = vec![Series::Heatmap {
@@ -256,7 +260,10 @@ fn plot_panel(space: &Workspace, kind: PlotKind) -> Panel {
         PlotKind::Gamma => {
             let (title, series) = gamma_panel(space);
             let y_label = match space.gamma {
-                Some((_, rate)) => format!("Voxels · {rate:.0}% {}", gamma_verdict(rate)),
+                Some((_, rate)) if rate.is_nan() => "Voxels · —".into(),
+                Some((_, rate)) => {
+                    format!("Voxels · {:.0}% {}", rate.floor(), gamma_verdict(rate))
+                }
                 None => "Voxels".into(),
             };
             (title, series, y_label)
@@ -299,7 +306,18 @@ fn gamma_verdict(rate: f32) -> &'static str {
 }
 
 fn gamma_heading(rate: f32) -> String {
-    format!("Gamma Histogram  {rate:.0}% {}", gamma_verdict(rate))
+    // Zero scored voxels is "not evaluated" — TG-218 pass/fail asserts a
+    // comparison happened, and there was none.
+    if rate.is_nan() {
+        return "Gamma Histogram  —".into();
+    }
+    // Truncate — 94.6% rounding up to "95" would cross the action boundary
+    // the verdict itself cites.
+    format!(
+        "Gamma Histogram  {:.0}% {}",
+        rate.floor(),
+        gamma_verdict(rate)
+    )
 }
 
 fn gamma_panel(space: &Workspace) -> (String, Vec<Series>) {
@@ -344,8 +362,8 @@ pub(crate) fn field_extent(volume: &Volume, fraction: f32, per_slice: bool) -> O
     if nx == 0 || ny == 0 || nz == 0 {
         return None;
     }
-    let plane = nx * ny;
-    let values = volume.values.get(..plane * nz)?;
+    let plane = nx.checked_mul(ny)?;
+    let values = volume.values.get(..plane.checked_mul(nz)?)?;
     let mut x0 = nx;
     let mut x1 = 0usize;
     let mut y0 = ny;
@@ -421,15 +439,14 @@ pub(crate) fn field_extent(volume: &Volume, fraction: f32, per_slice: bool) -> O
     if x1 <= x0 || y1 <= y0 || z1 <= z0 {
         return None;
     }
-    let voxel = volume.voxel;
     let origin = volume.origin;
     Some([
-        origin[0] + x0 as f32 * voxel,
-        origin[0] + x1 as f32 * voxel,
-        origin[1] + y0 as f32 * voxel,
-        origin[1] + y1 as f32 * voxel,
-        origin[2] + z0 as f32 * voxel,
-        origin[2] + z1 as f32 * voxel,
+        origin[0] + x0 as f32 * volume.axis(0),
+        origin[0] + x1 as f32 * volume.axis(0),
+        origin[1] + y0 as f32 * volume.axis(1),
+        origin[1] + y1 as f32 * volume.axis(1),
+        origin[2] + z0 as f32 * volume.axis(2),
+        origin[2] + z1 as f32 * volume.axis(2),
     ])
 }
 
@@ -507,20 +524,39 @@ fn span(series: &[Series]) -> (f32, f32, f32, f32) {
                     }
                 }
             }
+            Series::Guide { xs, ys, .. } => {
+                // Guides draw real geometry (the gamma = 1 line) - leaving
+                // them out of the fit clips the guide at the data range.
+                for (x, y) in xs.iter().zip(ys) {
+                    if x.is_finite() && y.is_finite() {
+                        xmin = xmin.min(*x);
+                        xmax = xmax.max(*x);
+                        ymin = ymin.min(*y);
+                        ymax = ymax.max(*y);
+                    }
+                }
+            }
             Series::Bars { edges, counts, .. } => {
                 for edge in edges {
-                    xmin = xmin.min(*edge);
-                    xmax = xmax.max(*edge);
+                    if edge.is_finite() {
+                        xmin = xmin.min(*edge);
+                        xmax = xmax.max(*edge);
+                    }
                 }
                 for count in counts {
-                    ymin = ymin.min(0.0);
-                    ymax = ymax.max(*count);
+                    if count.is_finite() {
+                        ymin = ymin.min(0.0);
+                        ymax = ymax.max(*count);
+                    }
                 }
             }
             _ => {}
         }
     }
     if !xmin.is_finite() {
+        return (0.0, 1.0, 0.0, 1.0);
+    }
+    if !(xmin <= xmax && ymin <= ymax) {
         return (0.0, 1.0, 0.0, 1.0);
     }
     if (xmax - xmin).abs() < 1e-4 {
@@ -564,7 +600,9 @@ fn profile_series<'a>(
 fn gamma_counts(volume: &Volume) -> [f32; 20] {
     let mut counts = [0.0f32; 20];
     for value in &volume.values {
-        if !value.is_finite() || *value <= 0.0 {
+        // NaN means the voxel was never evaluated — a scored γ = 0 is a
+        // perfect match and belongs in the first bin.
+        if !value.is_finite() || *value < 0.0 {
             continue;
         }
         let bin = ((*value / 2.0) * 20.0).floor() as usize;
@@ -620,6 +658,12 @@ pub(crate) fn overlay_sessions(
     volumes: &[Volume],
     at: [f32; 3],
     gamma: &[Volume],
+    // Under compare:gamma|difference `volumes` is a residual field — DVH
+    // needs the measured cubes.
+    measured: &[Volume],
+    // The gamma-to-lateral fallback retitles the panel; the dose label is
+    // not derivable from the cubes.
+    dose_label: &str,
 ) {
     if volumes.len() < 2 {
         return;
@@ -632,9 +676,22 @@ pub(crate) fn overlay_sessions(
         panel.series = profile_series(PlotKind::Lateral, volumes.iter(), at);
         fit_panel(panel);
     } else if title.starts_with("dvh") {
-        panel.series = volumes.iter().map(dvh_line).collect();
+        panel.series = measured.iter().map(dvh_line).collect();
         fit_panel(panel);
-    } else if title.starts_with("gamma") && gamma.len() > 1 {
+    } else if title.starts_with("gamma")
+        && gamma
+            .iter()
+            .all(|v| !v.values.iter().any(|x| x.is_finite()))
+    {
+        // No scored gamma (analytic run, no TPS dose, beam filter) - the
+        // second default cell would otherwise draw flat zero "curves" that
+        // read as a passing gamma.
+        panel.series = profile_series(PlotKind::Lateral, volumes.iter(), at);
+        panel.title = "Lateral".into();
+        panel.y_label = dose_label.into();
+        panel.x_label = "Across the beam from the crosshair (mm)".into();
+        fit_panel(panel);
+    } else if title.starts_with("gamma") {
         panel.series = gamma_lines(gamma);
         panel.xmin = 0.0;
         panel.xmax = 2.0;
@@ -684,6 +741,27 @@ mod tests {
         assert!(gamma_heading(95.0).ends_with("pass"));
         assert!(gamma_heading(90.0).ends_with("action"));
         assert!(gamma_heading(89.9).ends_with("fail"));
+        // The shown rate must not round up past the verdict's boundary.
+        assert!(gamma_heading(94.9).contains("94%"));
+        assert!(gamma_heading(94.9).ends_with("action"));
+        assert!(gamma_heading(89.99).contains("89%"));
+    }
+
+    #[test]
+    fn a_zero_gamma_counts_as_a_scored_match() {
+        let volume = Volume {
+            origin: [0.0; 3],
+            shape: [4, 1, 1],
+            spacing: [1.0; 3],
+            values: vec![0.0, 0.5, f32::NAN, 2.5],
+        };
+        let counts = gamma_counts(&volume);
+        // A scored gamma = 0 is a perfect match and belongs in the first
+        // bin — only NaN (never evaluated) is skipped.
+        assert_eq!(counts[0], 1.0);
+        assert_eq!(counts[5], 1.0);
+        assert_eq!(counts[19], 1.0);
+        assert_eq!(counts.iter().sum::<f32>(), 3.0);
     }
 
     #[test]
@@ -691,13 +769,13 @@ mod tests {
         let low = Volume {
             origin: [0.0; 3],
             shape: [1, 1, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0, 3.0],
         };
         let high = Volume {
             origin: [0.0; 3],
             shape: [1, 1, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![2.0, 8.0],
         };
         let mut panel = Panel {
@@ -712,7 +790,8 @@ mod tests {
             x_labels: Vec::new(),
             equal: false,
         };
-        overlay_sessions(&mut panel, &[low, high], [0.5, 0.5, 0.5], &[]);
+        let volumes = [low, high];
+        overlay_sessions(&mut panel, &volumes, [0.5, 0.5, 0.5], &[], &volumes, "Dose");
         assert_eq!(panel.series.len(), 2);
         assert!(panel.ymax >= 8.0, "{}", panel.ymax);
     }
@@ -722,13 +801,13 @@ mod tests {
         let measured = Volume {
             origin: [0.0; 3],
             shape: [1, 1, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0, 3.0],
         };
         let plan = Volume {
             origin: [0.0; 3],
             shape: [1, 1, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0, 9.0],
         };
         let mut panel = Panel {
@@ -765,7 +844,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, -4.0],
             shape: [2, 2, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![0.0, 1.0, 0.2, 0.4, 0.1, 0.3, 0.5, 2.0],
         };
         let gamma = Volume {
@@ -806,10 +885,10 @@ mod tests {
             };
             let (panels, mark) = assemble(space);
             assert_eq!(panels.len(), 6, "{kind:?}");
-            assert!(
-                !panels[4].series.is_empty() || kind == PlotKind::Gamma,
-                "{kind:?}"
-            );
+            // The fixture supplies gamma data, so the panel must carry
+            // series for every kind — no carve-out for the one case that
+            // could actually regress.
+            assert!(!panels[4].series.is_empty(), "{kind:?}");
             assert_eq!(mark.values.len(), 8);
             assert!(panels.iter().any(|panel| panel.title.starts_with("3D")));
             assert_eq!(panels[0].x_label, "X (mm)");
@@ -855,7 +934,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [5, 1, 2],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values,
         };
         let slice = field_extent(&volume, 0.5, true).unwrap();
@@ -867,5 +946,18 @@ mod tests {
             ..volume
         };
         assert_eq!(field_extent(&short, 0.5, true), None);
+    }
+
+    #[test]
+    fn a_hostile_shape_does_not_overflow_the_extent_math() {
+        // shape/values are pub — an inconsistent volume must return None,
+        // not overflow nx*ny into a panic or a wrapped slice range.
+        let volume = Volume {
+            origin: [0.0; 3],
+            shape: [usize::MAX, usize::MAX, 1],
+            spacing: [1.0; 3],
+            values: vec![1.0],
+        };
+        assert_eq!(field_extent(&volume, 0.5, true), None);
     }
 }

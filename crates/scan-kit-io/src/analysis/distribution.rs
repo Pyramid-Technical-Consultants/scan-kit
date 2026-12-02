@@ -11,8 +11,8 @@ use serde_json::Value;
 use crate::histogram::{bin_button, bins_control, hist_bin_count, histogram_panel};
 
 use super::{
-    col, control, drew_line, finite_col, flag, guide, labeled, panel, pick, placed, scene,
-    slice_table, spot_table, stroke, text, timeslice_metric, MARK,
+    col, consumes_slot, control, drew_line, finite_col, flag, guide, labeled, panel, pick, placed,
+    scene, slice_table, spot_table, stroke, text, timeslice_metric, MARK,
 };
 
 const DRAW_CHOICES: &[(&str, &str)] = &[
@@ -179,7 +179,17 @@ fn kept_pairs(
             continue;
         }
         if timed {
-            let time = clock.get(index).copied().unwrap_or(f32::NAN);
+            // Same extrapolation as trace_span — rows past a short clock
+            // continue from the last real timestamp at the sample rate.
+            let time = clock
+                .get(index)
+                .copied()
+                .or_else(|| {
+                    clock.last().map(|last| {
+                        last + (index + 1 - clock.len()) as f32 * crate::tables::SAMPLE_S
+                    })
+                })
+                .unwrap_or(f32::NAN);
             if !time.is_finite() {
                 continue;
             }
@@ -201,7 +211,7 @@ pub(super) fn distribution_limits(mode: &str, samples: &[f32]) -> (f32, f32) {
         let mut positive: Vec<f32> = samples
             .iter()
             .copied()
-            .filter(|value| *value > 0.0)
+            .filter(|value| value.is_finite() && *value > 0.0)
             .collect();
         let hi = percentile_at(&mut positive, 0.9995).max(1.0);
         (0.0, hi)
@@ -225,14 +235,16 @@ pub(super) fn distribution_limits(mode: &str, samples: &[f32]) -> (f32, f32) {
         } else {
             let lo = percentile_at(&mut finite, 0.0005);
             let hi = percentile_at(&mut finite, 0.9995);
-            let mid = 0.5 * (lo + hi);
+            // lo + hi overflows on extreme-but-finite columns — midpoint
+            // and the pad below must survive f32::MAX samples.
+            let mid = lo.midpoint(hi);
             let half = (mid - lo).max(hi - mid).max(0.5);
             (mid - half, mid + half)
         }
     };
     // A little past the spots so they are not drawn on the frame.
     let pad = ((hi - lo) * 0.06).max(1.0e-4);
-    (lo - pad, hi + pad)
+    ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX))
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -351,11 +363,20 @@ fn padded_span(values: &[f32]) -> (f32, f32) {
             hi = hi.max(*value);
         }
     }
-    if !lo.is_finite() || hi <= lo {
+    // Empty or all-non-finite keeps the fallback — lo is finite MAX there.
+    if lo > hi {
         return (0.0, 1.0);
     }
+    // A constant column has no span to pad — pad around the value like
+    // density_range, or every density/contour sample falls off-grid.
+    if hi == lo {
+        // Same representability ceiling as uniform_edges — a fixed 0.5 pad
+        // rounds away for |lo| above ~2^23 and collapses x0 == x1.
+        let pad = (lo.abs() * f32::EPSILON).max(0.5);
+        return ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX));
+    }
     let pad = ((hi - lo) * 0.04).max(1e-4);
-    (lo - pad, hi + pad)
+    ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX))
 }
 
 struct DrawnColumn {
@@ -601,18 +622,21 @@ fn column_scene(
             } else {
                 kept_pairs(table, x_key, y_key, segments, false)
             };
-            if xs.is_empty() {
-                continue;
+            if histograms {
+                // One entry per cloud — a session without timed pairs falls
+                // back to its full pairs, like the empty-windowed consumer.
+                let (hx, hy) = if times.is_empty() {
+                    (xs.clone(), ys.clone())
+                } else {
+                    let (hx, hy, _) = kept_pairs(table, x_key, y_key, segments, false);
+                    (hx, hy)
+                };
+                windowed.push((hx, hy));
             }
-            if histograms && !times.is_empty() {
-                let (hx, hy, _) = kept_pairs(table, x_key, y_key, segments, false);
-                if !hx.is_empty() {
-                    windowed.push((hx, hy));
-                }
-            }
+            // An empty cloud still holds this session's palette slot.
             clouds.push((xs, ys, times));
         }
-        if !clouds.is_empty() {
+        if clouds.iter().any(|(xs, _, _)| !xs.is_empty()) {
             columns.push(DrawnColumn {
                 name,
                 clouds,
@@ -687,7 +711,14 @@ fn column_scene(
             series.push(guide(vec![lo, hi], vec![lo, hi]));
         }
         for (xs, ys, times) in &column.clouds {
-            series.extend(cloud_series(xs, ys, times, kind));
+            let mut marks = cloud_series(xs, ys, times, kind);
+            // A contour too sparse to draw (or drawing only alpha-0
+            // isolines) still holds its palette slot — the placeholder
+            // also keeps those marks linked to this session's color.
+            if !marks.iter().any(consumes_slot) && matches!(kind, CloudDraw::Contour { .. }) {
+                marks.insert(0, stroke(Vec::new(), Vec::new(), false));
+            }
+            series.extend(marks);
         }
         let mut top = panel(String::new(), lo, hi, lo, hi, series);
         top.equal = true;
@@ -776,16 +807,19 @@ fn confidence_scene(
             for (slot, pass) in keep.iter_mut().zip(&other) {
                 *slot = *slot && *pass;
             }
+            // A shorter confidence table must not leave its tail
+            // peaks-only — masked_pairs reads a missing slot as pass.
+            for slot in keep.iter_mut().skip(other.len()) {
+                *slot = false;
+            }
             let (xs, ys) = masked_pairs(
                 peaks.get(peak_key).map(Vec::as_slice).unwrap_or(&[]),
                 confidence.get(conf_key).map(Vec::as_slice).unwrap_or(&[]),
                 &keep,
             );
-            if !xs.is_empty() {
-                clouds.push((xs, ys));
-            }
+            clouds.push((xs, ys));
         }
-        if clouds.is_empty() {
+        if clouds.iter().all(|(xs, _)| xs.is_empty()) {
             continue;
         }
         if draw == "density" || draw == "contour" {
@@ -812,7 +846,14 @@ fn confidence_scene(
             };
             let series = clouds
                 .iter()
-                .flat_map(|(xs, ys)| cloud_series(xs, ys, &[], kind))
+                .flat_map(|(xs, ys)| {
+                    let mut marks = cloud_series(xs, ys, &[], kind);
+                    if !marks.iter().any(consumes_slot) && matches!(kind, CloudDraw::Contour { .. })
+                    {
+                        marks.insert(0, stroke(Vec::new(), Vec::new(), false));
+                    }
+                    marks
+                })
                 .collect::<Vec<_>>();
             if !series.is_empty() {
                 panels.push(panel(title.to_owned(), x0, x1, y0, y1, series));
@@ -854,6 +895,9 @@ fn coverage_scene(root: &Path, session_ids: &[String], segments: &[Segment]) -> 
             let metrics =
                 spot_coverage_metrics(None, col(&table, x_key), col(&table, y_key), &keep);
             if metrics.is_empty() {
+                // A session with no coverage data draws nothing but must
+                // still hold its palette slot.
+                series.push(stroke(Vec::new(), Vec::new(), false));
                 continue;
             }
             series.push(stroke(
@@ -896,7 +940,12 @@ fn spot_coverage_metrics(
             if !value.is_finite() {
                 continue;
             }
-            value.round() as i32
+            let rounded = value.round();
+            // Past i32 range the cast saturates — distinct spots would merge.
+            if rounded.abs() >= 2e9 {
+                continue;
+            }
+            rounded as i32
         } else {
             i as i32
         };
@@ -926,4 +975,48 @@ fn spot_coverage_metrics(
         .map(|(x, y)| x.min(y))
         .filter(|value| value.is_finite())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_finite_columns_produce_finite_limits() {
+        let samples = vec![-f32::MAX, f32::MAX];
+        assert_eq!(
+            distribution_limits("spots", &samples),
+            (-f32::MAX, f32::MAX)
+        );
+        assert_eq!(padded_span(&samples), (-f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn a_short_clock_extrapolates_like_the_trace() {
+        // trace_span continues a short clock at the sample rate — kept_pairs
+        // must land those rows in the same window, not drop them.
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("x".to_string(), vec![1.0, 2.0, 3.0, 4.0]);
+        table.insert("y".to_string(), vec![1.0, 2.0, 3.0, 4.0]);
+        table.insert("time_s".to_string(), vec![0.0, 0.001]);
+        let (ox, _oy, ot) = kept_pairs(&table, "x", "y", &[], true);
+        assert_eq!(ox.len(), 4);
+        assert_eq!(ot.len(), 4);
+        assert!((ot[3] - 0.003).abs() < 1e-6, "{}", ot[3]);
+    }
+
+    #[test]
+    fn a_constant_column_still_spans_its_value() {
+        // Density/contour panels drop samples outside the frame — collapsing
+        // a constant column to (0, 1) blanks the panel wherever data lives.
+        assert_eq!(padded_span(&[100.0; 4]), (99.5, 100.5));
+    }
+
+    #[test]
+    fn an_empty_or_non_finite_column_keeps_the_fallback() {
+        // lo starts at finite f32::MAX — a plain !lo.is_finite() check would
+        // fall through and return the reversed (MAX, MIN) span.
+        assert_eq!(padded_span(&[]), (0.0, 1.0));
+        assert_eq!(padded_span(&[f32::NAN, f32::INFINITY]), (0.0, 1.0));
+    }
 }

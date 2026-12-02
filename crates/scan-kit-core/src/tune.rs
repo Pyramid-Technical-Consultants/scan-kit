@@ -199,8 +199,16 @@ fn tune_sigma(
     params: &Value,
     session_label: &str,
 ) -> Result<(String, Vec<String>, Vec<String>, Vec<Vec<Value>>, bool), String> {
-    let tolerance = number(params, "sigma_tolerance_percent", 20.0).max(0.0);
-    let headroom = number(params, "sigma_lower_headroom_percent", 1.0).max(0.0);
+    let tolerance = number(params, "sigma_tolerance_percent", 20.0)?.max(0.0);
+    // At >=100 the band degenerates to [0, inf) - coverage reads 100% green
+    // for any sigma and the tune means nothing.
+    if tolerance >= 100.0 {
+        return Err("sigma tolerance must be below 100%".into());
+    }
+    let headroom = number(params, "sigma_lower_headroom_percent", 1.0)?.max(0.0);
+    if headroom >= 100.0 {
+        return Err("sigma lower headroom must be below 100%".into());
+    }
     let mut warnings = Vec::new();
     let mut rows = Vec::new();
     let mut updates = 0;
@@ -227,6 +235,7 @@ fn tune_sigma(
                 .filter(|(_, child)| is_sigma_band(child))
                 .map(|(index, _)| index)
                 .collect();
+            let mut claimed = vec![false; spots.energy.len()];
             for band_index in bands {
                 let band = &chamber.children[band_index];
                 let (min_e, max_e, k1, k2, k3, old) = match band_coeffs(band) {
@@ -236,12 +245,12 @@ fn tune_sigma(
                 if k1.abs() > 1e-12 || k2.abs() > 1e-12 || k3.abs() > 1e-12 {
                     continue;
                 }
-                let samples = paired(&spots.energy, sigmas, min_e, max_e);
+                let samples = paired(&spots.energy, sigmas, min_e, max_e, &mut claimed);
                 if samples.is_empty() {
                     continue;
                 }
                 let new_k0 = band_k0(&samples, tolerance, headroom);
-                if !new_k0.is_finite() {
+                if !new_k0.is_finite() || new_k0 <= 0.0 {
                     continue;
                 }
                 let inside_after = inside_fraction(&samples, new_k0, tolerance);
@@ -467,11 +476,12 @@ fn tune_offset(
             warnings.push(format!("Could not compute offset correction for {device}."));
             continue;
         }
-        let old = chamber.children[offset_index]
-            .text
-            .trim()
-            .parse::<f64>()
-            .unwrap_or(0.0);
+        let Ok(old) = chamber.children[offset_index].text.trim().parse::<f64>() else {
+            warnings.push(format!(
+                "{device}: unreadable stored offset, left unchanged."
+            ));
+            continue;
+        };
         let new_offset = old - correction;
         if correction.abs() > max_correction {
             max_correction = correction.abs();
@@ -574,10 +584,17 @@ fn tune_distance(
             ));
             continue;
         };
-        if (fit.gain - 1.0).abs() > 0.25 {
+        if !fit.gain.is_finite() || (fit.gain - 1.0).abs() > 0.25 {
             warnings.push(format!(
                 "{device}: fitted gain {:.4} is too far from 1 to be a distance calibration; left unchanged.",
                 fit.gain
+            ));
+            continue;
+        }
+        if !fit.bias.is_finite() || fit.bias.abs() > 100.0 {
+            warnings.push(format!(
+                "{device}: fitted offset bias {:.4} mm is implausible; left unchanged.",
+                fit.bias
             ));
             continue;
         }
@@ -617,9 +634,24 @@ fn tune_distance(
                 off_after.clone()
             };
         processed += 1;
-        if sdd_after != sdd_before || off_after != off_before {
+        let mut wrote = false;
+        if !old_sdd.is_finite() {
+            warnings.push(format!(
+                "{device}: unreadable source_to_device_distance_mm, left unchanged."
+            ));
+        } else if sdd_after != sdd_before {
             chamber.children[sdd_index].text = sdd_after.clone();
+            wrote = true;
+        }
+        if !old_offset.is_finite() {
+            warnings.push(format!(
+                "{device}: unreadable zero_offset_at_iso_mm, left unchanged."
+            ));
+        } else if off_after != off_before {
             chamber.children[offset_index].text = off_after.clone();
+            wrote = true;
+        }
+        if wrote {
             updates += 1;
         }
         if delta_pct.abs() > largest.2.abs() {
@@ -742,8 +774,8 @@ fn tune_kmu(
         _ => 0,
     };
     let mode = text(params, "primary_mode", "unchanged");
-    let known = number(params, "known_mu", f64::NAN);
-    let percent = number(params, "percent", 0.0);
+    let known = number(params, "known_mu", f64::NAN)?;
+    let percent = number(params, "percent", 0.0)?;
     let mut warnings = Vec::new();
     let primary_mu = &spots.mu[primary];
     if primary_mu
@@ -780,8 +812,18 @@ fn tune_kmu(
             known
         }
         "percent" => {
-            if percent <= -100.0 {
-                warnings.push("Percent adjustment must be greater than -100.".into());
+            if percent < -99.0 {
+                warnings.push(
+                    "Percent adjustment must be at least -99 - past that the MU target collapses."
+                        .into(),
+                );
+                return empty_kmu(warnings);
+            }
+            if percent > 100.0 {
+                warnings.push(
+                    "Percent adjustment must be at most +100 — a larger value would more than double the MU target."
+                        .into(),
+                );
                 return empty_kmu(warnings);
             }
             sum_pri * (1.0 + percent / 100.0)
@@ -1047,15 +1089,14 @@ fn mu_gain(chamber: &Elem) -> Option<(Vec<usize>, String, f64)> {
 
 fn family_of(name: &str) -> Option<usize> {
     let upper = name.trim().to_ascii_uppercase();
-    if upper.starts_with("IC_1") {
-        Some(0)
-    } else if upper.starts_with("IC_2") {
-        Some(1)
-    } else if upper.starts_with("IC_3") {
-        Some(2)
-    } else {
-        None
+    for (index, prefix) in ["IC_1", "IC_2", "IC_3"].iter().enumerate() {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with('_') {
+                return Some(index);
+            }
+        }
     }
+    None
 }
 
 fn device_on_path(root: &Elem, path: &[usize]) -> String {
@@ -1107,34 +1148,54 @@ fn is_sigma_band(elem: &Elem) -> bool {
 }
 
 fn band_coeffs(elem: &Elem) -> Option<(f64, f64, f64, f64, f64, f64)> {
-    let min_e = elem.attr("min_energy")?.parse::<f64>().ok()?;
-    let max_e = elem.attr("max_energy")?.parse::<f64>().ok()?;
+    let min_e = elem.attr("min_energy")?.trim().parse::<f64>().ok()?;
+    let max_e = elem.attr("max_energy")?.trim().parse::<f64>().ok()?;
     if !min_e.is_finite() || !max_e.is_finite() {
         return None;
     }
+    // A non-finite coefficient (NaN parses) would slip a band past the
+    // min/max skip guard and poison the fit.
     let coeff = |name: &str| {
-        elem.attr(name)
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0.0)
+        elem.attr(name)?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
     };
     Some((
         min_e,
         max_e,
-        coeff("K1"),
-        coeff("K2"),
-        coeff("K3"),
-        coeff("K0"),
+        coeff("K1")?,
+        coeff("K2")?,
+        coeff("K3")?,
+        coeff("K0")?,
     ))
 }
 
-fn paired(energy: &[f64], values: &[f64], min_e: f64, max_e: f64) -> Vec<f64> {
+fn paired(
+    energy: &[f64],
+    values: &[f64],
+    min_e: f64,
+    max_e: f64,
+    claimed: &mut [bool],
+) -> Vec<f64> {
+    // expected_mm resolves a spot to the FIRST band containing it - a spot
+    // on a shared boundary must not sample for both sides.
     energy
         .iter()
         .zip(values)
-        .filter(|(energy, value)| {
-            energy.is_finite() && value.is_finite() && **energy >= min_e && **energy <= max_e
+        .zip(claimed.iter_mut())
+        .filter(|((energy, value), used)| {
+            !**used
+                && energy.is_finite()
+                && value.is_finite()
+                && **energy >= min_e
+                && **energy <= max_e
         })
-        .map(|(_, value)| *value)
+        .map(|((_, value), used)| {
+            *used = true;
+            *value
+        })
         .collect()
 }
 
@@ -1142,7 +1203,7 @@ fn band_k0(sigmas: &[f64], tolerance: f64, headroom: f64) -> f64 {
     let min = sigmas
         .iter()
         .copied()
-        .filter(|value| value.is_finite())
+        .filter(|value| value.is_finite() && *value > 0.0)
         .fold(f64::INFINITY, f64::min);
     if !min.is_finite() {
         return f64::NAN;
@@ -1166,8 +1227,10 @@ fn inside_fraction(sigmas: &[f64], k0: f64, tolerance: f64) -> f64 {
     if !k0.is_finite() || k0 == 0.0 {
         return f64::NAN;
     }
-    let lower = (k0 * (1.0 - tolerance / 100.0)).max(0.0);
-    let upper = (k0 * (1.0 + tolerance / 100.0)).max(0.0);
+    // band_k0 derives k0 as adjusted/(1-f); recomputing k0*(1-f) can round
+    // the edge one ulp past the sample that anchored it - absorb that ulp.
+    let lower = (k0 * (1.0 - tolerance / 100.0)).max(0.0).next_down();
+    let upper = (k0 * (1.0 + tolerance / 100.0)).max(0.0).next_up();
     let mut inside = 0usize;
     let mut total = 0usize;
     for sigma in sigmas {
@@ -1241,7 +1304,7 @@ fn reduce(values: &[f64], weights: &[f64], mode: &str) -> f64 {
         "min_max_midpoint" => {
             let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
             let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            (min + max) / 2.0
+            min * 0.5 + max * 0.5
         }
         "weighted_average" => {
             let mut num = 0.0;
@@ -1451,7 +1514,7 @@ fn median(values: &[f64]) -> f64 {
     if sorted.len() % 2 == 1 {
         sorted[mid]
     } else {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
+        sorted[mid - 1] * 0.5 + sorted[mid] * 0.5
     }
 }
 
@@ -1493,7 +1556,8 @@ fn text_f64(text: &str) -> f64 {
 
 fn format_k0(value: f64) -> String {
     if !value.is_finite() {
-        return "0".into();
+        // Fail loudly on re-parse - a written 0 would read as a real gain.
+        return "NaN".into();
     }
     if value.abs() >= 1000.0 || (value.abs() > 0.0 && value.abs() < 1e-4) {
         return format!("{value:.6E}");
@@ -1508,7 +1572,7 @@ fn format_k0(value: f64) -> String {
 
 fn format_distance(value: f64) -> String {
     if !value.is_finite() {
-        return "0".into();
+        return "NaN".into();
     }
     let text = format!("{value:.4}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
@@ -1519,12 +1583,14 @@ fn format_distance(value: f64) -> String {
     }
 }
 
-fn number(params: &Value, key: &str, fallback: f64) -> f64 {
-    params
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite())
-        .unwrap_or(fallback)
+fn number(params: &Value, key: &str, fallback: f64) -> Result<f64, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{key} must be a finite number")),
+    }
 }
 
 fn text(params: &Value, key: &str, fallback: &str) -> String {
@@ -1538,6 +1604,22 @@ fn text(params: &Value, key: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extreme_pair_still_has_a_finite_median() {
+        // low * 0.5 + high * 0.5 survives where (low + high) / 2.0 overflows.
+        assert_eq!(median(&[1e308, 1e308]), 1e308);
+    }
+
+    #[test]
+    fn a_mistyped_number_errors_instead_of_defaulting() {
+        assert!(number(&serde_json::json!({"k": "soon"}), "k", 1.0).is_err());
+        assert_eq!(number(&serde_json::json!({}), "k", 2.0).unwrap(), 2.0);
+        assert_eq!(
+            number(&serde_json::json!({"k": null}), "k", 2.0).unwrap(),
+            2.0
+        );
+    }
 
     #[test]
     fn sigma_k0_sits_above_the_smallest_spot() {
@@ -1642,5 +1724,40 @@ mod tests {
         let summary = result["summary"].as_str().unwrap();
         assert!(summary.contains("Max correction: 0.400 mm"));
         assert!(result["xml"].as_str().unwrap().contains("0.6"));
+    }
+
+    #[test]
+    fn family_of_requires_a_name_boundary() {
+        assert_eq!(family_of("IC_1_X"), Some(0));
+        assert_eq!(family_of("IC_2_HCC"), Some(1));
+        assert_eq!(family_of("IC_10_X"), None);
+        assert_eq!(family_of("IC_1X"), None);
+    }
+
+    #[test]
+    fn band_k0_ignores_nonpositive_samples() {
+        assert!(band_k0(&[0.0, -1.0], 20.0, 5.0).is_nan());
+        assert!(band_k0(&[0.0, 4.0], 20.0, 5.0).is_finite());
+    }
+
+    #[test]
+    fn a_malformed_coefficient_fails_the_band() {
+        let dom = parse_xml(
+            r#"<devices><band min_energy="70" max_energy="250" K0="5" K1="bad" K2="0" K3="0"/></devices>"#,
+        )
+        .unwrap();
+        assert!(band_coeffs(&dom.children[0]).is_none());
+        // NaN parses as f64 — a non-finite coefficient must fail the band
+        // like a malformed one does.
+        let nan = parse_xml(
+            r#"<devices><band min_energy="70" max_energy="250" K0="5" K1="NaN" K2="0" K3="0"/></devices>"#,
+        )
+        .unwrap();
+        assert!(band_coeffs(&nan.children[0]).is_none());
+        let ok = parse_xml(
+            r#"<devices><band min_energy="70" max_energy="250" K0="5" K1="1" K2="0" K3="0"/></devices>"#,
+        )
+        .unwrap();
+        assert!(band_coeffs(&ok.children[0]).is_some());
     }
 }

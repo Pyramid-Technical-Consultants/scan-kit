@@ -7,6 +7,9 @@ publish.workspace = true
 authors.workspace = true
 description = "Scan Kit domain operations and the MCP tool catalog"
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 

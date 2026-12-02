@@ -75,15 +75,6 @@ function scrubText(scrub: Scrub): string {
   });
 }
 
-function samePlay(left: Scrub, right: Scrub): boolean {
-  return (
-    left.on === right.on &&
-    left.speed === right.speed &&
-    left.window === right.window &&
-    Math.abs(left.at - right.at) < 1e-4
-  );
-}
-
 /**
  * Timeline and distribution follow the playhead in the plot. Scatter slices its
  * point buffer. Contour and density count that same slice. Commit when the window
@@ -123,6 +114,41 @@ export function useScrub(
   const pending = useRef(false);
 
   useEffect(() => {
+    // A control value this hook didn't commit (option restore, foreign
+    // writer) must re-seed local state — on/speed/window would otherwise
+    // stay at the mount-time values forever.
+    const last = lastSent.current;
+    if (
+      last.on !== reported.on ||
+      last.speed !== reported.speed ||
+      last.window !== reported.window
+    ) {
+      const at = Math.min(Math.max(0, reported.at), reported.end);
+      lastSent.current = {
+        ...last,
+        on: reported.on,
+        speed: reported.speed,
+        window: reported.window,
+        at,
+      };
+      setPlay((current) => ({
+        ...current,
+        on: reported.on,
+        speed: reported.speed,
+        window: reported.window,
+        at,
+      }));
+      // The re-seeded state must reach onMove too — the consumer serializes
+      // its own playhead into the next task, and a stale mirror would send
+      // the pre-reseed value back and clobber the restore. Disarming also
+      // stops the rAF loop, which update() alone can't reach.
+      const next = { ...scrubRef.current, on: reported.on, speed: reported.speed, window: reported.window, at };
+      scrubRef.current = next;
+      onMoveRef.current(next);
+    }
+  }, [reported.on, reported.speed, reported.window, reported.at, reported.end]);
+
+  useEffect(() => {
     commitRef.current = commit;
   }, [commit]);
 
@@ -137,9 +163,9 @@ export function useScrub(
       end: scrub.end,
       speed: scrub.speed,
       window: scrub.window,
-      layers: scrubRef.current.layers,
+      layers: scrub.layers,
     };
-  }, [scrub.on, scrub.at, scrub.end, scrub.speed, scrub.window]);
+  }, [scrub.on, scrub.at, scrub.end, scrub.speed, scrub.window, scrub.layers]);
 
   useEffect(() => {
     pending.current = false;
@@ -155,11 +181,21 @@ export function useScrub(
       layers: lastSent.current.layers,
     };
     if (controlValue == null) {
+      // The control vanished mid-commit — release the latch or every later
+      // commit is dropped until the next settled bump.
+      pending.current = false;
       return;
     }
     if (!cameraFollow) {
-      if (samePlay(lastSent.current, current)) {
-        lastSent.current = { ...lastSent.current, end: current.end };
+      // The backend echoes speed but never consumes it — a pace-only
+      // change must not burn a recompute. Adopt it silently like the
+      // cameraFollow branch does.
+      const sameCommit =
+        lastSent.current.on === current.on &&
+        lastSent.current.window === current.window &&
+        Math.abs(lastSent.current.at - current.at) < 1e-4;
+      if (sameCommit) {
+        lastSent.current = { ...lastSent.current, end: current.end, speed: current.speed };
         return;
       }
       if (pending.current) {
@@ -224,7 +260,15 @@ export function useScrub(
     let frame = 0;
     const step = (now: number) => {
       const current = scrubRef.current;
-      const dt = Math.max(0, (now - last) / 1000);
+      // A re-seed can disarm mid-play — stop at the next frame rather than
+      // driving the playhead to end under a scrub state that no longer is.
+      if (!current.on) {
+        setPlaying(false);
+        return;
+      }
+      // rAF pauses on hidden tabs — without a cap, the resume frame's dt
+      // is the whole hidden span and the playhead snaps to the end.
+      const dt = Math.min(0.25, Math.max(0, (now - last) / 1000));
       last = now;
       const at = Math.min(current.end, current.at + current.speed * dt);
       if (at !== current.at) {
@@ -245,6 +289,9 @@ export function useScrub(
 
   const update = (patch: Partial<Scrub>) => {
     const next = { ...scrubRef.current, ...patch };
+    // Keep the stored value inside the rendered clamp — an at > end would
+    // otherwise ride into follow()/commits forever past the tail.
+    next.at = Math.min(next.end, Math.max(0, next.at));
     if (!next.on || next.at !== scrubRef.current.at) {
       setPlaying(false);
     }

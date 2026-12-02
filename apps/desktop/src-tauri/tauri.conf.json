@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Scan Kit",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "identifier": "tech.pyramid.scan-kit",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,6 +30,9 @@
     "targets": "all",
     "resources": [
       "../../../licenses"
+    ],
+    "externalBin": [
+      "binaries/scan-kit-mcp"
     ],
     "icon": [
       "icons/32x32.png",

@@ -5,20 +5,21 @@
 //! the spot-file strip-to-mm fit when the device file is missing. A repeated
 //! `spot_no` starts that controller's own block, and the `.1` suffix matches pandas.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::discover;
 use scan_kit_core::{
     column_scale_factor, dose_error_pct, dose_per_mu, dose_ratio_pct, finite_minmax, g2_ic2_mm,
-    linear_fit, median_unstable, percentile_linear, radial_mm, remap, remap_g2_raw, remap_g3_raw,
-    remove_mean, scale_column, sigma_error_pct,
+    linear_fit, median_unstable, percentile_linear, radial_mm, remap_g2_raw, remap_g3_raw,
+    remap_g3_raw_reversed, remove_mean, scale_column, sigma_error_pct,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Sheet {
     pub(crate) num: BTreeMap<String, Vec<f32>>,
     pub(crate) wide: BTreeMap<String, Vec<f64>>,
@@ -77,51 +78,80 @@ fn file_len(path: &Path) -> u64 {
         .max(1)
 }
 
-struct BoundSlice {
+#[derive(Clone)]
+pub(crate) struct BoundSlice {
     session: String,
+    dir: PathBuf,
     take: SliceTake,
-    tail_done: bool,
+    tail_done: Arc<AtomicBool>,
 }
 
-fn bound_slice() -> &'static Mutex<Option<BoundSlice>> {
-    static BOUND: OnceLock<Mutex<Option<BoundSlice>>> = OnceLock::new();
-    BOUND.get_or_init(|| Mutex::new(None))
+// The binding is the reader's own context: a stage binds, reads, and clears on
+// one thread per poll, so a process-global would let a concurrent stage clobber
+// the window (or leak it into another caller's drain). One binding per thread;
+// scoped workers inherit a copy inside the bound window and share its EOF flag.
+thread_local! {
+    static BOUND: RefCell<Option<BoundSlice>> = const { RefCell::new(None) };
 }
 
-pub fn bind_slice(session: &str, take: SliceTake) {
-    *bound_slice().lock().unwrap_or_else(|err| err.into_inner()) = Some(BoundSlice {
-        session: session.to_owned(),
-        take,
-        tail_done: false,
+/// Snapshot of the bound slice for a scoped worker to install.
+pub(crate) fn inherit_slice() -> Option<BoundSlice> {
+    BOUND.with(|bound| bound.borrow().clone())
+}
+
+/// Installs an inherited binding on a scoped worker, restoring on drop. The
+/// tail_done flag is shared, so the worker's EOF publish reaches the binder.
+pub(crate) struct BoundScope(Option<BoundSlice>);
+
+impl BoundScope {
+    pub(crate) fn install(bound: BoundSlice) -> Self {
+        Self(BOUND.with(|cell| cell.borrow_mut().replace(bound)))
+    }
+}
+
+impl Drop for BoundScope {
+    fn drop(&mut self) {
+        BOUND.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+pub fn bind_slice(root: &Path, session: &str, take: SliceTake) {
+    let dir = crate::discover::session_directory(root, session);
+    BOUND.with(|bound| {
+        *bound.borrow_mut() = Some(BoundSlice {
+            session: session.to_owned(),
+            dir,
+            take,
+            tail_done: Arc::new(AtomicBool::new(false)),
+        });
     });
 }
 
 pub fn clear_slice() {
-    *bound_slice().lock().unwrap_or_else(|err| err.into_inner()) = None;
+    BOUND.with(|bound| *bound.borrow_mut() = None);
 }
 
 pub fn slice_tail_done() -> bool {
-    bound_slice()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .as_ref()
-        .is_some_and(|bound| bound.tail_done)
+    BOUND.with(|bound| {
+        bound
+            .borrow()
+            .as_ref()
+            .is_some_and(|bound| bound.tail_done.load(Ordering::Relaxed))
+    })
 }
 
 pub(crate) fn slice_is_bound() -> bool {
-    bound_slice()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .is_some()
+    BOUND.with(|bound| bound.borrow().is_some())
 }
 
 fn slice_for(session: &str) -> Option<SliceTake> {
-    bound_slice()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .as_ref()
-        .filter(|bound| bound.session == session)
-        .map(|bound| bound.take)
+    BOUND.with(|bound| {
+        bound
+            .borrow()
+            .as_ref()
+            .filter(|bound| bound.session == session)
+            .map(|bound| bound.take)
+    })
 }
 
 thread_local! {
@@ -158,23 +188,20 @@ impl Drop for QuietTail {
 
 /// Publish only for the bound session. A parallel load of another session
 /// finishes its own file and must not move this flag.
-fn set_tail_done(done: bool, belongs: impl FnOnce(&str) -> bool) {
+/// Publish only for the bound session's own files. Matching on the session
+/// directory instead of a name component — a session named `run-0` must not
+/// take the EOF of another session's `layer-0/run-0` file.
+fn set_tail_done(done: bool, path: &Path) {
     if !PUBLISH_TAIL.with(Cell::get) {
         return;
     }
-    if let Some(bound) = bound_slice()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .as_mut()
-    {
-        if belongs(&bound.session) {
-            bound.tail_done = done;
+    BOUND.with(|bound| {
+        if let Some(bound) = bound.borrow().as_ref() {
+            if path.starts_with(&bound.dir) {
+                bound.tail_done.store(done, Ordering::Relaxed);
+            }
         }
-    }
-}
-
-fn path_has_session(path: &Path, session: &str) -> bool {
-    path.components().any(|part| part.as_os_str() == session)
+    });
 }
 
 pub(crate) type Table = std::sync::Arc<BTreeMap<String, Vec<f32>>>;
@@ -187,9 +214,14 @@ pub(crate) fn map_sessions<T: Send>(
         return session_ids.iter().map(|id| load(id)).collect();
     }
     std::thread::scope(|scope| {
+        let load = &load;
         let mut joins = Vec::with_capacity(session_ids.len());
         for session in session_ids {
-            joins.push(scope.spawn(|| load(session)));
+            let inherit = inherit_slice();
+            joins.push(scope.spawn(move || {
+                let _slice = inherit.map(BoundScope::install);
+                load(session)
+            }));
         }
         joins.into_iter().map(|join| join.join().unwrap()).collect()
     })
@@ -232,31 +264,37 @@ pub(crate) fn timeslice_signals(root: &Path, session: &str) -> Table {
 
 fn produce_signals(root: &Path, session: &str) -> Table {
     cached_timeslice(root, session, "signals", false, Family::Signals, |frames| {
-        let mut out = current_from(
+        let mut parts = vec![current_from(
             &frames.sheets,
+            &frames.map,
             &frames.energies,
             &frames.layers,
             frames.prior,
-        );
+        )];
         for metric in [
             "fit_confidence",
             "peak_amplitude",
             "amplifier_error",
             "probe_field",
         ] {
-            for (key, values) in signal_from(
+            parts.push(signal_from(
                 &frames.sheets,
+                &frames.map,
                 &frames.energies,
                 &frames.layers,
                 metric,
                 frames.prior,
-            ) {
-                out.entry(key).or_insert(values);
-            }
+            ));
         }
+        let mut out = BTreeMap::new();
+        absorb(&mut out, parts.iter());
         out
     })
 }
+
+/// The beam-gate column, in every reader's order. A file carrying several
+/// of these reports the same beam state on the spot and timeslice tables.
+const GATE_NAMES: &[&str] = &["rci_in_trigger", "r_beamOk", "beam_on"];
 
 /// Which row clock a column belongs to.
 ///
@@ -280,12 +318,18 @@ const FILL_SPOT: u8 = 16;
 
 struct HeldColumns {
     span: (u8, usize, usize),
+    /// Governing-file fingerprint; an unbound slice never changes `span`, so
+    /// the merged columns must still re-check the files behind them.
+    stamp: u128,
     parts: Vec<(u8, Table)>,
     merged: Table,
     /// Spot delivery time was included. A later ask can reuse this table.
     points: bool,
 }
 
+/// ponytail: retained (session × grain) column tables grow unbounded — an
+/// eviction here would drop accumulated `parts` mid-fill and break the Arc
+/// sharing callers rely on, so a cap is the bigger hazard, not a fix.
 fn column_store() -> &'static Mutex<HashMap<(PathBuf, Grain), HeldColumns>> {
     static STORE: OnceLock<Mutex<HashMap<(PathBuf, Grain), HeldColumns>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -408,15 +452,30 @@ fn produce_fill(root: &Path, session: &str, grain: Grain, fill: u8, points: bool
     }
 }
 
-fn absorb(map: &mut BTreeMap<String, Vec<f32>>, part: &BTreeMap<String, Vec<f32>>) {
-    let width = map.get("energy").map(Vec::len);
-    for (key, values) in part {
-        if let Some(width) = width {
-            if values.len() != width {
-                continue;
-            }
+fn absorb<'a>(
+    map: &mut BTreeMap<String, Vec<f32>>,
+    parts: impl IntoIterator<Item = &'a BTreeMap<String, Vec<f32>>>,
+) {
+    // The widest part sets the join width, not whichever part was asked for
+    // first — a shorter lead part used to drop every longer part's columns.
+    let parts: Vec<&BTreeMap<String, Vec<f32>>> = parts.into_iter().collect();
+    let width = parts
+        .iter()
+        .flat_map(|part| part.values().map(Vec::len))
+        .chain(map.values().map(Vec::len))
+        .max()
+        .unwrap_or(0);
+    for values in map.values_mut() {
+        values.resize(width, f32::NAN);
+    }
+    for part in parts {
+        for (key, values) in part {
+            map.entry(key.clone()).or_insert_with(|| {
+                let mut padded = values.clone();
+                padded.resize(width, f32::NAN);
+                padded
+            });
         }
-        map.entry(key.clone()).or_insert_with(|| values.clone());
     }
 }
 
@@ -429,13 +488,28 @@ pub(crate) fn session_columns(root: &Path, session: &str, grain: Grain, names: &
     let points = matches!(grain, Grain::Spot | Grain::SpotChamber) && wants_point_time(names);
     let span = span_of(session);
     let dir = discover::session_directory(root, session);
+    // device/point files feed spot and geometry builds — the inner cache
+    // keys watch them but are unreachable while this gate passes.
+    let stamp = discover::meta_stamp(&dir.join("spot_data.csv"))
+        ^ discover::meta_stamp(&dir.join("input_map.csv")).rotate_left(64)
+        ^ discover::timeslice_stamp(&dir).rotate_left(32)
+        ^ discover::meta_stamp(&dir.join("config/map2map/devices.xml"))
+            .wrapping_add(discover::meta_stamp(
+                &dir.join("config/map2map/scan_dose_system.xml"),
+            ))
+            .rotate_left(16)
+        ^ point_time_stamp(&dir).rotate_left(48);
     let key = (dir, grain);
     let mut produced = Vec::new();
     {
         let store = column_store().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(held) = store.get(&key) {
             let have = held.parts.iter().fold(0u8, |bits, (fill, _)| bits | fill);
-            if held.span == span && (have & need) == need && (!points || held.points) {
+            if held.span == span
+                && held.stamp == stamp
+                && (have & need) == need
+                && (!points || held.points)
+            {
                 return Arc::clone(&held.merged);
             }
         }
@@ -455,12 +529,14 @@ pub(crate) fn session_columns(root: &Path, session: &str, grain: Grain, names: &
     let mut store = column_store().lock().unwrap_or_else(|err| err.into_inner());
     let held = store.entry(key).or_insert_with(|| HeldColumns {
         span,
+        stamp,
         parts: Vec::new(),
         merged: Arc::new(BTreeMap::new()),
         points: false,
     });
-    if held.span != span {
+    if held.span != span || held.stamp != stamp {
         held.span = span;
+        held.stamp = stamp;
         held.parts.clear();
         held.merged = Arc::new(BTreeMap::new());
         held.points = false;
@@ -485,18 +561,15 @@ pub(crate) fn session_columns(root: &Path, session: &str, grain: Grain, names: &
             held.merged = Arc::clone(&held.parts[0].1);
         } else {
             let mut map = BTreeMap::new();
-            for (_, part) in &held.parts {
-                absorb(&mut map, part);
-            }
+            absorb(&mut map, held.parts.iter().map(|(_, part)| part.as_ref()));
             held.merged = Arc::new(map);
         }
     }
     Arc::clone(&held.merged)
 }
 
-// ponytail: keyed by spot/map length and mtime. devices.xml and per-layer
-// point-time files stay stale until the spot csv changes. Past 16 entries the
-// map is cleared. A same-size rewrite in the same timestamp tick is missed.
+// ponytail: keyed by spot/map length and mtime. Past 16 entries the map is
+// cleared. A same-size rewrite in the same timestamp tick is missed.
 const SPOT_CACHE_CAP: usize = 16;
 
 #[derive(Hash, PartialEq, Eq)]
@@ -505,6 +578,8 @@ struct SpotCacheKey {
     chamber: bool,
     spot_stamp: u128,
     map_stamp: u128,
+    device_stamp: u128,
+    point_stamp: u128,
     points: bool,
     raw_sigma: bool,
 }
@@ -566,6 +641,7 @@ struct FrameKey {
 struct TableKey {
     frames: FrameKey,
     spot_stamp: u128,
+    device_stamp: u128,
     kind: String,
 }
 
@@ -598,12 +674,22 @@ fn cached_timeslice(
     build: impl FnOnce(&Frames) -> BTreeMap<String, Vec<f32>>,
 ) -> Table {
     let frames = frame_key(root, session, family);
+    let map_stamp = frames.map_stamp;
+    let slice_stamp = frames.slice_stamp;
+    // device_axes reads devices.xml + scan_dose_system.xml for the iso
+    // metrics — the same stamp SpotCacheKey carries, or an edit serves a
+    // stale strip fit.
+    let device_stamp = discover::meta_stamp(&frames.dir.join("config/map2map/devices.xml"))
+        .wrapping_add(discover::meta_stamp(
+            &frames.dir.join("config/map2map/scan_dose_system.xml"),
+        ));
     let key = TableKey {
         spot_stamp: if spot {
             discover::meta_stamp(&frames.dir.join("spot_data.csv"))
         } else {
             0
         },
+        device_stamp,
         kind: kind.to_string(),
         frames,
     };
@@ -621,8 +707,22 @@ fn cached_timeslice(
         }
     }
     let dir = discover::session_directory(root, session);
+    let spot_stamp = if spot {
+        discover::meta_stamp(&dir.join("spot_data.csv"))
+    } else {
+        0
+    };
     if let Some((files, tail_rows)) = partial {
-        match take_grown(&dir, kind, files, tail_rows) {
+        match take_grown(
+            &dir,
+            kind,
+            files,
+            tail_rows,
+            spot_stamp,
+            map_stamp,
+            slice_stamp,
+            device_stamp,
+        ) {
             GrownHit::Same(table) => return table,
             GrownHit::More(previous) => {
                 let _ = take_full_table();
@@ -644,7 +744,17 @@ fn cached_timeslice(
                     restamp_sample_time(grown);
                     table
                 };
-                store_growth(&dir, kind, files, tail_rows, Arc::clone(&table));
+                store_growth(
+                    &dir,
+                    kind,
+                    files,
+                    tail_rows,
+                    spot_stamp,
+                    map_stamp,
+                    slice_stamp,
+                    device_stamp,
+                    Arc::clone(&table),
+                );
                 return table;
             }
             GrownHit::Miss => {}
@@ -658,7 +768,17 @@ fn cached_timeslice(
     );
     let _ = take_full_table();
     if let Some((files, tail_rows)) = partial {
-        store_growth(&dir, kind, files, tail_rows, Arc::clone(&table));
+        store_growth(
+            &dir,
+            kind,
+            files,
+            tail_rows,
+            spot_stamp,
+            map_stamp,
+            slice_stamp,
+            device_stamp,
+            Arc::clone(&table),
+        );
         return table;
     }
     let mut cache = table_cache().lock().unwrap_or_else(|err| err.into_inner());
@@ -673,6 +793,10 @@ fn cached_timeslice(
 struct Grown {
     files: usize,
     tail_rows: usize,
+    spot_stamp: u128,
+    map_stamp: u128,
+    slice_stamp: u128,
+    device_stamp: u128,
     table: Table,
 }
 
@@ -699,12 +823,29 @@ enum GrownHit {
     Miss,
 }
 
-fn take_grown(dir: &Path, kind: &str, files: usize, tail_rows: usize) -> GrownHit {
+fn take_grown(
+    dir: &Path,
+    kind: &str,
+    files: usize,
+    tail_rows: usize,
+    spot_stamp: u128,
+    map_stamp: u128,
+    slice_stamp: u128,
+    device_stamp: u128,
+) -> GrownHit {
     let key = (dir.to_path_buf(), kind.to_string());
     let mut cache = growth_cache().lock().unwrap_or_else(|err| err.into_inner());
     let Some(have) = cache.get(&key) else {
         return GrownHit::Miss;
     };
+    if have.spot_stamp != spot_stamp
+        || have.map_stamp != map_stamp
+        || have.slice_stamp != slice_stamp
+        || have.device_stamp != device_stamp
+    {
+        cache.remove(&key);
+        return GrownHit::Miss;
+    }
     if have.files == files && have.tail_rows == tail_rows {
         return GrownHit::Same(Arc::clone(&have.table));
     }
@@ -718,7 +859,17 @@ fn take_grown(dir: &Path, kind: &str, files: usize, tail_rows: usize) -> GrownHi
         .unwrap_or(GrownHit::Miss)
 }
 
-fn store_growth(dir: &Path, kind: &str, files: usize, tail_rows: usize, table: Table) {
+fn store_growth(
+    dir: &Path,
+    kind: &str,
+    files: usize,
+    tail_rows: usize,
+    spot_stamp: u128,
+    map_stamp: u128,
+    slice_stamp: u128,
+    device_stamp: u128,
+    table: Table,
+) {
     let mut cache = growth_cache().lock().unwrap_or_else(|err| err.into_inner());
     if cache.len() >= TABLE_CACHE_CAP {
         evict_one(&mut cache);
@@ -728,24 +879,30 @@ fn store_growth(dir: &Path, kind: &str, files: usize, tail_rows: usize, table: T
         Grown {
             files,
             tail_rows,
+            spot_stamp,
+            map_stamp,
+            slice_stamp,
+            device_stamp,
             table,
         },
     );
 }
 
 fn extend_columns(base: &mut BTreeMap<String, Vec<f32>>, extra: BTreeMap<String, Vec<f32>>) {
-    let width = base.get("energy").map(Vec::len).unwrap_or(0);
-    let extra_energy = extra.get("energy").map(Vec::len).unwrap_or(0);
+    // The frame widths are the widest columns — merged timeslice frames
+    // carry no canonical "energy" column to key on.
+    let width = base.values().map(Vec::len).max().unwrap_or(0);
+    let extra_width = extra.values().map(Vec::len).max().unwrap_or(0);
     for (key, values) in extra {
         if let Some(have) = base.get_mut(&key) {
             have.extend(values);
-        } else if extra_energy > 0 && values.len() == extra_energy {
+        } else if extra_width > 0 && values.len() == extra_width {
             let mut padded = vec![f32::NAN; width];
             padded.extend(values);
             base.insert(key, padded);
-        } else {
-            base.insert(key, values);
         }
+        // A column whose length matches neither base nor extra can't be
+        // aligned to either — leave it out rather than misalign rows.
     }
 }
 
@@ -786,7 +943,7 @@ fn open_frames(root: &Path, session: &str, family: Family) -> Option<Arc<Frames>
         let layers = listed.iter().map(|(index, _)| *index).collect();
         (layers, parse_paths(&listed, kind, keep))
     } else {
-        let listed = discover::read_timeslice_frames(&key.dir);
+        let listed = discover::read_timeslice_frames(&key.dir, session);
         if listed.is_empty() {
             return None;
         }
@@ -822,7 +979,7 @@ fn frames_limited(
     }
     let listed = discover::list_timeslice_paths(&dir);
     if listed.is_empty() {
-        set_tail_done(true, |name| name == session);
+        set_tail_done(true, &dir);
         return None;
     }
     let map = map_sheet(root, session);
@@ -833,9 +990,13 @@ fn frames_limited(
     let no_tail = tail.is_none();
     let (sheets, layers) = std::thread::scope(|scope| {
         let tail_job = tail.map(|(index, path)| {
+            let inherit = inherit_slice();
             (
                 index,
-                scope.spawn(move || sheet_rows(&path, kind, keep, tail_rows)),
+                scope.spawn(move || {
+                    let _slice = inherit.map(BoundScope::install);
+                    sheet_rows(&path, kind, keep, tail_rows)
+                }),
             )
         });
         let mut sheets = if full == 0 {
@@ -851,7 +1012,7 @@ fn frames_limited(
         (sheets, layers)
     });
     if no_tail && full >= listed.len() {
-        set_tail_done(true, |name| name == session);
+        set_tail_done(true, &dir);
     }
     Some(Arc::new(Frames {
         energies,
@@ -862,9 +1023,15 @@ fn frames_limited(
     }))
 }
 
+/// `is_file()` follows links — session-dir reads use the link's own metadata
+/// so a planted symlink cannot feed a file outside the session tree.
+fn plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
 fn map_sheet(root: &Path, session: &str) -> Arc<Sheet> {
     let path = discover::session_directory(root, session).join("input_map.csv");
-    if path.is_file() {
+    if plain_file(&path) {
         return sheet_all(&path, Keep::Map, |_| true);
     }
     Arc::new(
@@ -877,19 +1044,33 @@ fn map_sheet(root: &Path, session: &str) -> Arc<Sheet> {
 pub(crate) fn merged_timeslice(root: &Path, session: &str) -> Table {
     cached_timeslice(root, session, "merged", false, Family::All, |frames| {
         let mut merged: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut rows = 0usize;
         for (index, sheet) in frames.sheets.iter().enumerate() {
             let Some(start) = row_origin(index, frames.prior) else {
                 continue;
             };
+            let mut sheet_rows = 0usize;
             for (name, values) in &sheet.num {
                 let slice = values.get(start..).unwrap_or(&[]);
                 if slice.is_empty() {
                     continue;
                 }
-                merged
-                    .entry(name.clone())
-                    .or_default()
-                    .extend_from_slice(slice);
+                sheet_rows = sheet_rows.max(slice.len());
+                // A column first seen in a later file needs NaN padding
+                // for the earlier rows or it index-shifts against every
+                // sibling column.
+                let column = merged.entry(name.clone()).or_default();
+                if column.len() < rows {
+                    column.resize(rows, f32::NAN);
+                }
+                column.extend_from_slice(slice);
+            }
+            rows += sheet_rows;
+            // Columns this sheet lacks must pad too — same alignment rule.
+            for column in merged.values_mut() {
+                if column.len() < rows {
+                    column.resize(rows, f32::NAN);
+                }
             }
         }
         merged
@@ -913,6 +1094,10 @@ pub(crate) fn load_spot(
     let key = (rows.is_none() && spot_path.is_file() && map_path.is_file()).then(|| SpotCacheKey {
         spot_stamp: discover::meta_stamp(&spot_path),
         map_stamp: discover::meta_stamp(&map_path),
+        device_stamp: discover::meta_stamp(&dir.join("config/map2map/devices.xml")).wrapping_add(
+            discover::meta_stamp(&dir.join("config/map2map/scan_dose_system.xml")),
+        ),
+        point_stamp: point_time_stamp(&dir),
         dir,
         chamber,
         points,
@@ -945,20 +1130,20 @@ fn build_spot(
 ) -> BTreeMap<String, Vec<f32>> {
     let dir = discover::session_directory(root, session);
     let map_path = dir.join("input_map.csv");
-    let map = if map_path.is_file() {
+    let map = if plain_file(&map_path) {
         sheet_all(&map_path, Keep::Map, |_| true)
     } else if let Some(bytes) = discover::read_session_file(root, session, "input_map.csv") {
         Arc::new(read_sheet(&bytes))
     } else {
         if rows.is_some() {
-            set_tail_done(true, |name| name == session);
+            set_tail_done(true, &dir);
         }
         return BTreeMap::new();
     };
     let path = dir.join("spot_data.csv");
     let spot = if let Some(rows) = rows {
         sheet_rows(&path, Keep::Spot, spot_keep, rows)
-    } else if path.is_file() {
+    } else if plain_file(&path) {
         sheet_all(&path, Keep::Spot, spot_keep)
     } else {
         let Some(spot_bytes) = discover::read_session_file(root, session, "spot_data.csv") else {
@@ -1017,17 +1202,23 @@ fn build_spot(
                 .collect(),
         )
     });
-    let (mask_pos, mm_pos) = spot_positions(&spot, chamber, n, plan_lookup.as_ref(), &strip_mid);
+    let (mask_pos, finite_pos, mm_pos) =
+        spot_positions(&spot, chamber, n, plan_lookup.as_ref(), &strip_mid);
     let sigma = spot_sigma(&spot, raw_sigma || chamber, n);
     let mut mask_cols: Vec<&[f32]> = vec![energy];
+    let mut finite_cols: Vec<&[f32]> = Vec::new();
     if target.len() >= n {
         mask_cols.push(target);
     }
+    // Commanded millimetre positions can legitimately read -1.0 — the
+    // -1/-10000 sentinel rule belongs to device readings, not plan
+    // coordinates. Measured positions stay in the sentinel mask: a raw -1
+    // strip reading is itself the sentinel.
     if plan_x.len() >= n {
-        mask_cols.push(plan_x);
+        finite_cols.push(plan_x);
     }
     if plan_y.len() >= n {
-        mask_cols.push(plan_y);
+        finite_cols.push(plan_y);
     }
     for (_, values) in &doses {
         mask_cols.push(*values);
@@ -1035,11 +1226,20 @@ fn build_spot(
     for values in &mask_pos {
         mask_cols.push(*values);
     }
+    for values in &finite_pos {
+        finite_cols.push(*values);
+    }
     // Same row rule as the Python loader: a NaN, -1, or -10000 in sigma drops the spot.
     for (_, values) in &sigma {
         mask_cols.push(*values);
     }
     let keep = keep_mask(&mask_cols, n);
+    let keep_finite = keep_mask_finite(&finite_cols, n);
+    let keep: Vec<bool> = keep
+        .iter()
+        .zip(&keep_finite)
+        .map(|(a, b)| *a && *b)
+        .collect();
     if !keep.iter().any(|row| *row) {
         return BTreeMap::new();
     }
@@ -1062,9 +1262,12 @@ fn build_spot(
             values = column(&map, &named, &[]);
         }
         let scale = if values.len() >= n {
-            table
-                .get(dose_key)
-                .map(|dose| dose_unit_scale(dose, values))
+            // The measured dose columns are still in `doses` — they enter the
+            // table below this loop.
+            doses
+                .iter()
+                .find(|(key, _)| *key == dose_key)
+                .map(|(_, dose)| dose_unit_scale(dose, values))
                 .unwrap_or(1.0)
         } else if target.len() >= n {
             values = target;
@@ -1154,7 +1357,7 @@ fn build_spot(
         ("ic2", "x", "ic2_sig_x"),
         ("ic2", "y", "ic2_sig_y"),
     ] {
-        let Some(values) = column_suffix(&spot, ic, axis, &["spot_sigma_raw"]) else {
+        let Some((_, values)) = column_suffix(&spot, ic, axis, &["spot_sigma_raw"]) else {
             continue;
         };
         if values.len() < n {
@@ -1165,20 +1368,30 @@ fn build_spot(
             map_kept(&values[..n], &keep, |value| value * 2.0),
         );
     }
-    if let Ok(xml) = std::fs::read_to_string(dir.join("config/map2map/devices.xml")) {
+    if let Ok(xml) = capped_text(&dir.join("config/map2map/devices.xml")) {
         add_sigma_error(&mut table, &xml);
     }
-    let layer = spot.num.get("layer_id").or_else(|| map.num.get("layer_id"));
-    let spot_no = spot.num.get("spot_no").filter(|values| values.len() >= n);
+    let layer = num_named(&spot, "layer_id")
+        .and_then(|key| spot.num.get(key))
+        .or_else(|| num_named(&map, "layer_id").and_then(|key| map.num.get(key)));
+    let spot_no = num_named(&spot, "spot_no")
+        .and_then(|key| spot.num.get(key))
+        .filter(|values| values.len() >= n);
     let time_ms = spot_time_ms(&spot, n);
     if let (Some(time), Some(layer)) = (time_ms.as_ref(), layer.filter(|v| v.len() >= n)) {
         let ms = spot_delivery_ms(&take_kept(time, &keep), &take_kept(layer, &keep));
         table.insert("spot_time".to_string(), ms);
-        let point = ["point_time", "point_time_ms", "point_time(ms)"]
+        let point = ["point_time(ms)", "point_time_ms", "point_time"]
             .iter()
-            .find_map(|name| spot.num.get(*name))
-            .filter(|values| values.len() >= n)
-            .map(|values| take_kept(values, &keep))
+            .find_map(|name| num_clock(&spot, name, "ms"))
+            .filter(|(values, _)| values.len() >= n)
+            .map(|(values, scale)| {
+                values
+                    .iter()
+                    .map(|value| value * scale)
+                    .collect::<Vec<f32>>()
+            })
+            .map(|values| take_kept(&values, &keep))
             .or_else(|| {
                 if !points {
                     return None;
@@ -1212,12 +1425,15 @@ fn build_spot(
             add_dose_rate(&mut table, &take_kept(&time, &keep));
         }
     }
-    if let Some(beam) = column_any(&spot, &["beam_on", "rci_in_trigger", "r_beamOk"]) {
+    if let Some(beam) = column_any(&spot, GATE_NAMES) {
         if beam.len() >= n {
             table.insert("beam_on".to_string(), take_kept(beam, &keep));
         }
     }
-    if let Some(layer) = spot.num.get("layer_id").filter(|values| values.len() >= n) {
+    if let Some(layer) = num_named(&spot, "layer_id")
+        .and_then(|key| spot.num.get(key))
+        .filter(|values| values.len() >= n)
+    {
         let kept = take_kept(layer, &keep);
         if kept.len() == table.get("energy").map(Vec::len).unwrap_or(0) {
             table.insert("layer_id".to_string(), kept);
@@ -1246,12 +1462,26 @@ fn stamp_spot_clock(table: &mut BTreeMap<String, Vec<f32>>, spot: &Sheet, n: usi
 }
 
 fn elapsed_seconds(stamps: &[f64]) -> Option<Vec<f32>> {
-    let origin = stamps.iter().copied().find(|value| value.is_finite())?;
+    // A sentinel epoch like an unset RTC's 1970-01-01 parses to a finite 0.0 —
+    // reject it only on epoch-scale clocks. A relative clock legitimately
+    // starts at 0.0; filtering it NaNs the first delivered spot.
+    let epoch_scale = stamps.iter().copied().fold(f64::NEG_INFINITY, f64::max) > 1e9;
+    let ok = |value: f64| value.is_finite() && (!epoch_scale || value > 0.0);
+    // A stray small stamp (a mislabeled counter in an epoch column) must
+    // not become the origin — a session lasts hours, so an epoch clock's
+    // real stamps sit within days of the max.
+    let max = stamps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let plausible = |value: f64| !epoch_scale || value >= max - 30.0 * 86_400.0;
+    let origin = stamps
+        .iter()
+        .copied()
+        .find(|value| ok(*value) && plausible(*value))
+        .or_else(|| stamps.iter().copied().find(|value| ok(*value)))?;
     Some(
         stamps
             .iter()
             .map(|value| {
-                if value.is_finite() {
+                if ok(*value) && plausible(*value) {
                     (*value - origin) as f32
                 } else {
                     f32::NAN
@@ -1261,28 +1491,125 @@ fn elapsed_seconds(stamps: &[f64]) -> Option<Vec<f32>> {
     )
 }
 
-fn spot_time_ms(spot: &Sheet, n: usize) -> Option<Vec<f64>> {
-    if let Some(time) = spot.wide.get("timestamp") {
-        if time.len() >= n && time.iter().take(n).any(|value| value.is_finite()) {
-            return Some(time[..n].to_vec());
+/// Epoch-scale clocks (a datetime column, an unset-RTC epoch, a host
+/// uptime) must not leak the absolute clock into delivery times — rebase to
+/// the first finite reading like elapsed_seconds does.
+fn rebase_epoch_ms(times: &mut [f64]) {
+    let epoch_scale = times.iter().copied().fold(f64::NEG_INFINITY, f64::max) > 1e12;
+    if !epoch_scale {
+        return;
+    }
+    let Some(origin) = times.iter().copied().find(|value| value.is_finite()) else {
+        return;
+    };
+    for value in times.iter_mut() {
+        if value.is_finite() {
+            *value -= origin;
         }
     }
-    let seconds = spot.wide.get("time_s")?;
-    let nanos = spot.wide.get("time_ns")?;
-    if seconds.len() < n || nanos.len() < n {
-        return None;
+}
+
+fn spot_time_ms(spot: &Sheet, n: usize) -> Option<Vec<f64>> {
+    // Same fallback chain as wall_time so spot_time and time_s share a clock:
+    // datetime (epoch seconds) covers files that log no ms timestamp at all.
+    if let Some((time, scale)) = wide_clock(spot, "datetime", "s") {
+        if time.len() >= n && time.iter().take(n).any(|value| value.is_finite()) {
+            let mut ms: Vec<f64> = time[..n]
+                .iter()
+                .map(|value| value * scale * 1000.0)
+                .collect();
+            rebase_epoch_ms(&mut ms);
+            return Some(ms);
+        }
     }
-    let time: Vec<f64> = seconds
-        .iter()
-        .zip(nanos)
-        .take(n)
-        .map(|(seconds, nanos)| seconds * 1000.0 + nanos / 1e6)
-        .collect();
-    time.iter().any(|value| value.is_finite()).then_some(time)
+    if let Some((seconds, s_scale)) = wide_clock(spot, "time_s", "s") {
+        if seconds.len() >= n {
+            // A time_ns column shorter than time_s would silently quantize
+            // only the tail rows - fall back to uniform seconds.
+            let nanos = wide_clock(spot, "time_ns", "ns").filter(|(values, _)| values.len() >= n);
+            let time: Vec<f64> = seconds
+                .iter()
+                .take(n)
+                .enumerate()
+                .map(|(index, seconds)| {
+                    let frac = nanos
+                        .and_then(|(values, scale)| values.get(index).map(|v| v * scale / 1e6))
+                        .unwrap_or(0.0);
+                    seconds * s_scale * 1000.0 + frac
+                })
+                .collect();
+            if time.iter().any(|value| value.is_finite()) {
+                let mut time = time;
+                rebase_epoch_ms(&mut time);
+                return Some(time);
+            }
+        }
+    }
+    if let Some((time, scale)) = wide_clock(spot, "timestamp", "ms") {
+        if time.len() >= n && time.iter().take(n).any(|value| value.is_finite()) {
+            let mut ms: Vec<f64> = time[..n].iter().map(|value| value * scale).collect();
+            rebase_epoch_ms(&mut ms);
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// Parenthesized unit a header carried before normalization dropped it:
+/// `timestamp(s)`. None means the header had no unit suffix.
+fn header_unit(key: &str) -> Option<&str> {
+    let inner = key.trim_end().strip_suffix(')')?;
+    inner.rfind('(').map(|index| &inner[index + 1..])
+}
+
+/// Seconds per unit for the clock units sheets write.
+fn unit_seconds(unit: &str) -> Option<f64> {
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "ns" => 1e-9,
+        "us" | "µs" => 1e-6,
+        "ms" => 1e-3,
+        "s" => 1.0,
+        "min" => 60.0,
+        "h" => 3600.0,
+        _ => return None,
+    })
+}
+
+/// A wide clock column plus the factor that scales it into `unit`. A header
+/// carrying a different `(unit)` - `time_s(min)` - still resolves; one with a
+/// unit we cannot convert does not, instead of reading minutes as seconds.
+pub(crate) fn wide_clock<'a>(sheet: &'a Sheet, name: &str, unit: &str) -> Option<(&'a [f64], f64)> {
+    let key = wide_named(sheet, name)?;
+    let factor = unit_seconds(header_unit(key).unwrap_or(unit))? / unit_seconds(unit)?;
+    Some((sheet.wide.get(key)?.as_slice(), factor))
+}
+
+/// `wide_clock` for the f32 sheets.
+pub(crate) fn num_clock<'a>(sheet: &'a Sheet, name: &str, unit: &str) -> Option<(&'a [f32], f32)> {
+    let key = num_named(sheet, name)?;
+    let factor = unit_seconds(header_unit(key).unwrap_or(unit))? / unit_seconds(unit)?;
+    Some((sheet.num.get(key)?.as_slice(), factor as f32))
 }
 
 fn row_ok(value: f32) -> bool {
     value.is_finite() && value != -1.0 && value != -10000.0
+}
+
+/// Finite-only variant of `keep_mask` for columns where -1/-10000 are real
+/// values (millimetre positions), not device sentinels.
+fn keep_mask_finite(columns: &[&[f32]], n: usize) -> Vec<bool> {
+    let mut keep = vec![true; n];
+    for column in columns {
+        if column.len() < n {
+            continue;
+        }
+        for (slot, value) in keep.iter_mut().zip(*column) {
+            if !value.is_finite() {
+                *slot = false;
+            }
+        }
+    }
+    keep
 }
 
 fn keep_mask(columns: &[&[f32]], n: usize) -> Vec<bool> {
@@ -1350,8 +1677,8 @@ struct SpotPlan<'a> {
 }
 
 fn spot_plan<'a>(map: &'a Sheet, x: &'a [f32], y: &'a [f32]) -> Option<SpotPlan<'a>> {
-    let spots = map.num.get("spot_no")?;
-    let layers = map.num.get("layer_id")?;
+    let spots = num_named(map, "spot_no").and_then(|key| map.num.get(key))?;
+    let layers = num_named(map, "layer_id").and_then(|key| map.num.get(key))?;
     let rows = spots
         .iter()
         .zip(layers)
@@ -1366,13 +1693,16 @@ fn spot_plan<'a>(map: &'a Sheet, x: &'a [f32], y: &'a [f32]) -> Option<SpotPlan<
 /// error gate — only a plausible slope and enough pairs.
 fn plan_fit_axis(
     raw: &[f32],
+    clock: &str,
     sheet: &Sheet,
     plan: &SpotPlan<'_>,
     x_axis: bool,
     n: usize,
 ) -> Option<(f32, f32)> {
-    let spots = sheet.num.get("spot_no")?;
-    let layers = sheet.num.get("layer_id")?;
+    // The raw column's own controller block owns its clock — block 0's
+    // spot_no pairs IC2 strips with the wrong plan rows.
+    let (spots, layers) = clock_columns(sheet, Some(clock));
+    let (spots, layers) = (spots?, layers?);
     let mut strips = Vec::new();
     let mut isos = Vec::new();
     for row in 0..n.min(spots.len()).min(layers.len()) {
@@ -1554,6 +1884,9 @@ fn axis_in_mm(measured: &[f32], target: &[f32]) -> bool {
             }
         }
     }
+    // ponytail: with no plan/strip reference the channels-vs-mm call is a
+    // range guess, and positive-only mm (10..120) is indistinguishable from
+    // channels - the rack's reported frame wins ties the wrong way there.
     measured
         .iter()
         .any(|value| row_ok(*value) && (*value < 0.0 || *value > 129.0))
@@ -1576,7 +1909,7 @@ fn spot_positions<'a>(
     n: usize,
     plan: Option<&SpotPlan<'_>>,
     strip_mid: &[Option<Vec<f32>>; 4],
-) -> (Vec<&'a [f32]>, [Option<Measured<'a>>; 4]) {
+) -> (Vec<&'a [f32]>, Vec<&'a [f32]>, [Option<Measured<'a>>; 4]) {
     if chamber {
         if let Some(raw) = four_slices(spot, "spot_position_raw", n) {
             let mm = std::array::from_fn(|index| {
@@ -1586,7 +1919,7 @@ fn spot_positions<'a>(
                     index,
                 ))
             });
-            return (raw.to_vec(), mm);
+            return (raw.to_vec(), Vec::new(), mm);
         }
         if let Some(raw) = four_slices(spot, "spot_raw", n) {
             let ic1_x = raw[0].iter().copied().map(remap_g2_raw).collect::<Vec<_>>();
@@ -1595,6 +1928,7 @@ fn spot_positions<'a>(
             let ic2_y = g2_ic2_mm(&ic1_y, raw[3]);
             return (
                 raw.to_vec(),
+                Vec::new(),
                 [
                     Some(Measured::Owned(ic1_x)),
                     Some(Measured::Owned(ic1_y)),
@@ -1605,23 +1939,26 @@ fn spot_positions<'a>(
         }
     }
     let mut mask = Vec::new();
+    let mut finite = Vec::new();
     let mut mm = [None, None, None, None];
     for (index, (ic, axis)) in [("ic1", "x"), ("ic1", "y"), ("ic2", "x"), ("ic2", "y")]
         .into_iter()
         .enumerate()
     {
-        if let Some(values) = column_suffix(spot, ic, axis, &["spot_position", "spot"]) {
+        if let Some((_, values)) = column_suffix(spot, ic, axis, &["spot_position", "spot"]) {
             if values.len() < n {
                 continue;
             }
             let values = &values[..n];
-            mask.push(values);
+            // These are millimetres already — the -1/-10000 rule is for raw
+            // device readings; a spot at exactly -1 mm is a real spot.
+            finite.push(values);
             mm[index] = Some(Measured::Same(values));
             continue;
         }
         // Raw-only sessions have strips, not millimetres: fit them against the
         // plan so the iso-frame quantities still resolve.
-        let Some(raw) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
+        let Some((raw_name, raw)) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
             continue;
         };
         if raw.len() < n {
@@ -1629,7 +1966,7 @@ fn spot_positions<'a>(
         }
         mask.push(&raw[..n]);
         if let Some((slope, intercept)) =
-            plan.and_then(|plan| plan_fit_axis(raw, spot, plan, axis == "x", n))
+            plan.and_then(|plan| plan_fit_axis(raw, raw_name, spot, plan, axis == "x", n))
         {
             mm[index] = Some(Measured::Owned(
                 raw[..n]
@@ -1643,17 +1980,37 @@ fn spot_positions<'a>(
             mm[index] = Some(axis_measured(&raw[..n], strip_mid[index].as_deref(), index));
         }
     }
-    (mask, mm)
+    (mask, finite, mm)
+}
+
+/// Channels are 1-indexed 1..=128 — a stuck 0 or garbage 200 is an invalid
+/// reading, not a position two millimetres past the physical edge.
+fn g3_strip_mm(raw: f32, axis: usize) -> f32 {
+    if !(1.0..=128.0).contains(&raw) {
+        return f32::NAN;
+    }
+    if AXIS_REVERSED[axis] {
+        remap_g3_raw_reversed(raw)
+    } else {
+        remap_g3_raw(raw)
+    }
 }
 
 fn g3_mm(raw: &[f32], reversed: bool) -> Vec<f32> {
+    // G3 strips are 1-indexed at a 2 mm pitch — the ±128 map is the G2
+    // calibration and reads ~0.8% long everywhere (a full mm at the edges).
+    let map = if reversed {
+        remap_g3_raw_reversed
+    } else {
+        remap_g3_raw
+    };
     raw.iter()
         .copied()
         .map(|value| {
-            if reversed {
-                remap(value, 1.0, 128.0, 128.0, -128.0)
+            if (1.0..=128.0).contains(&value) {
+                map(value)
             } else {
-                remap(value, 1.0, 128.0, -128.0, 128.0)
+                f32::NAN
             }
         })
         .collect()
@@ -1672,7 +2029,7 @@ fn spot_sigma(spot: &Sheet, prefer_raw: bool, n: usize) -> Vec<(&'static str, &[
         ("ic2", "x", "ic2_sig_x"),
         ("ic2", "y", "ic2_sig_y"),
     ] {
-        let Some(values) = column_suffix(spot, ic, axis, order) else {
+        let Some((_, values)) = column_suffix(spot, ic, axis, order) else {
             continue;
         };
         if values.len() >= n {
@@ -1685,7 +2042,7 @@ fn spot_sigma(spot: &Sheet, prefer_raw: bool, n: usize) -> Vec<(&'static str, &[
 fn four_slices<'a>(spot: &'a Sheet, suffix: &str, n: usize) -> Option<[&'a [f32]; 4]> {
     let mut out = Vec::new();
     for (ic, axis) in [("ic1", "x"), ("ic1", "y"), ("ic2", "x"), ("ic2", "y")] {
-        let values = column_suffix(spot, ic, axis, &[suffix])?;
+        let (_, values) = column_suffix(spot, ic, axis, &[suffix])?;
         if values.len() < n {
             return None;
         }
@@ -1699,12 +2056,12 @@ fn column_suffix<'a>(
     ic: &str,
     axis: &str,
     suffixes: &[&str],
-) -> Option<&'a [f32]> {
+) -> Option<(&'a str, &'a [f32])> {
     for suffix in suffixes {
         let with_r = format!("r_{ic}_{axis}_{suffix}");
         let plain = format!("{ic}_{axis}_{suffix}");
-        if let Some(values) = spot.num.get(&with_r).or_else(|| spot.num.get(&plain)) {
-            return Some(values);
+        if let Some(name) = num_named(spot, &with_r).or_else(|| num_named(spot, &plain)) {
+            return spot.num.get(name).map(|values| (name, values.as_slice()));
         }
     }
     None
@@ -1724,6 +2081,56 @@ fn lookup_point_time(dir: &Path, spot_no: &[f32], layer: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// Stamp over the point-time files the spot build reads, keyed by position
+/// in the layer tree so a changed file or a new layer invalidates the cache.
+pub(crate) fn point_time_stamp(dir: &Path) -> u128 {
+    let mut stamp = 0u128;
+    let mut layers: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("layer-"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    layers.sort();
+    for layer in layers {
+        let mut runs: Vec<PathBuf> = std::fs::read_dir(&layer)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("run-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // run-10 sorts before run-2 lexicographically — sort numerically so
+        // many-run sessions can't change which file feeds the lookup.
+        runs.sort_by_key(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| crate::discover::number_after(name, "run-"))
+        });
+        for run in runs {
+            if let Some(path) = point_time_file(&run) {
+                stamp = stamp.wrapping_add(discover::meta_stamp(&path));
+            }
+        }
+    }
+    stamp
+}
+
 fn layer_point_times(dir: &Path) -> HashMap<(u32, u32), f32> {
     let mut found = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1731,6 +2138,7 @@ fn layer_point_times(dir: &Path) -> HashMap<(u32, u32), f32> {
     };
     let mut layers: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
@@ -1745,6 +2153,7 @@ fn layer_point_times(dir: &Path) -> HashMap<(u32, u32), f32> {
         };
         let mut runs: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok())
+            .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
             .map(|entry| entry.path())
             .filter(|path| {
                 path.file_name()
@@ -1752,13 +2161,25 @@ fn layer_point_times(dir: &Path) -> HashMap<(u32, u32), f32> {
                     .is_some_and(|name| name.starts_with("run-"))
             })
             .collect();
-        runs.sort();
+        // run-10 sorts before run-2 lexicographically — sort numerically so
+        // many-run sessions can't change which file feeds the lookup.
+        runs.sort_by_key(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| crate::discover::number_after(name, "run-"))
+        });
         for run in runs {
             if let Some(path) = point_time_file(&run) {
-                if let Ok(bytes) = std::fs::read(&path) {
+                let bytes = std::fs::File::open(&path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|mut file| {
+                        discover::read_capped(&mut file, "point times", discover::MAX_MEMBER_BYTES)
+                    });
+                if let Ok(bytes) = bytes {
+                    // A re-scanned layer delivers spots the first run's file
+                    // never saw - merge every run instead of stopping at one.
                     insert_point_times(&mut found, &read_sheet(&bytes));
                 }
-                break;
             }
         }
     }
@@ -1773,7 +2194,7 @@ fn point_time_file(run: &Path) -> Option<PathBuf> {
         "RCI_spot_data.csv",
     ] {
         let path = run.join(name);
-        if path.is_file() {
+        if plain_file(&path) {
             return Some(path);
         }
     }
@@ -1782,6 +2203,7 @@ fn point_time_file(run: &Path) -> Option<PathBuf> {
     };
     let mut others: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| !entry.file_type().is_ok_and(|kind| kind.is_symlink()))
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
@@ -1794,21 +2216,21 @@ fn point_time_file(run: &Path) -> Option<PathBuf> {
 }
 
 fn insert_point_times(found: &mut HashMap<(u32, u32), f32>, sheet: &Sheet) {
-    let Some(spots) = sheet.num.get("spot_no") else {
+    let Some(spots) = column_any(sheet, &["spot_no"]) else {
         return;
     };
-    let Some(layers) = sheet.num.get("layer_id") else {
+    let Some(layers) = column_any(sheet, &["layer_id"]) else {
         return;
     };
-    let Some(point) = ["point_time(ms)", "point_time_ms", "point_time"]
+    let Some((point, scale)) = ["point_time(ms)", "point_time_ms", "point_time"]
         .iter()
-        .find_map(|name| sheet.num.get(*name))
+        .find_map(|name| num_clock(sheet, name, "ms"))
     else {
         return;
     };
     for ((spot, layer), point) in spots.iter().zip(layers).zip(point) {
         if spot.is_finite() && layer.is_finite() && point.is_finite() {
-            found.insert((spot.to_bits(), layer.to_bits()), *point);
+            found.insert((spot.to_bits(), layer.to_bits()), *point * scale);
         }
     }
 }
@@ -1816,7 +2238,6 @@ fn insert_point_times(found: &mut HashMap<(u32, u32), f32>, sheet: &Sheet) {
 fn add_sigma_error(table: &mut BTreeMap<String, Vec<f32>>, xml: &str) {
     let bands = parse_sigma_bands(xml);
     let mut made = Vec::new();
-    let mut pairs = Vec::new();
     for (key, device) in [
         ("ic1_sig_x", "IC_1_X"),
         ("ic1_sig_y", "IC_1_Y"),
@@ -1827,6 +2248,7 @@ fn add_sigma_error(table: &mut BTreeMap<String, Vec<f32>>, xml: &str) {
             continue;
         };
         let mut error = Vec::with_capacity(measured.len());
+        let mut pairs = Vec::new();
         for (sample, energy) in measured.iter().zip(energy) {
             match expected_mm(&bands, device, f64::from(*energy)) {
                 Some(expected) if sample.is_finite() => {
@@ -1837,13 +2259,15 @@ fn add_sigma_error(table: &mut BTreeMap<String, Vec<f32>>, xml: &str) {
                 _ => error.push(f32::NAN),
             }
         }
+        // The expected band is per device - flattening all four into one
+        // column stamped the first device's guides on every sigma panel.
+        if !pairs.is_empty() {
+            table.insert(format!("expected_sigma_{key}"), pairs);
+        }
         made.push((format!("{key}_err"), error));
     }
     for (key, error) in made {
         table.insert(key, error);
-    }
-    if !pairs.is_empty() {
-        table.insert("expected_sigma".to_string(), pairs);
     }
     attach_sigma_percent(table);
 }
@@ -1924,21 +2348,36 @@ fn add_dose_rate(table: &mut BTreeMap<String, Vec<f32>>, time: &[f64]) {
 }
 
 fn wall_time(spot: &Sheet, n: usize) -> Option<Vec<f64>> {
-    if let Some(stamp) = spot.wide.get("datetime") {
+    if let Some((stamp, scale)) = wide_clock(spot, "datetime", "s") {
         if stamp.iter().take(n).any(|value| value.is_finite()) {
-            return Some(stamp.iter().take(n).copied().collect());
+            return Some(stamp.iter().take(n).map(|value| value * scale).collect());
         }
     }
-    if let (Some(seconds), Some(nanos)) = (spot.wide.get("time_s"), spot.wide.get("time_ns")) {
-        let n = n.min(seconds.len()).min(nanos.len());
+    if let Some((seconds, s_scale)) = wide_clock(spot, "time_s", "s") {
+        let nanos = wide_clock(spot, "time_ns", "ns");
+        let n = n.min(seconds.len());
         return Some(
             (0..n)
-                .map(|index| seconds[index] + nanos[index] * 1e-9)
+                .map(|index| {
+                    // scale converts to ns — bring it to seconds like
+                    // spot_time_ms's / 1e6, or the fraction dwarfs the
+                    // whole-second part by 1e9.
+                    let frac = nanos
+                        .and_then(|(values, scale)| values.get(index).map(|v| v * scale / 1e9))
+                        .unwrap_or(0.0);
+                    seconds[index] * s_scale + frac
+                })
                 .collect(),
         );
     }
-    let stamp = spot.wide.get("timestamp")?;
-    Some(stamp.iter().take(n).map(|value| value / 1000.0).collect())
+    let (stamp, scale) = wide_clock(spot, "timestamp", "ms")?;
+    Some(
+        stamp
+            .iter()
+            .take(n)
+            .map(|value| value * scale / 1000.0)
+            .collect(),
+    )
 }
 
 pub(crate) fn load_slice_metric(root: &Path, session: &str, _metric: &str, chamber: bool) -> Table {
@@ -1959,7 +2398,7 @@ fn build_slice_metric(
     frames: &Frames,
 ) -> BTreeMap<String, Vec<f32>> {
     let spot_path = discover::session_directory(root, session).join("spot_data.csv");
-    let spot = if spot_path.is_file() {
+    let spot = if plain_file(&spot_path) {
         Some(sheet_all(&spot_path, Keep::Spot, spot_keep))
     } else {
         discover::read_session_file(root, session, "spot_data.csv")
@@ -2063,7 +2502,10 @@ fn build_slice_metric(
                 continue;
             };
             let tagged = frame_energy(
+                sheet,
+                &frames.map,
                 &frames.energies,
+                &frames.layers,
                 frames.layers.get(file_index).copied().unwrap_or(-1),
                 file_index,
             );
@@ -2270,6 +2712,18 @@ fn median_abs(values: &[f32]) -> f64 {
     finite[finite.len() / 2]
 }
 
+fn wide_named<'a>(sheet: &'a Sheet, name: &str) -> Option<&'a str> {
+    if let Some((key, _)) = sheet.wide.get_key_value(name) {
+        return Some(key.as_str());
+    }
+    let want = scan_kit_core::normalize_column_name(name);
+    sheet
+        .wide
+        .keys()
+        .find(|key| scan_kit_core::normalize_column_name(key) == want)
+        .map(String::as_str)
+}
+
 fn num_named<'a>(sheet: &'a Sheet, name: &str) -> Option<&'a str> {
     if let Some((key, _)) = sheet.num.get_key_value(name) {
         return Some(key.as_str());
@@ -2374,8 +2828,13 @@ fn sheet_metric(
     gains: [f32; 4],
     start: usize,
 ) -> Option<SheetMetric> {
-    let trigger = num_col(sheet, "rci_in_trigger").or_else(|| num_col(sheet, "r_beamOk"))?;
-    let n = trigger.len();
+    let trigger = column_any(sheet, GATE_NAMES);
+    // Trigger-less files still emit geometry - align on the longest column
+    // like sample_len rather than dropping the metric entirely.
+    let n = trigger.map_or_else(
+        || sheet.num.values().map(Vec::len).max().unwrap_or(0),
+        |trigger| trigger.len(),
+    );
     if start >= n {
         return None;
     }
@@ -2398,7 +2857,7 @@ fn sheet_metric(
     // One timeslice spot is thousands of rows. The plan key stays put.
     let mut plan_hit: [Option<(u32, u32, Option<(f32, f32)>)>; 4] = [None; 4];
     for row in start..n {
-        let on = trigger[row] > 0.5;
+        let on = trigger.is_none_or(|trigger| trigger[row] > 0.5);
         beam.push(if on { 1.0 } else { 0.0 });
         energy.push(tagged);
         let ic1 = plan_cached(
@@ -2422,12 +2881,16 @@ fn sheet_metric(
                 f32::NAN
             } else if chamber {
                 if raw.is_finite() && raw >= 0.0 {
-                    remap_g3_raw(raw)
+                    // Same strips as the spot files — ic1_y and ic2_x run
+                    // reversed there too.
+                    g3_strip_mm(raw, index)
                 } else {
                     f32::NAN
                 }
             } else if let Some((slope, intercept)) = axes[index] {
-                if raw.is_finite() && raw >= 0.0 {
+                // Channels are 1-indexed — g3_strip_mm's contract: a 0 or a
+                // 200 is a missing reading, not a position.
+                if raw.is_finite() && (1.0..=128.0).contains(&raw) {
                     slope * raw + intercept
                 } else {
                     f32::NAN
@@ -2682,10 +3145,10 @@ fn strip_axes(spot: &Sheet) -> [Option<(f32, f32)>; 4] {
         .into_iter()
         .enumerate()
     {
-        let Some(strip) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
+        let Some((_, strip)) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
             continue;
         };
-        let Some(iso) = column_suffix(spot, ic, axis, &["spot_position"]) else {
+        let Some((_, iso)) = column_suffix(spot, ic, axis, &["spot_position"]) else {
             continue;
         };
         axes[index] = fit_strip_iso(strip, iso);
@@ -2730,11 +3193,10 @@ fn fit_strip_iso(strip: &[f32], iso: &[f32]) -> Option<(f32, f32)> {
 /// Magnification is virtual SAD over source-to-device distance. The sign carries
 /// `reverse_strips`. Missing chambers stay unset so the strip fit can still run.
 fn device_axes(dir: &Path) -> [Option<(f32, f32)>; 4] {
-    let Ok(devices) = std::fs::read_to_string(dir.join("config/map2map/devices.xml")) else {
+    let Ok(devices) = capped_text(&dir.join("config/map2map/devices.xml")) else {
         return [None; 4];
     };
-    let Ok(system) = std::fs::read_to_string(dir.join("config/map2map/scan_dose_system.xml"))
-    else {
+    let Ok(system) = capped_text(&dir.join("config/map2map/scan_dose_system.xml")) else {
         return [None; 4];
     };
     let Some(sad) = tag_float(&system, "source_to_isocenter_distance") else {
@@ -2766,7 +3228,7 @@ fn chamber_axis(xml: &str, name: &str, sad: f32) -> Option<(f32, f32)> {
     if sdd.abs() <= 1.0e-4 || count <= 0.0 {
         return None;
     }
-    if pitch < 0.1 {
+    if pitch.abs() < 0.1 {
         pitch = 1.0;
     }
     let offset = tag_float(body, "zero_offset_at_iso_mm").unwrap_or(0.0);
@@ -2774,7 +3236,9 @@ fn chamber_axis(xml: &str, name: &str, sad: f32) -> Option<(f32, f32)> {
         .is_some_and(|text| text != "0" && !text.eq_ignore_ascii_case("false"));
     let sign = if reverse { -1.0 } else { 1.0 };
     let slope = sign * pitch * (sad / sdd);
-    let center = count / 2.0 - 0.5;
+    // Strips are 1-indexed 1..=count like the fitted axes — the center is
+    // (count + 1) / 2, not the 0-indexed midpoint.
+    let center = count / 2.0 + 0.5;
     Some((slope, offset - slope * center))
 }
 
@@ -2804,10 +3268,10 @@ fn sigma_gain(spot: Option<&Sheet>) -> [f32; 4] {
         .into_iter()
         .enumerate()
     {
-        let Some(raw) = column_suffix(spot, ic, axis, &["spot_sigma_raw"]) else {
+        let Some((_, raw)) = column_suffix(spot, ic, axis, &["spot_sigma_raw"]) else {
             continue;
         };
-        let Some(iso) = column_suffix(spot, ic, axis, &["spot_sigma"]) else {
+        let Some((_, iso)) = column_suffix(spot, ic, axis, &["spot_sigma"]) else {
             continue;
         };
         let mut ratios = Vec::new();
@@ -2846,7 +3310,12 @@ pub(crate) fn load_timeslice(root: &Path, session: &str, metric: &str) -> Table 
                 if frames.prior.is_some() {
                     mark_full_table();
                 }
-                return current_ratio_from(&frames.sheets, &frames.energies, &frames.layers);
+                return current_ratio_from(
+                    &frames.sheets,
+                    &frames.map,
+                    &frames.energies,
+                    &frames.layers,
+                );
             }
             if matches!(
                 metric,
@@ -2854,6 +3323,7 @@ pub(crate) fn load_timeslice(root: &Path, session: &str, metric: &str) -> Table 
             ) {
                 return signal_from(
                     &frames.sheets,
+                    &frames.map,
                     &frames.energies,
                     &frames.layers,
                     metric,
@@ -2862,6 +3332,7 @@ pub(crate) fn load_timeslice(root: &Path, session: &str, metric: &str) -> Table 
             }
             current_from(
                 &frames.sheets,
+                &frames.map,
                 &frames.energies,
                 &frames.layers,
                 frames.prior,
@@ -2945,7 +3416,7 @@ pub(crate) fn grain_present(root: &Path, session: &str, timeslice: bool) -> bool
         })
         .is_some()
     } else {
-        dir.join("spot_data.csv").is_file()
+        plain_file(&dir.join("spot_data.csv"))
     }
 }
 
@@ -2954,12 +3425,24 @@ fn read_grain_headers(dir: &Path, timeslice: bool) -> (Vec<String>, Vec<(PathBuf
     let mut watched = Vec::new();
     let mut cacheable = true;
     if timeslice {
-        if let Some(path) = first_named(dir, |name| {
+        let (files, dirs) = named_files(dir, &|name| {
             name.ends_with("timeslice_data_device_units.csv")
-        }) {
-            names.extend(header_columns(&path));
-            watched.push(watch(&path));
-        } else {
+        });
+        for path in &files {
+            for name in header_columns(path) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            watched.push(watch(path));
+        }
+        // A later device's file lands under one of these dirs — watching them
+        // makes a late arrival invalidate the cached header set instead of
+        // hiding its columns.
+        for sub in dirs {
+            watched.push(watch(&sub));
+        }
+        if files.is_empty() {
             cacheable = false;
         }
     } else {
@@ -2979,16 +3462,31 @@ fn watch(path: &Path) -> (PathBuf, u128) {
 }
 
 fn header_columns(path: &Path) -> Vec<String> {
+    if !plain_file(path) {
+        return Vec::new();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    // A header line is short — cap the read so a crafted unbounded first
+    // line cannot inflate memory. Banner lines skip like read_sheet's
+    // header_span or the picker reports the comment as the schema.
+    let limited = std::io::Read::take(file, 1 << 20);
+    let mut reader = std::io::BufReader::new(limited);
     let mut line = String::new();
-    let Ok(read) = std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line)
-    else {
-        return Vec::new();
-    };
-    if read == 0 {
-        return Vec::new();
+    loop {
+        line.clear();
+        let Ok(read) = std::io::BufRead::read_line(&mut reader, &mut line) else {
+            return Vec::new();
+        };
+        if read == 0 {
+            return Vec::new();
+        }
+        if let Some(first) = line.bytes().find(|byte| !byte.is_ascii_whitespace()) {
+            if first != b'#' || crate::columns::hash_header_line(line.as_bytes()) {
+                break;
+            }
+        }
     }
     let line = line.trim_end_matches(['\r', '\n']);
     let mut names = Vec::new();
@@ -3011,10 +3509,16 @@ fn first_named(dir: &Path, pred: impl Fn(&str) -> bool) -> Option<PathBuf> {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            // file_type only answers the link question — on DT_UNKNOWN
+            // filesystems its is_file/is_dir are both false, so the real type
+            // still goes through a stat. Links are refused either way.
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
             let path = entry.path();
             if path.is_file() {
                 files.push(path);
-            } else if path.is_dir() && depth < 4 {
+            } else if path.is_dir() && depth < 6 {
                 dirs.push(path);
             }
         }
@@ -3038,6 +3542,51 @@ fn first_named(dir: &Path, pred: impl Fn(&str) -> bool) -> Option<PathBuf> {
     walk(dir, &pred, 0)
 }
 
+/// Every file matching `pred` under `dir` (depth ≤ 6) plus every directory
+/// visited — callers watch the dirs so a file landing later invalidates.
+fn named_files(dir: &Path, pred: &impl Fn(&str) -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn walk(
+        dir: &Path,
+        pred: &impl Fn(&str) -> bool,
+        depth: u8,
+        files: &mut Vec<PathBuf>,
+        dirs: &mut Vec<PathBuf>,
+    ) {
+        dirs.push(dir.to_path_buf());
+        let Some(read) = std::fs::read_dir(dir).ok() else {
+            return;
+        };
+        let mut found = Vec::new();
+        let mut children = Vec::new();
+        for entry in read.flatten() {
+            // Same rule as first_named: file_type answers only the link
+            // question; DT_UNKNOWN filesystems still need the stat.
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_file() {
+                found.push(path);
+            } else if path.is_dir() && depth < 6 {
+                children.push(path);
+            }
+        }
+        found.sort();
+        files.extend(found.into_iter().filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(pred)
+        }));
+        for child in children {
+            walk(&child, pred, depth + 1, files, dirs);
+        }
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    walk(dir, pred, 0, &mut files, &mut dirs);
+    (files, dirs)
+}
+
 pub(crate) fn timeslice_energy_only(metric: &str) -> bool {
     matches!(
         metric,
@@ -3045,15 +3594,63 @@ pub(crate) fn timeslice_energy_only(metric: &str) -> bool {
     )
 }
 
-/// Folder `layer-N` picks the Nth energy in input-map order. A path with no
-/// layer folder uses the file's order instead.
-fn frame_energy(energies: &[f32], layer_idx: i64, file_index: usize) -> f32 {
+/// The file's own layer_id tags its energy from the input map when every
+/// row agrees — a repainted energy in `layer-2` or 1-indexed folders then
+/// cannot borrow a sibling's energy. Only then does `layer-N` pick the Nth
+/// unique energy; a path with no layer folder uses the file's order.
+fn frame_energy(
+    sheet: &Sheet,
+    map: &Sheet,
+    energies: &[f32],
+    layers: &[i64],
+    layer_idx: i64,
+    file_index: usize,
+) -> f32 {
+    if let Some(tag) = sheet_layer_energy(sheet, map) {
+        return tag;
+    }
     let index = if layer_idx >= 0 {
-        layer_idx as usize
+        // The Nth delivered layer picks the Nth unique energy — folder
+        // numbers are not positional (1-indexed or non-contiguous).
+        let mut order: Vec<i64> = layers.to_vec();
+        order.sort_unstable();
+        order.dedup();
+        order
+            .iter()
+            .position(|layer| *layer == layer_idx)
+            .unwrap_or(usize::MAX)
     } else {
         file_index
     };
     energies.get(index).copied().unwrap_or(f32::NAN)
+}
+
+/// Energy of the single layer a timeslice file reports, joined through the
+/// input map's own layer rows.
+fn sheet_layer_energy(sheet: &Sheet, map: &Sheet) -> Option<f32> {
+    let layers = column_any(sheet, &["layer_id"])?;
+    let layer = *layers.iter().find(|value| value.is_finite())?;
+    if !layers
+        .iter()
+        .all(|value| !value.is_finite() || *value == layer)
+    {
+        return None;
+    }
+    let map_layers = column_any(map, &["layer_id"])?;
+    let energies = column_any(map, &["energy"])?;
+    let mut found = None;
+    for (map_layer, energy) in map_layers.iter().zip(energies) {
+        if map_layer.is_finite() && energy.is_finite() && *map_layer == layer {
+            // Per-spot maps repeat the layer's energy per row - only a
+            // disagreeing second row is ambiguous and falls to the folder
+            // index.
+            if found.is_some_and(|have| !same(have, *energy)) {
+                return None;
+            }
+            found = Some(*energy);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -3065,6 +3662,7 @@ pub(crate) fn signal_table(
 ) -> BTreeMap<String, Vec<f32>> {
     signal_from(
         &read_sheets(files, signal_column),
+        &empty_sheet(),
         energies,
         layers,
         metric,
@@ -3074,6 +3672,7 @@ pub(crate) fn signal_table(
 
 fn signal_from(
     sheets: &[Arc<Sheet>],
+    map: &Sheet,
     energies: &[f32],
     layers: &[i64],
     metric: &str,
@@ -3103,7 +3702,14 @@ fn signal_from(
             let Some(start) = row_origin(index, prior) else {
                 continue;
             };
-            let tag = frame_energy(energies, layers.get(index).copied().unwrap_or(-1), index);
+            let tag = frame_energy(
+                sheet,
+                map,
+                energies,
+                layers,
+                layers.get(index).copied().unwrap_or(-1),
+                index,
+            );
             let cmd_x = concept_col(sheet, "amplifier_cmd_x");
             let read_x = concept_col(sheet, "amplifier_readback_x");
             let cmd_y = concept_col(sheet, "amplifier_cmd_y");
@@ -3146,7 +3752,14 @@ fn signal_from(
         let Some(start) = row_origin(index, prior) else {
             continue;
         };
-        let tag = frame_energy(energies, layers.get(index).copied().unwrap_or(-1), index);
+        let tag = frame_energy(
+            sheet,
+            map,
+            energies,
+            layers,
+            layers.get(index).copied().unwrap_or(-1),
+            index,
+        );
         let columns: Vec<&[f32]> = spec
             .iter()
             .map(|(_, concept)| concept_col(sheet, concept))
@@ -3196,7 +3809,7 @@ fn column_diff(command: &[f32], readback: &[f32]) -> Vec<f32> {
 
 /// Trigger length, or the longest requested column when the file has no trigger.
 fn sample_len(sheet: &Sheet, columns: &[&[f32]]) -> usize {
-    column_any(sheet, &["rci_in_trigger", "r_beamOk"])
+    column_any(sheet, GATE_NAMES)
         .map(|values| values.len())
         .filter(|n| *n > 0)
         .unwrap_or_else(|| columns.iter().map(|column| column.len()).max().unwrap_or(0))
@@ -3215,7 +3828,7 @@ fn append_samples(
     if n == 0 || start >= n {
         return;
     }
-    let gate = column_any(sheet, &["rci_in_trigger", "r_beamOk", "beam_on"]);
+    let gate = column_any(sheet, GATE_NAMES);
     for sample in start..n {
         energy.push(tag);
         for (out, column) in series_out.iter_mut().zip(columns) {
@@ -3250,6 +3863,7 @@ fn signal_rows(
 
 fn current_from(
     sheets: &[Arc<Sheet>],
+    map: &Sheet,
     energies: &[f32],
     layers: &[i64],
     prior: Option<(usize, usize)>,
@@ -3264,11 +3878,18 @@ fn current_from(
         let Some(start) = row_origin(index, prior) else {
             continue;
         };
-        let tag = frame_energy(energies, layers.get(index).copied().unwrap_or(-1), index);
+        let tag = frame_energy(
+            sheet,
+            map,
+            energies,
+            layers,
+            layers.get(index).copied().unwrap_or(-1),
+            index,
+        );
         let a = scaled_current(sheet, "ic1");
         let b = scaled_current(sheet, "ic2");
         let c = ic3_current(sheet);
-        let gate = column_any(sheet, &["rci_in_trigger", "r_beamOk", "beam_on"]);
+        let gate = column_any(sheet, GATE_NAMES);
         let n = sample_len(sheet, &[a.as_slice(), b.as_slice(), c.as_slice()]);
         for sample in start..n {
             out_energy.push(tag);
@@ -3297,7 +3918,7 @@ fn current_from(
 }
 
 /// Timeslice rows are 1 ms apart, the same clock Timeline draws.
-const SAMPLE_S: f32 = 0.001;
+pub(crate) const SAMPLE_S: f32 = 0.001;
 
 fn stamp_sample_time(table: &mut BTreeMap<String, Vec<f32>>) {
     let Some(n) = table.get("energy").map(Vec::len).filter(|n| *n > 0) else {
@@ -3349,15 +3970,17 @@ fn timeslice_layer_marks(root: &Path, session: &str) -> Vec<f32> {
     for (index, sheet) in frames.sheets.iter().enumerate() {
         let rows = clock_rows(sheet);
         let folder = frames.layers.get(index).copied().unwrap_or(-1);
-        let column = sheet
-            .num
-            .get("layer_id")
+        let column = num_named(sheet, "layer_id")
+            .and_then(|key| sheet.num.get(key))
             .filter(|values| values.iter().any(|value| value.is_finite()));
         if let Some(ids) = column {
             for row in 0..rows {
                 let Some(id) = ids.get(row).copied().filter(|value| value.is_finite()) else {
                     continue;
                 };
+                if id.abs() >= 9e18 {
+                    continue;
+                }
                 note_layer(
                     &mut marks,
                     &mut previous,
@@ -3391,6 +4014,7 @@ fn note_layer(marks: &mut Vec<f32>, previous: &mut Option<i64>, id: i64, at: f32
 
 fn current_ratio_from(
     sheets: &[Arc<Sheet>],
+    map: &Sheet,
     energies: &[f32],
     layers: &[i64],
 ) -> BTreeMap<String, Vec<f32>> {
@@ -3402,16 +4026,26 @@ fn current_ratio_from(
     let mut cursor = 0.0f32;
     let mut any_ic3 = false;
     for (index, sheet) in sheets.iter().enumerate() {
-        let tag = frame_energy(energies, layers.get(index).copied().unwrap_or(-1), index);
+        let tag = frame_energy(
+            sheet,
+            map,
+            energies,
+            layers,
+            layers.get(index).copied().unwrap_or(-1),
+            index,
+        );
         let a = scaled_current(sheet, "ic1");
         let b = scaled_current(sheet, "ic2");
         let c = ic3_current(sheet);
-        let gate = column_any(sheet, &["rci_in_trigger", "r_beamOk", "beam_on"]);
+        let gate = column_any(sheet, GATE_NAMES);
         let plateau = |values: &[f32]| plateau_mean(values, gate);
         let left = plateau(&a);
         let right = plateau(&b);
         let third = plateau(&c);
         let n = sample_len(sheet, &[a.as_slice(), b.as_slice(), c.as_slice()]);
+        if n == 0 {
+            continue;
+        }
         cursor += n as f32 * SAMPLE_S;
         clock.push(cursor);
         out_energy.push(tag);
@@ -3451,13 +4085,15 @@ fn plateau_mean(values: &[f32], gate: Option<&[f32]>) -> f32 {
     if on.len() < 10 {
         return f32::NAN;
     }
+    // The plateau cut follows the data - a hard nA floor dropped whole
+    // quiet layers from the ratio with no sign they were thresholded out.
     let p95 = percentile(&on, 0.95);
-    let floor = 5.0f32.max(0.75 * p95);
+    let floor = 0.75 * p95;
     let kept: Vec<f32> = on.into_iter().filter(|value| *value >= floor).collect();
     if kept.len() < 3 {
         f32::NAN
     } else {
-        kept.iter().sum::<f32>() / kept.len() as f32
+        (kept.iter().map(|v| f64::from(*v)).sum::<f64>() / kept.len() as f64) as f32
     }
 }
 
@@ -3511,14 +4147,20 @@ pub(crate) fn ic3_current(sheet: &Sheet) -> Vec<f32> {
         if sum.is_empty() {
             sum = values;
         } else {
-            for (slot, value) in sum.iter_mut().zip(values) {
+            // Parts shorter than the sum leave their tail a partial sum;
+            // a longer part's uncovered rows have no quadrant total.
+            sum.resize(sum.len().max(values.len()), f32::NAN);
+            for (slot, value) in sum.iter_mut().zip(&values) {
                 if value.is_finite() {
                     *slot = if slot.is_finite() {
                         *slot + value
                     } else {
-                        value
+                        *value
                     };
                 }
+            }
+            for slot in &mut sum[values.len()..] {
+                *slot = f32::NAN;
             }
         }
     }
@@ -3538,9 +4180,7 @@ fn find_header<'a>(sheet: &'a Sheet, concept: &str, extra: &[&str]) -> Option<&'
             return Some(name);
         }
     }
-    extra
-        .iter()
-        .find_map(|name| sheet.num.get_key_value(*name).map(|(key, _)| key.as_str()))
+    extra.iter().find_map(|name| header_named(sheet, name))
 }
 
 fn header_named<'a>(sheet: &'a Sheet, requested: &str) -> Option<&'a str> {
@@ -3548,13 +4188,11 @@ fn header_named<'a>(sheet: &'a Sheet, requested: &str) -> Option<&'a str> {
         return Some(name);
     }
     let want = scan_kit_core::normalize_column_name(requested);
-    let mut found = None;
-    for name in sheet.num.keys() {
-        if scan_kit_core::normalize_column_name(name) == want {
-            found = Some(name.as_str());
-        }
-    }
-    found
+    sheet
+        .num
+        .keys()
+        .find(|name| scan_kit_core::normalize_column_name(name) == want)
+        .map(String::as_str)
 }
 
 pub(crate) fn column<'a>(sheet: &'a Sheet, concept: &str, extra: &[&str]) -> &'a [f32] {
@@ -3567,8 +4205,8 @@ pub(crate) fn column<'a>(sheet: &'a Sheet, concept: &str, extra: &[&str]) -> &'a
 fn column_any<'a>(sheet: &'a Sheet, names: &[&str]) -> Option<&'a [f32]> {
     names
         .iter()
-        .find_map(|name| sheet.num.get(*name))
-        .map(Vec::as_slice)
+        .find_map(|name| num_named(sheet, name))
+        .and_then(|name| sheet.num.get(name).map(Vec::as_slice))
 }
 
 pub(crate) fn same(a: f32, b: f32) -> bool {
@@ -3583,7 +4221,7 @@ pub(crate) fn span(values: &[f32]) -> (f32, f32) {
         return (lo - 1.0, hi + 1.0);
     }
     let pad = (hi - lo) * 0.05;
-    (lo - pad, hi + pad)
+    ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX))
 }
 
 pub(crate) fn median(values: &[f32]) -> f32 {
@@ -3597,13 +4235,15 @@ pub(crate) fn percentile(sorted_or_not: &[f32], q: f64) -> f32 {
 }
 
 fn unique_seen(values: &[f32]) -> Vec<f32> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // Consecutive-equal collapse only: a per-spot map column repeats the
+    // layer's energy, but a re-scanned layer is its own delivery and must
+    // keep its slot so layer-N picks the Nth delivered energy.
+    let mut out: Vec<f32> = Vec::new();
     for value in values {
-        if !value.is_finite() || !seen.insert(value.to_bits()) {
+        if !value.is_finite() {
             continue;
         }
-        if out.iter().any(|have: &f32| same(*have, *value)) {
+        if out.last().is_some_and(|have| *have == *value) {
             continue;
         }
         out.push(*value);
@@ -3617,25 +4257,47 @@ pub(crate) fn spot_delivery_ms(timestamp: &[f64], layer: &[f32]) -> Vec<f32> {
     let mut groups: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for index in 0..n {
         if timestamp[index].is_finite() && layer[index].is_finite() {
-            groups
-                .entry(layer[index].round() as i64)
-                .or_default()
-                .push(index);
+            let rounded = layer[index].round();
+            // A value past i64 range saturates the cast — distinct layers
+            // would merge into one group.
+            if rounded.abs() >= 9e18 {
+                continue;
+            }
+            groups.entry(rounded as i64).or_default().push(index);
         }
     }
-    for indices in groups.values_mut() {
+    let mut ordered: Vec<Vec<usize>> = groups.into_values().collect();
+    for indices in &mut ordered {
         indices.sort_by(|&a, &b| {
             timestamp[a]
                 .partial_cmp(&timestamp[b])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        if indices.is_empty() {
-            continue;
-        }
-        out[indices[0]] = timestamp[indices[0]] as f32;
+    }
+    // "Previous" is the group delivered before, not the previous layer id —
+    // a re-scanned layer delivers out of id order.
+    ordered.retain(|indices| !indices.is_empty());
+    ordered.sort_by(|a, b| {
+        timestamp[a[0]]
+            .partial_cmp(&timestamp[b[0]])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut previous: Option<f64> = None;
+    for indices in ordered {
+        let first = timestamp[indices[0]];
+        out[indices[0]] = match previous {
+            // Interleaved groups can overlap — clamp like overhead_time.
+            Some(last) => (first - last).max(0.0) as f32,
+            None => first as f32,
+        };
         for pair in indices.windows(2) {
             out[pair[1]] = (timestamp[pair[1]] - timestamp[pair[0]]) as f32;
         }
+        // Interleaved groups can overlap - the next gap measures from the
+        // furthest activity seen, not this group's own end.
+        previous = indices
+            .last()
+            .map(|&last| timestamp[last].max(previous.unwrap_or(f64::MIN)));
     }
     out
 }
@@ -3654,7 +4316,7 @@ fn parse_sigma_bands(xml: &str) -> Vec<Band> {
     while let Some(start) = rest.find('<') {
         rest = &rest[start + 1..];
         let tag = rest.split('>').next().unwrap_or("");
-        if tag.starts_with("device") {
+        if tag == "device" || tag.starts_with("device ") {
             if let Some(name) = xml_attr(tag, "name") {
                 device = name;
             }
@@ -3703,12 +4365,19 @@ fn expected_mm(bands: &[Band], device: &str, energy: f64) -> Option<f64> {
         .iter()
         .find(|band| band.device == device && energy >= band.min && energy <= band.max)?;
     let e = energy;
-    Some(band.k[0] + band.k[1] * e + band.k[2] * e * e + band.k[3] * e * e * e)
+    let sigma = band.k[0] + band.k[1] * e + band.k[2] * e * e + band.k[3] * e * e * e;
+    sigma.is_finite().then_some(sigma)
 }
 
 fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    // Attributes are whitespace-separated — without the boundary "name="
+    // matches inside "long_name=".
     let key = format!("{name}=");
-    let at = tag.find(&key)? + key.len();
+    let at = tag
+        .match_indices(&key)
+        .find(|(at, _)| *at > 0 && tag.as_bytes()[at - 1].is_ascii_whitespace())
+        .map(|(at, _)| at)?
+        + key.len();
     let rest = tag[at..].trim_start();
     let quote = rest.chars().next()?;
     if quote != '"' && quote != '\'' {
@@ -3719,7 +4388,15 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
 }
 
 fn header_base(name: &str) -> &str {
-    name.split('.').next().unwrap_or(name)
+    let base = name.split('.').next().unwrap_or(name);
+    // "time_s(min)" must resolve like "time_s" — the keep predicates and
+    // Kind classification match base names; the unit belongs to
+    // header_unit's own parse. Same rule as normalize_column_name: only a
+    // trailing (…) is a suffix.
+    match base.strip_suffix(')') {
+        Some(text) => text.rsplit_once('(').map(|(head, _)| head).unwrap_or(base),
+        None => base,
+    }
 }
 
 fn timeslice_keep(name: &str) -> bool {
@@ -3829,6 +4506,9 @@ fn spot_keep(name: &str) -> bool {
 }
 
 fn parse_paths(listed: &[(i64, PathBuf)], kind: Keep, keep: fn(&str) -> bool) -> Vec<Arc<Sheet>> {
+    if listed.is_empty() {
+        return Vec::new();
+    }
     if listed.len() < 2 {
         let _quiet = QuietTail::suppress();
         return vec![sheet_all(&listed[0].1, kind, keep)];
@@ -3985,6 +4665,7 @@ fn tails() -> &'static Mutex<HashMap<(PathBuf, Keep), Arc<Mutex<Tail>>>> {
 }
 
 const FILE_SHEET_CAP: usize = 64;
+const TAIL_CAP: usize = 256;
 
 fn sheet_key(path: &Path, stamp: u128, keep: Keep) -> SheetKey {
     SheetKey {
@@ -4010,28 +4691,53 @@ fn store_sheet(key: SheetKey, sheet: &Arc<Sheet>) {
     cache.insert(key, Arc::clone(sheet));
 }
 
-fn read_and_cache(path: &Path, stamp: u128, keep: Keep, pred: fn(&str) -> bool) -> Arc<Sheet> {
+/// Session XML/CSV files get the archive member cap — a directory source
+/// is not inherently safer than a zip member.
+pub(crate) fn capped_text(path: &Path) -> Result<String, String> {
+    // Same gate as read_session_file — a symlinked session file must not
+    // pull outside content into a parse.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let bytes = discover::read_capped(
+        &mut file,
+        &path.to_string_lossy(),
+        discover::MAX_MEMBER_BYTES,
+    )?;
+    String::from_utf8(bytes).map_err(|err| err.to_string())
+}
+
+fn read_and_cache(
+    path: &Path,
+    stamp: u128,
+    keep: Keep,
+    pred: fn(&str) -> bool,
+) -> Option<Arc<Sheet>> {
     let key = sheet_key(path, stamp, keep);
     if let Some(hit) = cached_sheet(&key) {
-        return hit;
+        return Some(hit);
     }
     let (bytes, fresh) = if let Some(window) = window_of(path, stamp).filter(|window| window.done) {
         (window.bytes, false)
     } else {
-        (
-            {
-                note_disk_read(path);
-                Arc::new(std::fs::read(path).unwrap_or_default())
-            },
-            true,
-        )
+        note_disk_read(path);
+        match std::fs::File::open(path)
+            .map_err(|err| err.to_string())
+            .and_then(|mut file| {
+                // A directory source gets the archive member cap too.
+                discover::read_capped(&mut file, "session file", discover::MAX_MEMBER_BYTES)
+            }) {
+            Ok(bytes) => (Arc::new(bytes), true),
+            Err(_) => return None,
+        }
     };
     let sheet = Arc::new(read_sheet_where(&bytes, pred));
     if fresh {
         remember_window(path, stamp, Arc::clone(&bytes), finished_rows(&sheet), true);
     }
     store_sheet(key, &sheet);
-    sheet
+    Some(sheet)
 }
 
 fn sheet_all(path: &Path, keep: Keep, pred: fn(&str) -> bool) -> Arc<Sheet> {
@@ -4049,9 +4755,12 @@ fn sheet_all(path: &Path, keep: Keep, pred: fn(&str) -> bool) -> Arc<Sheet> {
             tail.stamp == stamp && !tail.done && tail.rows > 0
         });
     if resume {
+        // This read serves a different grain than the bound take — publishing
+        // tail_done here would settle the bound family's tail file early.
+        let _quiet = QuietTail::suppress();
         return sheet_rows(path, keep, pred, usize::MAX);
     }
-    read_and_cache(path, stamp, keep, pred)
+    read_and_cache(path, stamp, keep, pred).unwrap_or_else(|| Arc::new(read_sheet_where(&[], pred)))
 }
 
 /// `want` rows already cover this file.
@@ -4238,7 +4947,7 @@ fn sheet_from_window(
         if hit.stamp == stamp && hit.rows == window.rows {
             let have = finished_rows(&hit.sheet);
             if window.done && want >= have {
-                set_tail_done(true, |name| path_has_session(path, name));
+                set_tail_done(true, path);
             }
             return Some(shared_rows(&hit.sheet, want.min(have), have));
         }
@@ -4248,7 +4957,7 @@ fn sheet_from_window(
     if window.done {
         store_sheet(sheet_key(path, stamp, keep), &sheet);
         if want >= have {
-            set_tail_done(true, |name| path_has_session(path, name));
+            set_tail_done(true, path);
         }
     } else {
         let mut cache = parsed_windows()
@@ -4347,24 +5056,69 @@ fn read_more(file: &mut std::fs::File, newlines: usize, bytes_per_row: usize) ->
     .min(remain);
     let mut buf = vec![0u8; cover];
     let mut filled = 0usize;
+    let mut failed = false;
     while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(count) => filled += count,
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
         }
     }
     buf.truncate(filled);
     if buf.is_empty() {
-        return (buf, true);
+        return (buf, !failed);
     }
-    if nth_newline(&buf, newlines).is_some() || buf.len() < cover || cover == remain {
+    // A short fill is not the end of the file — a transient short read or a
+    // partial fill before an error must fall through and keep reading, or the
+    // truncated table gets cached as complete.
+    if nth_newline(&buf, newlines).is_some() {
         return trim_newlines(file, buf, newlines);
     }
     let mut tmp = vec![0u8; 8 * 1024 * 1024];
     loop {
         match file.read(&mut tmp) {
-            Ok(0) | Err(_) => return (buf, true),
+            Ok(0) => {
+                // The file clock can reach the write head mid-row: an
+                // unterminated final line is a fragment of a row still
+                // being written, not data. Parsing it publishes fabricated
+                // values, and the EOF mark would settle the file with the
+                // corrupt row cached. Rewind to the last full line like
+                // the error arm below; the next poll completes the row.
+                if !buf.is_empty() && !buf.ends_with(b"\n") {
+                    let cut = buf
+                        .iter()
+                        .rposition(|byte| *byte == b'\n')
+                        .map(|at| at + 1)
+                        .unwrap_or(0);
+                    let extra = buf.len() - cut;
+                    buf.truncate(cut);
+                    if extra > 0 {
+                        let _ = file.seek(SeekFrom::Current(-(extra as i64)));
+                    }
+                    return (buf, false);
+                }
+                return (buf, true);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                // A mid-line read error must not fold the partial tail in as
+                // a row - rewind to the last full line like trim_newlines.
+                let cut = buf
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map(|at| at + 1)
+                    .unwrap_or(0);
+                let extra = buf.len() - cut;
+                buf.truncate(cut);
+                if extra > 0 {
+                    let _ = file.seek(SeekFrom::Current(-(extra as i64)));
+                }
+                return (buf, false);
+            }
             Ok(count) => buf.extend_from_slice(&tmp[..count]),
         }
         if nth_newline(&buf, newlines).is_some() {
@@ -4407,13 +5161,13 @@ fn pull_window(
 
 fn sheet_rows(path: &Path, keep: Keep, pred: fn(&str) -> bool, want: usize) -> Arc<Sheet> {
     // An earlier file in this same picture may have hit EOF. Only this file's end counts.
-    set_tail_done(false, |name| path_has_session(path, name));
+    set_tail_done(false, path);
     let stamp = discover::meta_stamp(path);
     let key = sheet_key(path, stamp, keep);
     if let Some(hit) = cached_sheet(&key) {
         let rows = finished_rows(&hit);
         if want >= rows {
-            set_tail_done(true, |name| path_has_session(path, name));
+            set_tail_done(true, path);
             return hit;
         }
         return Arc::new(clip_sheet(&hit, want));
@@ -4432,10 +5186,12 @@ fn sheet_rows(path: &Path, keep: Keep, pred: fn(&str) -> bool, want: usize) -> A
     // A 128-window picture is wider than one timeslice file. Parse it like a
     // one-shot read instead of pulling it through the row window.
     if !resume && file_fits_window(path, want) {
-        let sheet = read_and_cache(path, stamp, keep, pred);
+        let Some(sheet) = read_and_cache(path, stamp, keep, pred) else {
+            return Arc::new(read_sheet_where(&[], pred));
+        };
         let have = finished_rows(&sheet);
         if want >= have {
-            set_tail_done(true, |name| path_has_session(path, name));
+            set_tail_done(true, path);
             return sheet;
         }
         return Arc::new(clip_sheet(&sheet, want));
@@ -4445,6 +5201,17 @@ fn sheet_rows(path: &Path, keep: Keep, pred: fn(&str) -> bool, want: usize) -> A
     // other sessions read at the same time.
     let slot = {
         let mut held = tails().lock().unwrap_or_else(|err| err.into_inner());
+        if !held.contains_key(&map_key) && held.len() >= TAIL_CAP {
+            // Only a finished tail is safe to drop — its parsed sheet lives
+            // on in file_sheets. Evicting a live one loses the read position.
+            if let Some((key, _)) = held
+                .iter()
+                .find(|(_, tail)| tail.lock().map(|tail| tail.done).unwrap_or(true))
+                .map(|(key, tail)| (key.clone(), Arc::clone(tail)))
+            {
+                held.remove(&key);
+            }
+        }
         Arc::clone(
             held.entry(map_key)
                 .or_insert_with(|| Arc::new(Mutex::new(empty_tail(stamp)))),
@@ -4456,16 +5223,24 @@ fn sheet_rows(path: &Path, keep: Keep, pred: fn(&str) -> bool, want: usize) -> A
     }
     if !tail.done && tail.rows < want {
         if tail.file.is_none() {
-            match std::fs::File::open(path) {
-                Ok(mut file) => {
-                    note_disk_read(path);
-                    if tail.cursor > 0 && file.seek(SeekFrom::Start(tail.cursor as u64)).is_err() {
-                        tail.done = true;
-                    } else {
-                        tail.file = Some(file);
-                    }
+            // An open/seek failure leaves the tail undecided: the partial rows
+            // stay unfinished and the next call retries.
+            if let Ok(mut file) = std::fs::File::open(path) {
+                note_disk_read(path);
+                let swapped = tail.cursor > 0
+                    && tail.pieces.first().is_some_and(|head| {
+                        let n = head.len().min(512);
+                        let mut probe = vec![0u8; n];
+                        file.read_exact(&mut probe)
+                            .map(|_| probe != head[..n])
+                            .unwrap_or(true)
+                    });
+                if swapped {
+                    *tail = empty_tail(stamp);
                 }
-                Err(_) => tail.done = true,
+                if file.seek(SeekFrom::Start(tail.cursor as u64)).is_ok() {
+                    tail.file = Some(file);
+                }
             }
         }
         if !tail.done {
@@ -4488,7 +5263,7 @@ fn sheet_rows(path: &Path, keep: Keep, pred: fn(&str) -> bool, want: usize) -> A
         if tail.pieces.len() == 1 {
             remember_window(path, stamp, Arc::clone(&tail.pieces[0]), tail.rows, true);
         }
-        set_tail_done(true, |name| path_has_session(path, name));
+        set_tail_done(true, path);
         tail.file = None;
         let finished = Arc::clone(&tail.sheet);
         let have = tail.rows;
@@ -4563,12 +5338,27 @@ fn extend_sheet(dest: &mut Sheet, extra: &Sheet) {
     }
 }
 
-fn header_end(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map(|index| index + 1)
-        .unwrap_or(bytes.len())
+// Returns (header line start, body start) - banner or comment lines before
+// the schema are not the header.
+fn header_span(bytes: &[u8]) -> (usize, usize) {
+    let mut at = 0;
+    loop {
+        let end = bytes[at..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| at + index + 1)
+            .unwrap_or(bytes.len());
+        let line = &bytes[at..end.min(bytes.len())];
+        if let Some(first) = line.iter().find(|byte| !byte.is_ascii_whitespace()) {
+            if *first != b'#' || crate::columns::hash_header_line(line) {
+                return (at, end);
+            }
+        }
+        if end >= bytes.len() {
+            return (end, end);
+        }
+        at = end;
+    }
 }
 
 fn fold_window(tail: &mut Tail, chunk: Vec<u8>, pred: fn(&str) -> bool, file_eof: bool) {
@@ -4577,20 +5367,23 @@ fn fold_window(tail: &mut Tail, chunk: Vec<u8>, pred: fn(&str) -> bool, file_eof
         return;
     }
     tail.joined = None;
-    let end = if tail.cursor == 0 {
-        header_end(&chunk)
+    let end = if tail.header.is_empty() {
+        // A banner longer than the first window puts the header in a later
+        // chunk - keep scanning until the first data line shows.
+        let (start, end) = header_span(&chunk);
+        tail.header = chunk[start..end].to_vec();
+        end
     } else {
         0
     };
-    if tail.cursor == 0 && tail.header.is_empty() {
-        tail.header = chunk[..end].to_vec();
-    }
     let len = chunk.len();
     tail.pieces.push(Arc::new(chunk));
     adopt_layout(tail, pred);
     let Some(layout) = tail.layout.clone() else {
         tail.cursor += len;
-        tail.done = true;
+        // No layout yet means no data line has been seen - done only at EOF,
+        // not because the first chunk was all banner.
+        tail.done = file_eof;
         return;
     };
     let stored = tail.pieces.last().unwrap();
@@ -4637,11 +5430,26 @@ fn read_sheet_where(bytes: &[u8], keep: impl Fn(&str) -> bool + Sync) -> Sheet {
         Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => String::from_utf8_lossy(bytes),
     };
-    let (header, body) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
-    let header = header.trim_end_matches('\r');
-    if header.is_empty() {
-        return empty_sheet();
-    }
+    // The header is the first non-blank, non-"#" line - a banner before the
+    // schema used to read as the schema itself.
+    let (header, body) = {
+        let mut rest = text.as_ref();
+        loop {
+            let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+            let header = line.trim_end_matches('\r');
+            if header.trim().is_empty()
+                || (header.trim_start().starts_with('#')
+                    && !crate::columns::hash_header_line(header.trim_start().as_bytes()))
+            {
+                if tail.is_empty() {
+                    return empty_sheet();
+                }
+                rest = tail;
+            } else {
+                break (header, tail);
+            }
+        }
+    };
     let (names, kinds, block) = header_schema(header, &keep);
     sheet_from(names, slots_from_body(body, &kinds), block)
 }
@@ -4701,9 +5509,10 @@ fn header_schema(
             kinds.push(Kind::Skip);
         } else {
             let key = unique_header(&name, &mut used);
-            let kind = if base == "datetime" {
+            let lower = base.to_ascii_lowercase();
+            let kind = if lower == "datetime" {
                 Kind::Clock
-            } else if matches!(base, "timestamp" | "time_s" | "time_ns") {
+            } else if matches!(lower.as_str(), "timestamp" | "time_s" | "time_ns") {
                 Kind::Wide
             } else {
                 Kind::Num
@@ -4967,11 +5776,13 @@ fn next_cell(line: &str, start: usize) -> Option<(usize, usize, usize)> {
             i += 1;
         }
         let end = i;
-        let next = if i < bytes.len() && bytes[i] == b',' {
-            i + 1
-        } else {
-            i
-        };
+        // Junk between the closing quote and the delimiter is garbage inside
+        // this cell - swallowing it keeps the row aligned; starting a new
+        // cell here shifts every later column right.
+        while i < bytes.len() && bytes[i] != b',' {
+            i += 1;
+        }
+        let next = if i < bytes.len() { i + 1 } else { i };
         return Some((start, end, next));
     }
     let mut i = start;
@@ -4984,15 +5795,36 @@ fn next_cell(line: &str, start: usize) -> Option<(usize, usize, usize)> {
 
 fn cell_owned(line: &str, start: usize, end: usize) -> String {
     let cell = &line[start..end];
-    if cell.as_bytes().first() == Some(&b'"') {
+    // Only headers reach this reader — match clean_header's BOM/trim so an
+    // Excel-saved CSV still lands its first column.
+    let owned = if cell.as_bytes().first() == Some(&b'"') {
         strip_quotes(cell)
     } else {
         cell.to_string()
-    }
+    };
+    owned.trim_start_matches('\u{feff}').trim().to_owned()
 }
 
+/// Drop the surrounding quotes and keep a doubled quote as one quote.
+/// `replace('"', "")` deleted the quotes a name is allowed to contain.
 fn strip_quotes(cell: &str) -> String {
-    cell.replace('"', "")
+    let mut chars = cell.chars();
+    if chars.next() != Some('"') {
+        return cell.to_string();
+    }
+    let mut out = String::with_capacity(cell.len().saturating_sub(2));
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if chars.as_str().starts_with('"') {
+                chars.next();
+                out.push('"');
+                continue;
+            }
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn push_cell(slot: &mut Slot, line: &str, start: usize, end: usize) {
@@ -5060,7 +5892,7 @@ fn std_num(text: &str) -> Option<f64> {
     match text {
         "true" | "True" | "TRUE" => Some(1.0),
         "false" | "False" | "FALSE" => Some(0.0),
-        _ => text.parse().ok(),
+        _ => text.parse::<f64>().ok().filter(|v| v.is_finite()),
     }
 }
 
@@ -5181,20 +6013,38 @@ pub(crate) fn parse_datetime(text: &str) -> Option<f64> {
         return None;
     }
     let (date, time) = text.split_once(['T', ' ']).unwrap_or((text, "00:00:00"));
+    // A tz suffix ("Z", "+02:00", "-05:00") reads as naive local — without
+    // the strip it corrupts the seconds field to 0.
+    let time = time
+        .split(['Z', 'z', '+', '-'])
+        .next()
+        .unwrap_or(time)
+        .trim();
     let mut date_parts = date.split('-');
     let year: i32 = date_parts.next()?.parse().ok()?;
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
+    // A garbage time field must read as NaN like a garbage date does —
+    // "30 UTC" silently parsing as 0 drops the seconds.
     let mut clock = time.split(':');
-    let hour: u32 = clock.next().unwrap_or("0").parse().unwrap_or(0);
-    let minute: u32 = clock.next().unwrap_or("0").parse().unwrap_or(0);
-    let second: f64 = clock.next().unwrap_or("0").parse().unwrap_or(0.0);
+    let hour: u32 = clock.next().unwrap_or("0").parse().ok()?;
+    let minute: u32 = clock.next().unwrap_or("0").parse().ok()?;
+    let second: f64 = clock.next().unwrap_or("0").parse().ok()?;
+    if hour >= 24 || minute >= 60 || !(0.0..62.0).contains(&second) {
+        return None;
+    }
     let days = days_from_civil(year, month, day)?;
     Some(days as f64 * 86400.0 + f64::from(hour) * 3600.0 + f64::from(minute) * 60.0 + second)
 }
 
 pub(crate) fn days_from_civil(mut year: i32, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    // A |year| beyond a million is garbage input — reject it before the
+    // arithmetic, which overflows near i32::MIN.
+    if !(-1_000_000..=1_000_000).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     if month <= 2 {
@@ -5208,25 +6058,253 @@ pub(crate) fn days_from_civil(mut year: i32, month: u32, day: u32) -> Option<i64
     Some(i64::from(era) * 146097 + i64::from(doe) - 719468)
 }
 
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        2 => 28 + u32::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `bind_slice` is one process-wide slot. The tests that use it take turns.
+    #[test]
+    fn an_unterminated_final_row_is_not_folded_at_eof() {
+        // A live file read at the write head mid-row must not publish the
+        // fragment as a complete row or mark the file done.
+        let dir = std::env::temp_dir().join(format!("sk_tail_eof_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.csv");
+        std::fs::write(&path, "a,b\n1,2\n3,45").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let (buf, eof) = read_more(&mut file, 10, 64);
+        assert!(!eof, "an unterminated final row is not the end of the file");
+        assert_eq!(buf, b"a,b\n1,2\n");
+        // The writer completes the row — the next poll reads it whole.
+        use std::io::Write as _;
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        out.write_all(b"6\n").unwrap();
+        drop(out);
+        let (buf, eof) = read_more(&mut file, 10, 64);
+        assert!(eof);
+        assert_eq!(buf, b"3,456\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banner_lines_before_the_schema_are_not_the_header() {
+        // Files that open with a comment banner used to read the banner as
+        // the column schema and lose every real column.
+        let sheet = read_sheet(
+            b"# recorded on site A
+
+name,x
+a,1
+b,2
+",
+        );
+        assert_eq!(sheet.num.get("x"), Some(&vec![1.0, 2.0]));
+    }
+
+    #[test]
+    fn a_minus_one_millimetre_position_survives_the_row_mask() {
+        // The -1/-10000 sentinels belong to channel readings — a real plan
+        // coordinate of -1.0 mm must not drop the row.
+        let positions = [-1.0f32, -10000.0, 3.5, 0.0];
+        let channel = [-1.0f32, 5.0, 6.0, -10000.0];
+        let finite = keep_mask_finite(&[&positions[..]], 4);
+        assert_eq!(finite, [true, true, true, true]);
+        let sentinel = keep_mask(&[&channel[..]], 4);
+        assert_eq!(sentinel, [false, true, true, false]);
+    }
+
+    /// `bind_slice` is one slot per thread. The tests that use it take turns.
     fn slice_gate() -> &'static Mutex<()> {
         static GATE: OnceLock<Mutex<()>> = OnceLock::new();
         GATE.get_or_init(|| Mutex::new(()))
     }
 
     #[test]
+    fn an_extreme_year_is_rejected_before_the_civil_math() {
+        // i32::MIN overflows `year -= 1` — a garbage year must read as no
+        // date, not a panic (debug) or a wrapped day count (release).
+        assert_eq!(days_from_civil(i32::MIN, 1, 1), None);
+        assert_eq!(days_from_civil(-2_000_000_000, 6, 15), None);
+    }
+
+    #[test]
+    fn column_any_normalizes_headers_like_num_col() {
+        // A "(unit)"-suffixed gate header exact-missed while the geometry
+        // table's num_col found it — every sample then reported beam-on.
+        let mut num = BTreeMap::new();
+        num.insert("rci_in_trigger(ch)".to_owned(), vec![0.0, 1.0]);
+        let sheet = Sheet {
+            num,
+            ..empty_sheet()
+        };
+        assert!(column_any(&sheet, &["rci_in_trigger"]).is_some());
+    }
+
+    #[test]
+    fn header_named_and_num_named_agree_on_the_first_match() {
+        // Two stored headers can normalize identically — last-wins here
+        // and first-wins in num_named resolved to different columns.
+        let mut num = BTreeMap::new();
+        num.insert("r_ic1_x (ch)".to_owned(), vec![1.0]);
+        num.insert("r_ic1_x(ch)".to_owned(), vec![2.0]);
+        let sheet = Sheet {
+            num,
+            ..empty_sheet()
+        };
+        assert_eq!(
+            header_named(&sheet, "r_ic1_x"),
+            num_named(&sheet, "r_ic1_x")
+        );
+    }
+
+    #[test]
+    fn extend_columns_keeps_delta_only_columns_without_an_energy_frame() {
+        // merged_timeslice frames carry no "energy" column — the pad gate
+        // keyed on it, so a column first seen in the growth delta was
+        // dropped where a full rebuild keeps it.
+        let mut base = BTreeMap::new();
+        base.insert("ic1".to_owned(), vec![1.0, 2.0]);
+        let mut extra = BTreeMap::new();
+        extra.insert("ic1".to_owned(), vec![3.0]);
+        extra.insert("ic2".to_owned(), vec![4.0]);
+        extend_columns(&mut base, extra);
+        assert_eq!(base["ic1"], vec![1.0, 2.0, 3.0]);
+        let ic2 = &base["ic2"];
+        assert!(
+            ic2[0].is_nan() && ic2[1].is_nan() && ic2[2] == 4.0,
+            "{ic2:?}"
+        );
+    }
+
+    #[test]
+    fn xml_attr_needs_a_word_boundary() {
+        // "name=" bare-matched inside "long_name=" — the chamber key then
+        // never equalled a queried device and every sigma band went NaN.
+        let tag = "device long_name=\"IC One\" name=\"IC_1_X\"";
+        assert_eq!(xml_attr(tag, "name").as_deref(), Some("IC_1_X"));
+        let tag = "beam_sigma_conversions SIGMA_K0=\"9\" K0=\"1\"";
+        assert_eq!(xml_attr(tag, "K0").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn interleaved_layers_do_not_report_negative_delivery() {
+        // Groups order by first stamp; an overlapping group's handoff
+        // gap used to go negative — a delivery time can't.
+        let got = spot_delivery_ms(&[1000.0, 1500.0, 2000.0], &[1.0, 2.0, 1.0]);
+        assert_eq!(got, vec![1000.0, 0.0, 1000.0]);
+    }
+
+    #[test]
     fn civil_1970_is_unix_zero() {
         assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+    }
+
+    #[test]
+    fn impossible_calendar_days_do_not_parse() {
+        assert_eq!(days_from_civil(2023, 2, 29), None);
+        assert_eq!(days_from_civil(1900, 2, 29), None);
+        assert_eq!(days_from_civil(2023, 4, 31), None);
+        assert_eq!(days_from_civil(2023, 11, 31), None);
+        assert!(days_from_civil(2024, 2, 29).is_some());
+        assert!(days_from_civil(2000, 2, 29).is_some());
+    }
+
+    #[test]
+    fn an_epoch_sentinel_does_not_poison_elapsed_seconds() {
+        // An unset RTC writes epoch 0 — a missing stamp, not the origin.
+        let elapsed = elapsed_seconds(&[0.0, 1_700_000_000.0, 1_700_000_001.5]).unwrap();
+        assert!(elapsed[0].is_nan());
+        assert_eq!(elapsed[1], 0.0);
+        assert!((elapsed[2] - 1.5).abs() < 1e-3);
         assert!(parse_datetime("1970-01-01 00:00:00").unwrap().abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_garbage_clock_reads_as_no_datetime() {
+        // Out-of-range clock fields must fail like a garbage date does —
+        // "25:99:99" is not a timestamp 26 hours late.
+        assert!(parse_datetime("2024-01-01 25:99:99").is_none());
+        assert!(parse_datetime("2024-01-01 10:61:00").is_none());
+        assert!(parse_datetime("2024-01-01 10:00:99").is_none());
+        assert!(parse_datetime("2024-01-01 23:59:59").is_some());
+    }
+
+    #[test]
+    fn a_tz_suffixed_datetime_keeps_its_seconds() {
+        // Without the strip the suffix corrupts the seconds field to 0.
+        let naive = parse_datetime("2024-03-01 10:20:30").unwrap();
+        assert_eq!(parse_datetime("2024-03-01T10:20:30Z").unwrap(), naive);
+        assert_eq!(parse_datetime("2024-03-01T10:20:30+02:00").unwrap(), naive);
+        assert_eq!(parse_datetime("2024-03-01T10:20:30-05:00").unwrap(), naive);
+        let expect = days_from_civil(2024, 3, 1).unwrap() as f64 * 86400.0
+            + 10.0 * 3600.0
+            + 20.0 * 60.0
+            + 30.0;
+        assert!((naive - expect).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bom_header_still_names_its_first_column() {
+        let (names, _, _) = header_schema("\u{feff}spot_no,energy\n", &|_| true);
+        assert_eq!(names[0].as_deref(), Some("spot_no"));
+        let (names, _, _) = header_schema(" spot_no ,energy\n", &|_| true);
+        assert_eq!(names[0].as_deref(), Some("spot_no"));
     }
     #[test]
     fn first_spot_in_a_layer_keeps_its_timestamp() {
         let ms = spot_delivery_ms(&[1000.0, 1004.0, 1010.0], &[1.0, 1.0, 1.0]);
         assert_eq!(ms, vec![1000.0, 4.0, 6.0]);
+    }
+    #[test]
+    fn a_replayed_layer_is_delivery_ordered_not_id_ordered() {
+        // Layer 2 was delivered before layer 1 (a re-scan) — "previous" is the
+        // group delivered before, so both spots keep a sane clock. Id order
+        // would give layer 2 a negative elapsed time.
+        let ms = spot_delivery_ms(&[2000.0, 1000.0], &[1.0, 2.0]);
+        assert_eq!(ms, vec![1000.0, 1000.0]);
+    }
+    #[test]
+    fn g3_strips_convert_at_the_two_mm_pitch() {
+        // G3 channels are 1-indexed: 64.5 is iso, edges read ±127 mm — the old
+        // ±128 G2-style map read a full millimetre long at the edge.
+        assert_eq!(g3_mm(&[64.5], false), vec![0.0]);
+        assert_eq!(g3_mm(&[1.0, 128.0], false), vec![-127.0, 127.0]);
+        assert_eq!(g3_mm(&[1.0, 128.0], true), vec![127.0, -127.0]);
+        assert_eq!(g3_strip_mm(1.0, 1), 127.0); // ic1_y runs reversed
+        assert_eq!(g3_strip_mm(1.0, 0), -127.0);
+        // Channels are 1-indexed — a stuck 0 or a garbage 200 is a missing
+        // reading, not a position past the physical edge.
+        assert!(g3_mm(&[0.0, 200.0], false).iter().all(|v| v.is_nan()));
+        assert!(g3_strip_mm(0.0, 0).is_nan());
+    }
+    #[test]
+    fn a_negative_one_millimetre_spot_is_real() {
+        // Millimetre spot positions are not raw device readings — -1 mm is a
+        // spot, not the "no reading" sentinel.
+        let mut sheet = empty_sheet();
+        sheet
+            .num
+            .insert("ic1_x_spot_position".to_owned(), vec![-1.0, 2.0, f32::NAN]);
+        let (mask, finite, mm) = spot_positions(&sheet, false, 3, None, &[None, None, None, None]);
+        assert!(mask.is_empty());
+        assert_eq!(finite.len(), 1);
+        let Some(Measured::Same(values)) = mm[0] else {
+            panic!("expected measured millimetres");
+        };
+        assert_eq!(values[..2], [-1.0, 2.0]);
+        assert!(values[2].is_nan());
     }
     #[test]
     fn duplicate_headers_keep_the_first_column() {
@@ -5264,6 +6342,8 @@ mod tests {
         assert!((quoted.num["dose"][0] - 2.0).abs() < 1e-6);
         assert!((quoted.num["energy"][1] - 3.0).abs() < 1e-6);
         assert!(quoted.num["dose"][1].is_nan());
+        let (names, _, _) = header_schema(r#""spot ""A""",dose"#, &|_| true);
+        assert_eq!(names[0].as_deref(), Some(r#"spot "A""#));
     }
 
     #[test]
@@ -5487,38 +6567,19 @@ mod tests {
                 assert!((value - expected).abs() < 1e-4, "{value} {expected}");
             }
         };
-        let mm = |value: f32, reversed: bool| g3_mm(&[value], reversed)[0];
-        near(
-            table.get("ic1_x").unwrap(),
-            &[mm(49.9, false), mm(50.0, false)],
-        );
-        near(
-            table.get("ic1_y").unwrap(),
-            &[mm(113.4, true), mm(113.4, true)],
-        );
-        near(
-            table.get("ic2_x").unwrap(),
-            &[mm(78.2, true), mm(78.3, true)],
-        );
-        near(
-            table.get("ic2_y").unwrap(),
-            &[mm(78.3, false), mm(78.4, false)],
-        );
-        near(
-            table.get("ic12_x_diff").unwrap(),
-            &[
-                mm(78.2, true) - mm(49.9, false),
-                mm(78.3, true) - mm(50.0, false),
-            ],
-        );
+        // Literal mm — expected values computed by g3_mm itself would let a
+        // wrong pitch or endpoint shift actual and expected together.
+        // (strip-64.5)*2 forward, (64.5-strip)*2 reversed.
+        near(table.get("ic1_x").unwrap(), &[-29.2, -29.0]);
+        near(table.get("ic1_y").unwrap(), &[-97.8, -97.8]);
+        near(table.get("ic2_x").unwrap(), &[-27.4, -27.6]);
+        near(table.get("ic2_y").unwrap(), &[27.6, 27.8]);
+        near(table.get("ic12_x_diff").unwrap(), &[1.8, 1.4]);
         near(table.get("ic1_sig_x").unwrap(), &[3.18, 3.20]);
         // The tolerance-band midpoints stand in for the command: b tracks it
         // (≈0 err), the stuck a-axis reads ~64 strips high (≈-129 mm err).
-        let x_err = [
-            mm(49.9, false) - mm(49.9, false),
-            mm(50.0, false) - mm(51.8, false),
-        ];
-        let y_err = [mm(113.4, true) - mm(49.4, true); 2];
+        let x_err = [0.0, -3.6];
+        let y_err = [-128.0; 2];
         near(table.get("ic1_x_err").unwrap(), &x_err);
         near(table.get("ic1_y_err").unwrap(), &y_err);
         near(
@@ -5560,7 +6621,7 @@ mod tests {
         near(table.get("ic1_x").unwrap(), &[-29.2, -25.4]);
         near(
             table.get("ic1_x_err").unwrap(),
-            &[-29.2 - mm(49.9, false), -25.4 - mm(51.8, false)],
+            &[-29.2 - (-29.2), -25.4 - (-25.4)],
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5690,12 +6751,12 @@ mod tests {
             "ic1_total_dose,ic2_total_dose,position_x,position_y\n1,1,0,0\n2,2,4,1\n3,3,8,2\n",
         )
         .unwrap();
-        bind_slice("slice", SliceTake::Spot { rows: 2 });
+        bind_slice(&root, "slice", SliceTake::Spot { rows: 2 });
         let prefix = load_spot(&root, "slice", false, false, false);
         assert_eq!(prefix.get("ic1_dose").map(Vec::len), Some(2));
         assert!(!slice_tail_done());
         clear_slice();
-        bind_slice("slice", SliceTake::Spot { rows: 8 });
+        bind_slice(&root, "slice", SliceTake::Spot { rows: 8 });
         let rest = load_spot(&root, "slice", false, false, false);
         assert_eq!(
             rest.get("ic1_dose").map(Vec::as_slice),
@@ -5731,7 +6792,7 @@ mod tests {
             .unwrap();
         }
         for (files, tail_rows) in [(0, 2), (0, 4), (1, 2), (2, 1)] {
-            bind_slice("grow", SliceTake::Timeslice { files, tail_rows });
+            bind_slice(&root, "grow", SliceTake::Timeslice { files, tail_rows });
             let _ = load_timeslice(&root, "grow", "ic_current");
             let _ = timeslice_signals(&root, "grow");
             let _ = load_slice_metric(&root, "grow", "position_error", false);
@@ -5759,6 +6820,67 @@ mod tests {
         assert!(same(signals.as_ref(), full_signals.as_ref()));
         assert!(same(position.as_ref(), full_position.as_ref()));
         assert_eq!(full.get("ic1_current").map(Vec::len), Some(8));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_scoped_tail_job_publishes_end_of_file() {
+        let _gate = slice_gate().lock().unwrap_or_else(|err| err.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-tail-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let session = root.join("tailjob");
+        std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
+        std::fs::create_dir_all(session.join("layer-1/run-0")).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy
+70
+90
+",
+        )
+        .unwrap();
+        for (layer, values) in [
+            (
+                0, "1
+2
+",
+            ),
+            (
+                1, "3
+4
+",
+            ),
+        ] {
+            std::fs::write(
+                session.join(format!(
+                    "layer-{layer}/run-0/timeslice_data_device_units.csv"
+                )),
+                format!(
+                    "r_ic1_current_dose
+{values}"
+                ),
+            )
+            .unwrap();
+        }
+        // files=1 parses one boundary file in-process and runs the tail file on
+        // a scoped worker — the EOF publish must still reach the binder.
+        bind_slice(
+            &root,
+            "tailjob",
+            SliceTake::Timeslice {
+                files: 1,
+                tail_rows: 2,
+            },
+        );
+        let _ = load_timeslice(&root, "tailjob", "ic_current");
+        assert!(slice_tail_done());
+        clear_slice();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5983,5 +7105,135 @@ mod tests {
         assert!(held.get(&(path.clone(), Keep::Geometry)).is_none());
         drop(held);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_first_spot_of_a_layer_measures_the_gap() {
+        // An absolute clock at every layer boundary read as a giant overhead
+        // outlier — the column must stay a delivery gap end to end.
+        let ms = spot_delivery_ms(&[1000.0, 1100.0, 5000.0], &[0.0, 0.0, 1.0]);
+        assert_eq!(ms, vec![1000.0, 100.0, 3900.0]);
+    }
+
+    #[test]
+    fn a_span_of_extreme_finite_samples_stays_finite() {
+        // The pad overflows to inf; the clamp, not luck, keeps the span finite.
+        assert_eq!(span(&[-f32::MAX, f32::MAX]), (-f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn a_garbage_time_component_reads_as_no_datetime() {
+        // A tz text suffix used to zero the seconds; a garbage field used
+        // to read as midnight. Both must now be no-datetime, like a bad date.
+        assert_eq!(parse_datetime("2024-03-01 junk"), None);
+        assert_eq!(parse_datetime("2024-03-01 10:20:30 UTC"), None);
+        assert!(parse_datetime("2024-03-01 10:20").is_some());
+    }
+
+    #[test]
+    fn a_unit_suffixed_clock_scales_to_the_canonical_unit() {
+        // `point_time(s)` used to bind through normalized-name lookup and read
+        // seconds as milliseconds — a 1000x quiet scale error.
+        let file = b"spot_no,layer_id,point_time(s)
+1,0,0.5
+"
+        .to_vec();
+        let sheets = read_sheets(&[file], |_| true);
+        let (values, scale) = num_clock(&sheets[0], "point_time(ms)", "ms").unwrap();
+        assert!((values[0] * scale - 500.0).abs() < 1e-3);
+        // A unit we cannot convert is refused instead of misread.
+        let file = b"spot_no,layer_id,point_time(furlongs)
+1,0,0.5
+"
+        .to_vec();
+        let sheets = read_sheets(&[file], |_| true);
+        assert!(num_clock(&sheets[0], "point_time(ms)", "ms").is_none());
+    }
+
+    #[test]
+    fn a_relative_clock_keeps_its_zero_origin() {
+        // A session clock legitimately starts at 0.0 — only an epoch-scale
+        // series may treat 0.0 as the unset-RTC sentinel.
+        let elapsed = elapsed_seconds(&[0.0, 1500.0, 3000.0]).unwrap();
+        assert_eq!(elapsed, vec![0.0, 1500.0, 3000.0]);
+        let epoch = elapsed_seconds(&[0.0, 1.7e9, 1.7e9 + 1.5]).unwrap();
+        assert!(epoch[0].is_nan());
+        assert!((epoch[2] - 1.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_short_fill_pads_to_the_union_width_instead_of_vanishing() {
+        let mut map = BTreeMap::from([("energy".to_string(), vec![70.0, 90.0])]);
+        let part = BTreeMap::from([("ic1".to_string(), vec![1.0])]);
+        absorb(&mut map, std::iter::once(&part));
+        assert_eq!(map["ic1"].len(), 2);
+        assert!(map["ic1"][1].is_nan());
+        // A part longer than the clock widens the join — the other columns
+        // pad rather than the new columns vanishing.
+        let part = BTreeMap::from([("ic2".to_string(), vec![1.0, 2.0, 3.0])]);
+        absorb(&mut map, std::iter::once(&part));
+        assert_eq!(map["ic2"].len(), 3);
+        assert_eq!(map["energy"].len(), 3);
+        assert!(map["energy"][2].is_nan());
+    }
+
+    #[test]
+    fn a_repainted_layer_tags_from_the_files_own_layer_id() {
+        let map = Sheet {
+            num: BTreeMap::from([
+                ("energy".to_string(), vec![70.0, 90.0, 90.0]),
+                ("layer_id".to_string(), vec![0.0, 1.0, 2.0]),
+            ]),
+            wide: BTreeMap::new(),
+            block: BTreeMap::new(),
+        };
+        let sheet = Sheet {
+            num: BTreeMap::from([("layer_id".to_string(), vec![2.0, 2.0])]),
+            wide: BTreeMap::new(),
+            block: BTreeMap::new(),
+        };
+        let energies = unique_seen(&[70.0, 90.0, 90.0]);
+        // Folder layer-2 has no third unique energy - the file's own
+        // layer_id still finds its repainted 90.
+        assert_eq!(
+            frame_energy(&sheet, &map, &energies, &[0, 1, 2], 2, 0),
+            90.0
+        );
+        // An ambiguous map layer (two rows claim it) keeps the folder order.
+        let ambiguous = Sheet {
+            num: BTreeMap::from([
+                ("energy".to_string(), vec![180.0, 70.0]),
+                ("layer_id".to_string(), vec![9.0, 9.0]),
+            ]),
+            wide: BTreeMap::new(),
+            block: BTreeMap::new(),
+        };
+        let sheet = Sheet {
+            num: BTreeMap::from([("layer_id".to_string(), vec![9.0])]),
+            wide: BTreeMap::new(),
+            block: BTreeMap::new(),
+        };
+        assert_eq!(
+            frame_energy(&sheet, &ambiguous, &[180.0, 70.0], &[0, 1], 1, 0),
+            70.0
+        );
+    }
+
+    #[test]
+    fn the_column_picker_skips_a_comment_banner() {
+        let dir = std::env::temp_dir().join(format!("sk-cols-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spot_data.csv");
+        std::fs::write(
+            &path,
+            b"# recorded on site A
+energy,dose
+70,1
+",
+        )
+        .unwrap();
+        assert_eq!(header_columns(&path), vec!["energy", "dose"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

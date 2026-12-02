@@ -31,10 +31,10 @@ pub use dose::{
     analytic_on, analytic_volume, bragg_idd, brick_grid, csda_range_mm, dose_film_open,
     dose_film_uv, dose_frame, field_bounds, film_height, gamma_index_norm, gantry_extent,
     line_scale, medium, painted_unit, projected_gamma, protons_from_mu, ray_rgba, ray_value,
-    raymarch, resample_linear, robust_high, sample_index, sample_mm, scan_grid, scan_volume,
-    through_wet, trim_number, view_ray_scale, wash_of, water, DoseFrame, LevelSpan, McJob,
-    McResult, Medium, PaintChoice, PatientRequest, Pencil, Quantity, RayView, SlabRequest, Volume,
-    VolumeScan, Wash, BRICK, FOV_Y,
+    raymarch, resample_linear, robust_high, sample_index, sample_mm, scan_grid, scan_spacing,
+    scan_volume, through_wet, trim_number, view_ray_scale, wash_of, water, DoseFrame, LevelSpan,
+    McJob, McResult, Medium, PaintChoice, PatientRequest, Pencil, Quantity, RayView, SlabRequest,
+    Volume, VolumeScan, Wash, BRICK, FOV_Y,
 };
 pub use geometry::{IC1_Z_MM, IC2_Z_MM, IC_SEP_MM};
 pub use plan::{
@@ -61,9 +61,9 @@ pub use signal::{
     hv_capacitance_pf, hv_delta_v, hv_expected_pf, hv_firmware_flags, hv_step_window, linear_fit,
     median_finite, mip_xy, quantile_edges, radial_mm, remap, remap_g2_raw, remap_g2_raw_reversed,
     remap_g3_raw, remap_g3_raw_reversed, remove_mean, resample_nearest, robust_limits,
-    scale_column, sigma_error_pct, splat_gaussians, sums_by_spot_id, sums_by_spot_run, time_window,
-    trapz, welch_psd, BoxStats, G2_MM_PER_STRIP, G2_STRIP_CENTER, G3_STRIP_CENTER,
-    G3_STRIP_PITCH_MM,
+    robust_limits_finite, scale_column, sigma_error_pct, splat_gaussians, sums_by_spot_id,
+    sums_by_spot_run, time_window, trapz, welch_psd, BoxStats, G2_MM_PER_STRIP, G2_STRIP_CENTER,
+    G3_STRIP_CENTER, G3_STRIP_PITCH_MM,
 };
 pub use stats::{
     finite_minmax, mean_finite, median_unstable, percentile_linear, percentile_nearest,
@@ -73,8 +73,8 @@ pub use tune::{run_tune, tune_catalog, TuneSpots};
 pub use xml_dom::{parse_xml, write_xml, Elem};
 
 pub use schema::{
-    column_is_integer, column_scale_factor, concept_column_candidates, normalize_column_name,
-    resolve_column_name, resolve_concept_column, resolve_requested_column,
+    column_is_integer, column_scale_factor, concept_column_candidates, concept_of,
+    normalize_column_name, resolve_column_name, resolve_concept_column, resolve_requested_column,
     timeslice_amplifier_field_columns, ConceptAlias, DerivedSum, CONCEPT_ALIASES, DERIVED_SUMS,
     IC3_QUAD_ZERO_FILL, POSITION_KEY_G2_RAW, POSITION_KEY_G3_RAW,
 };
@@ -160,6 +160,77 @@ const TOOLS: &[ToolSpec] = &[
 ];
 
 /// The single Rust version string.
+/// Write `bytes` to `path` via a same-directory `.part` sibling and rename —
+/// a crash or mid-write failure leaves nothing or the old file, never a
+/// truncated export that reads as a successful one.
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    // pid + sequence — two writers of the same destination must not share a
+    // part file, in-process (threads) or across processes.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut part = path.as_os_str().to_os_string();
+    part.push(format!(".{}.{}.part", std::process::id(), seq));
+    let part = std::path::PathBuf::from(part);
+    // Flush the payload before the rename — a crash between write and rename
+    // must not leave an empty file wearing the real name.
+    let write = std::fs::write(&part, bytes)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).open(&part))
+        .and_then(|file| file.sync_all())
+        .and_then(|()| match std::fs::rename(&part, path) {
+            Ok(()) => Ok(()),
+            // Windows refuses to rename over an existing destination. Moving the
+            // old file aside first keeps it recoverable at every point — a
+            // remove+rename gap used to leave neither artifact nor payload when
+            // the retry failed.
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.kind() == std::io::ErrorKind::AlreadyExists)
+                    // A directory named *.csv would rename aside fine and
+                    // then lose to remove_file — silently displaced. Only a
+                    // real file is movable.
+                    && path.is_file() =>
+            {
+                let mut bak = path.as_os_str().to_os_string();
+                bak.push(format!(".{}.{}.bak", std::process::id(), seq));
+                let bak = std::path::PathBuf::from(bak);
+                std::fs::rename(path, &bak)
+                    .and_then(|()| {
+                        match std::fs::rename(&part, path) {
+                            // A locked .bak must not fail a committed export — the
+                            // new file already landed; the stray backup is cosmetic.
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&bak);
+                                Ok(())
+                            }
+                            Err(err) => match std::fs::rename(&bak, path) {
+                                Ok(()) => Err(err),
+                                // The old file must not vanish silently - name
+                                // the .bak path so it stays recoverable.
+                                Err(restore) => Err(std::io::Error::new(
+                                    restore.kind(),
+                                    format!(
+                                        "{err}; restore failed, previous file kept at {}",
+                                        bak.display()
+                                    ),
+                                )),
+                            },
+                        }
+                    })
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&part);
+                    })
+            }
+            Err(err) => Err(err),
+        });
+    // Failures before the rename stage (disk-full write, dead fsync) used to
+    // leak the .part sibling; the inner arms keep their own removes only
+    // where an error message needs them.
+    let write = write.inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    });
+    write.map_err(|err| format!("{}: {err}", path.display()))
+}
+
 pub fn version() -> &'static str {
     VERSION
 }
@@ -194,11 +265,19 @@ pub fn tool_input_schema(name: &str) -> Value {
             "required": ["gate"],
             "additionalProperties": false
         }),
-        "scan_kit_bin_edges" | "scan_kit_histogram" | "scan_kit_welch" => json!({
+        "scan_kit_bin_edges" | "scan_kit_histogram" => json!({
             "type": "object",
             "properties": {
                 "values": { "type": "array", "items": { "type": "number" } },
                 "bins": { "type": "integer" }
+            },
+            "required": ["values"],
+            "additionalProperties": false
+        }),
+        "scan_kit_welch" => json!({
+            "type": "object",
+            "properties": {
+                "values": { "type": "array", "items": { "type": "number" } }
             },
             "required": ["values"],
             "additionalProperties": false
@@ -211,13 +290,18 @@ fn f32_array(input: &Value, key: &str) -> Result<Vec<f32>, InvokeError> {
     input
         .get(key)
         .and_then(Value::as_array)
-        .ok_or(InvokeError::UnexpectedInput)?
+        .ok_or_else(|| InvokeError::Message(format!("{key} must be an array of numbers")))?
         .iter()
         .map(|value| {
             value
                 .as_f64()
                 .map(|number| number as f32)
-                .ok_or(InvokeError::UnexpectedInput)
+                // 1e40 is a valid JSON number but inf as an f32 — narrowing
+                // must reject it instead of feeding NaN math downstream.
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    InvokeError::Message(format!("{key} must be an array of finite numbers"))
+                })
         })
         .collect()
 }
@@ -319,6 +403,7 @@ pub fn scan_kit_about() -> AboutReport {
 pub enum InvokeError {
     UnknownTool { name: String },
     UnexpectedInput,
+    Message(String),
 }
 
 impl std::fmt::Display for InvokeError {
@@ -326,6 +411,7 @@ impl std::fmt::Display for InvokeError {
         match self {
             Self::UnknownTool { name } => write!(f, "unknown tool {name}"),
             Self::UnexpectedInput => write!(f, "this tool takes no arguments"),
+            Self::Message(message) => write!(f, "{message}"),
         }
     }
 }
@@ -349,11 +435,23 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         "scan_kit_calibrate" => {
             let target = f32_array(input, "target")?;
             let delivered = f32_array(input, "delivered")?;
+            // zip() truncates to the shorter side — a ragged pair would
+            // silently score on half the measurement.
+            if target.len() != delivered.len() {
+                return Err(InvokeError::Message(
+                    "target and delivered must have the same length".into(),
+                ));
+            }
             json!({ "factor": calibration_factor(&target, &delivered) })
         }
         "scan_kit_dose_error" => {
             let target = f32_array(input, "target")?;
             let delivered = f32_array(input, "delivered")?;
+            if target.len() != delivered.len() {
+                return Err(InvokeError::Message(
+                    "target and delivered must have the same length".into(),
+                ));
+            }
             json!({ "error_pct": dose_error_pct(&delivered, &target) })
         }
         "scan_kit_beam_mask" => {
@@ -362,12 +460,30 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         }
         "scan_kit_bin_edges" => {
             let values = f32_array(input, "values")?;
-            let bins = input.get("bins").and_then(Value::as_u64).unwrap_or(8) as usize;
+            let bins = match input.get("bins") {
+                None | Some(Value::Null) => 8,
+                Some(value) => value
+                    .as_f64()
+                    .filter(|v| v.fract() == 0.0 && *v >= 0.0 && *v <= u64::MAX as f64)
+                    .map(|v| v as usize)
+                    .ok_or_else(|| {
+                        InvokeError::Message("bins must be a non-negative integer".into())
+                    })?,
+            };
             json!({ "edges": quantile_edges(&values, bins) })
         }
         "scan_kit_histogram" => {
             let values = f32_array(input, "values")?;
-            let bins = input.get("bins").and_then(Value::as_u64).unwrap_or(16) as usize;
+            let bins = match input.get("bins") {
+                None | Some(Value::Null) => 16,
+                Some(value) => value
+                    .as_f64()
+                    .filter(|v| v.fract() == 0.0 && *v >= 0.0 && *v <= u64::MAX as f64)
+                    .map(|v| v as usize)
+                    .ok_or_else(|| {
+                        InvokeError::Message("bins must be a non-negative integer".into())
+                    })?,
+            };
             let (edges, counts) = histogram(&values, bins);
             json!({ "edges": edges, "counts": counts })
         }
@@ -387,7 +503,47 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn atomic_write_leaves_no_part_file_and_replaces() {
+        let dir = std::env::temp_dir().join(format!("sk-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        atomic_write(&dest, b"first").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        atomic_write(&dest, b"second").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"second");
+        // Part files are uniquely named per call — assert none is left
+        // behind under any name.
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
+
+    #[test]
+    fn ragged_target_and_delivered_arrays_are_an_error() {
+        // zip() would silently score only the shorter side.
+        assert!(invoke(
+            "scan_kit_calibrate",
+            &json!({"target": [1.0, 2.0], "delivered": [1.0]})
+        )
+        .is_err());
+        assert!(invoke(
+            "scan_kit_dose_error",
+            &json!({"target": [1.0], "delivered": [1.0, 2.0]})
+        )
+        .is_err());
+        assert!(invoke(
+            "scan_kit_calibrate",
+            &json!({"target": [1.0], "delivered": [1.0]})
+        )
+        .is_ok());
+    }
 
     #[test]
     fn sk_req_001_version_is_a_single_string() {

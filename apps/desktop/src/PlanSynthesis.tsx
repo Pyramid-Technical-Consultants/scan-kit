@@ -180,7 +180,9 @@ function fileName(path: string): string {
 }
 
 function parentDir(path: string): string {
-  return path.replace(/[/\\][^/\\]+$/, "");
+  const parent = path.replace(/[/\\][^/\\]+$/, "");
+  // "C:\file" leaves the drive-relative "C:" - the parent is the root.
+  return /^[A-Za-z]:$/.test(parent) ? parent + "\\" : parent;
 }
 
 function joinPath(dir: string, name: string): string {
@@ -198,11 +200,16 @@ export function PlanSynthesis() {
   const [plan, setPlan] = useState<PlanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // State has not flushed for a same-frame second click — check the ref.
+  const busyRef = useRef(false);
   const [waiting, setWaiting] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogRetry, setCatalogRetry] = useState(0);
   usePageLoad(waiting || busy);
   const [saveDir, setSaveDir] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
   const host = useRef<HTMLDivElement>(null);
+  const generateSeq = useRef(0);
   const template = catalog?.templates.find((item) => item.id === templateId) ?? catalog?.templates[0];
 
   useEffect(() => {
@@ -224,13 +231,14 @@ export function PlanSynthesis() {
       .catch((caught: unknown) => {
         if (!cancel) {
           setWaiting(false);
+          setCatalogError(caught instanceof Error ? caught.message : String(caught));
           notifyError(caught);
         }
       });
     return () => {
       cancel = true;
     };
-  }, []);
+  }, [catalogRetry]);
 
   useEffect(() => {
     const node = host.current;
@@ -245,13 +253,17 @@ export function PlanSynthesis() {
   }, [plan]);
 
   const baseColumns = useMemo<GridColumn[]>(
-    () => (plan?.columns ?? []).map((title) => ({ title, id: title, width: 130 })),
+    () => (plan?.columns ?? []).map((title, index) => ({ title, id: `${title}#${index}`, width: 130 })),
     [plan],
   );
   const { columns, onColumnResize } = useResizableColumns(baseColumns);
   const theme = useMemo(() => (plan == null ? null : gridTheme()), [plan]);
 
   function setValue(key: string, value: unknown) {
+    generateSeq.current += 1;
+    // The generated CSV is stale the moment a param moves — saving must not
+    // write the old artifact beside the newer visible values.
+    setPlan(null);
     setValues((current) => ({ ...current, [key]: value }));
   }
 
@@ -260,6 +272,7 @@ export function PlanSynthesis() {
     if (found == null) {
       return;
     }
+    generateSeq.current += 1;
     setTemplateId(found.id);
     setValues(defaultsOf(found));
     setPlan(null);
@@ -267,26 +280,40 @@ export function PlanSynthesis() {
   }
 
   async function generate() {
-    if (template == null) {
+    if (template == null || busyRef.current) {
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
+    // Inputs stay editable while the invoke is in flight — a late result must
+    // not overwrite state cleared by a param edit or template switch.
+    const seq = ++generateSeq.current;
     try {
       const result = await invoke<PlanResult>("scan_kit_synthesize_plan", {
         template: template.id,
         params: values,
       });
-      setPlan(result);
+      if (seq === generateSeq.current) {
+        setPlan(result);
+      }
     } catch (caught) {
-      setPlan(null);
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (seq === generateSeq.current) {
+        setPlan(null);
+        setError(caught instanceof Error ? caught.message : String(caught));
+      }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function browse(param: Param) {
+    // Same frame double-click would stack two dialogs; last-resolved wins.
+    if (browseRef.current) {
+      return;
+    }
+    browseRef.current = true;
     const selected = await open({
       multiple: false,
       title: param.label,
@@ -294,26 +321,43 @@ export function PlanSynthesis() {
         param.key === "pld_path"
           ? [{ name: "IBA PLD", extensions: ["pld"] }]
           : [{ name: "RT Ion DICOM", extensions: ["dcm"] }],
-    });
+    })
+      .catch((reason: unknown) => {
+        notifyError(reason);
+        return null;
+      })
+      .finally(() => {
+        browseRef.current = false;
+      });
     if (typeof selected === "string") {
       setValue(param.key, selected);
     }
   }
 
+  const browseRef = useRef(false);
+
   async function savePlan() {
-    if (plan == null || template == null) {
+    if (busyRef.current || plan == null || template == null) {
       return;
     }
-    const selected = await save({
-      title: "Save Input Map",
-      defaultPath: joinPath(saveDir, plan.filename),
-      filters: [{ name: "Input map", extensions: ["csv"] }],
-    });
-    if (typeof selected !== "string") {
-      return;
-    }
+    busyRef.current = true;
     setBusy(true);
     try {
+      const generatedAt = generateSeq.current;
+      const selected = await save({
+        title: "Save Input Map",
+        defaultPath: joinPath(saveDir, plan.filename),
+        filters: [{ name: "Input map", extensions: ["csv"] }],
+      });
+      if (typeof selected !== "string") {
+        return;
+      }
+      // The dialog is non-modal — a param edit while it was open invalidated
+      // this CSV. Writing it now would save the pre-edit artifact.
+      if (generateSeq.current !== generatedAt) {
+        notifyError("Parameters changed while the save dialog was open — review and save again.");
+        return;
+      }
       await invoke("scan_kit_synthesize_plan", {
         template: template.id,
         params: values,
@@ -325,6 +369,7 @@ export function PlanSynthesis() {
     } catch (caught) {
       notifyError(caught);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -335,10 +380,29 @@ export function PlanSynthesis() {
   }
 
   if (catalog == null || template == null) {
-    return null;
+    return catalogError == null ? null : (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+        <p className="text-muted-foreground text-sm">{catalogError}</p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setWaiting(true);
+            setCatalogError(null);
+            setCatalogRetry((n) => n + 1);
+          }}
+        >
+          Retry
+        </Button>
+      </div>
+    );
   }
 
   const applyQuick = (next: Record<string, number>) => {
+    generateSeq.current += 1;
+    // Same invariant as setValue — the generated CSV is stale the moment a
+    // param moves, quick-set or not.
+    setPlan(null);
     setValues((current) => ({ ...current, ...next }));
   };
   return (
@@ -419,7 +483,7 @@ export function PlanSynthesis() {
                 type="button"
                 variant="outline"
                 className="min-w-0 flex-1"
-                disabled={plan == null}
+                disabled={busy || plan == null}
                 onClick={() => void savePlan()}
               >
                 <Download />
@@ -485,13 +549,21 @@ function NumberInput({
         aria-label={prefix == null ? undefined : label}
         type="number"
         className="tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-        value={value == null ? "" : String(value)}
+        value={
+          value == null || (typeof value === "number" && !Number.isFinite(value))
+            ? ""
+            : String(value)
+        }
         min={param.minimum}
         max={param.maximum}
         step={param.step}
         onChange={(event) => {
-          const next = event.target.value;
-          onChange(param.key, next === "" ? "" : Number(next));
+          const text = event.target.value;
+          const number = Number(text);
+          // Pass partial text through like CatalogField — "-", "1e", and a
+          // cleared field are valid intermediate input, and NaN must never
+          // reach params.
+          onChange(param.key, Number.isFinite(number) && text.trim() !== "" ? number : text);
         }}
       />
       {prefix == null || prefix.length === 0 ? null : (

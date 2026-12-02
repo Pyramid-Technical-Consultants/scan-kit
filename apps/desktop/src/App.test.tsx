@@ -38,7 +38,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         version: "2.0.0-dev",
         commit: "",
         third_party: [
-          { name: "MCsquare — data", license: "Apache-2.0", attribution: "© UCLouvain" },
+          { name: "MCsquare — Monte Carlo material, beam, and scanner data", license: "Apache-2.0", attribution: "© UCLouvain" },
         ],
       };
     }
@@ -99,7 +99,7 @@ afterEach(() => {
   root = null;
 });
 
-it("mounts the data view that opens every analysis plot", async () => {
+it("mounts the shell, switches tabs, and opens About", async () => {
   const host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -139,13 +139,16 @@ it("mounts the data view that opens every analysis plot", async () => {
   await act(async () => {
     locations?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
-  windowHooks.save?.();
-  await act(async () => {
-    await new Promise((resolve) => {
-      window.setTimeout(resolve, 450);
+  vi.useFakeTimers();
+  try {
+    windowHooks.save?.();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+      await windowHooks.closeRequest?.({ preventDefault() {} });
     });
-    await windowHooks.closeRequest?.({ preventDefault() {} });
-  });
+  } finally {
+    vi.useRealTimers();
+  }
   const help = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("Help"));
   await act(async () => {
     help?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -157,5 +160,5 @@ it("mounts the data view that opens every analysis plot", async () => {
     about?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   expect(document.body.textContent).toContain("Third-party software and data");
-  expect(document.body.textContent).toContain("MCsquare — data");
+  expect(document.body.textContent).toContain("MCsquare — Monte Carlo material, beam, and scanner data");
 });

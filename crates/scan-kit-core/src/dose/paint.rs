@@ -69,6 +69,9 @@ pub fn wash_of(choice: PaintChoice<'_>) -> Wash {
         ray,
         sample,
     } = choice;
+    // clamp() passes NaN through — a NaN level would write "NaN" into the
+    // level control's JSON and poison every wash that reads it back.
+    let level = level.filter(|v| v.is_finite());
     let mut mode = match ray {
         "maximum" | "Maximum" => 1,
         "transparent" | "Transparent" => 2,
@@ -116,9 +119,11 @@ pub fn wash_of(choice: PaintChoice<'_>) -> Wash {
     }
     if difference {
         let reach = if percent {
-            base_hi.abs().max(1e-6) * level.unwrap_or(10.0).clamp(0.1, 100.0) / 100.0
+            base_hi.abs().max(1e-6) * level.unwrap_or(10.0).clamp(1.0, 100.0) / 100.0
         } else {
-            level.unwrap_or(0.2).abs().max(1e-6)
+            // Same rule as the gain branch: a level outside the Full Scale
+            // slider's range must not apply a window the control can't show.
+            level.unwrap_or(0.2).abs().clamp(0.01, 5.0)
         };
         let span = if percent {
             slider("Percent", 1.0, 100.0, 1.0, 10.0, level)
@@ -137,7 +142,9 @@ pub fn wash_of(choice: PaintChoice<'_>) -> Wash {
         };
     }
     if auto {
-        let gain = level.unwrap_or(1.0).clamp(0.05, 8.0);
+        // The Gain slider spans 0.25..=4.0 — an out-of-range level must
+        // not apply a gain the control can't express.
+        let gain = level.unwrap_or(1.0).clamp(0.25, 4.0);
         return Wash {
             lo: base_lo,
             hi: base_hi,
@@ -151,7 +158,7 @@ pub fn wash_of(choice: PaintChoice<'_>) -> Wash {
     }
     let data = base_hi.abs().max(base_lo.abs()).max(1.0);
     let limit = data * 2.0;
-    let hi = level.unwrap_or(base_hi).clamp(1e-6, limit);
+    let hi = level.unwrap_or(base_hi).max(1e-6).clamp(1e-6, limit);
     Wash {
         lo: 0.0,
         hi,
@@ -184,6 +191,11 @@ pub fn painted_unit(unit: &str, mode: u8, gamma: bool) -> String {
 }
 
 pub fn trim_number(value: f32) -> String {
+    // A non-finite bound would emit the bare literal "inf"/"NaN" into the
+    // slider's number fields.
+    if !value.is_finite() {
+        return "0".into();
+    }
     if (value - value.round()).abs() < 1e-4 && value.abs() < 1.0e6 {
         format!("{}", value.round() as i32)
     } else {
@@ -303,5 +315,25 @@ mod tests {
         assert_eq!(painted_unit("Gy·mm", 1, false), "Gy");
         assert_eq!(painted_unit("γ", 0, true), "γ");
         assert_eq!(painted_unit("MU/mm³", 1, false), "MU/mm³");
+    }
+
+    #[test]
+    fn a_nan_level_falls_back_to_the_window() {
+        // clamp() passes NaN through — a NaN level would write "NaN" into
+        // the control JSON and poison every wash that reads it back.
+        let wash = wash_of(PaintChoice {
+            base_lo: 0.0,
+            base_hi: 4.0,
+            gamma: false,
+            difference: false,
+            scale: "Gray",
+            auto: false,
+            level: Some(f32::NAN),
+            percent: false,
+            ray: "mip",
+            sample: "linear",
+        });
+        assert!(wash.hi.is_finite());
+        assert_eq!(wash.hi, 4.0);
     }
 }

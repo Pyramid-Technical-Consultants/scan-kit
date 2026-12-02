@@ -162,7 +162,13 @@ export function ConfigTuning({
   const [xml, setXml] = useState("");
   const [form, setForm] = useState<FormDoc | null>(null);
   const [integrity, setIntegrity] = useState<Integrity | null>(null);
-  const [hideUnused, setHideUnused] = useState(false);
+  const [hideUnused, setHideUnusedState] = useState(false);
+  const hideUnusedRef = useRef(false);
+  const setHideUnused = (next: boolean | ((prev: boolean) => boolean)) => {
+    const value = typeof next === "function" ? next(hideUnusedRef.current) : next;
+    hideUnusedRef.current = value;
+    setHideUnusedState(value);
+  };
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState<HeldPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -175,6 +181,13 @@ export function ConfigTuning({
   const previewGen = useRef(0);
   const autoMu = useRef<number | null>(null);
   const dirtyRef = useRef(false);
+  const editSeq = useRef(0);
+  const hideSeq = useRef(0);
+  // Two rapid clicks must write in click order — spawn_blocking completion
+  // order is not guaranteed and last-write-wins would leave the persisted
+  // flag disagreeing with the checkbox.
+  const hideChain = useRef<Promise<unknown>>(Promise.resolve());
+  const busyRef = useRef(false);
   const leftPane = useRef<HTMLDivElement>(null);
   const previewDrag = useRef(PREVIEW_RATIO);
   const [previewFrac, setPreviewFrac] = useState(PREVIEW_RATIO);
@@ -182,14 +195,26 @@ export function ConfigTuning({
   const tones = useMemo(() => toneColors(), []);
   useEffect(() => {
     dirtyRef.current = dirty;
+    // `opening` counts too — an in-flight loadFile clobbers the form when it
+    // resolves, so edits made during the load would be silently discarded.
+    busyRef.current = busy || opening;
   });
-  const sessionKey = selectedIds.join("|");
   const workflow = catalog?.workflows.find((item) => item.id === workflowId) ?? catalog?.workflows[0];
   const picksSessions = workflow?.sessions === true;
   const sessionIds = useMemo(
     () => selectedIds.filter((id) => !excluded.includes(id)),
     [excluded, selectedIds],
   );
+  // An exclusion of a no-longer-selected session must not linger — the view
+  // is kept mounted, so a re-selected id would arrive still excluded.
+  const [prevSelectedIds, setPrevSelectedIds] = useState(selectedIds);
+  if (prevSelectedIds !== selectedIds) {
+    setPrevSelectedIds(selectedIds);
+    setExcluded((current) => current.filter((id) => selectedIds.includes(id)));
+  }
+  // Only the anchor decides which config opens — the array identity
+  // changes on every exclusion click and would re-fire the open.
+  const anchorId = sessionIds[0] ?? "";
   const needsSessions = picksSessions && sessionIds.length === 0;
   // G2 configurations have no IC_3 ion chamber, so IC3 cannot be the primary.
   const hasIc3 = useMemo(() => /name\s*=\s*"IC_3/i.test(xml), [xml]);
@@ -265,22 +290,30 @@ export function ConfigTuning({
   useEffect(() => {
     const seq = ++openSeq.current;
     let cancel = false;
-    const sessionId = sessionKey.split("|")[0] ?? "";
+    // Open the config for a session actually in the run — an excluded
+    // first pick would edit a file the tune ignores.
+    const sessionId = anchorId;
     void (async () => {
       if (dirtyRef.current && !window.confirm("Discard unsaved edits in this file?")) {
+        // The seq bump already superseded any in-flight loadFile, whose
+        // cancelled finally skips clearing — this effect owns the flag now.
+        setOpening(false);
         return;
       }
       setOpening(true);
       try {
-        const opened = await invoke<Opened>("scan_kit_config_open", {
-          dataDir: folder,
-          sessionId,
-        });
+        // Half-specifying the pair is a backend error — with no anchor
+        // session the remembered-config fallback is the honest open.
+        const opened = await invoke<Opened>(
+          "scan_kit_config_open",
+          sessionId ? { dataDir: folder, sessionId } : {},
+        );
         if (cancel || seq !== openSeq.current || opened.path == null) {
           return;
         }
         setConfigDir(opened.path);
         setFiles(opened.files);
+        clearEditor();
         const preferred = opened.files.find((name) => name.endsWith("devices.xml")) ?? opened.files[0];
         if (preferred != null) {
           if (await loadFile(joinPath(opened.path, preferred), () => cancel || seq !== openSeq.current)) {
@@ -288,19 +321,19 @@ export function ConfigTuning({
           }
         }
       } finally {
-        if (!cancel) {
+        if (!cancel && seq === openSeq.current) {
           setOpening(false);
         }
       }
     })().catch((caught: unknown) => {
-      if (!cancel) {
+      if (!cancel && seq === openSeq.current) {
         notifyError(caught);
       }
     });
     return () => {
       cancel = true;
     };
-  }, [folder, sessionKey]);
+  }, [folder, anchorId]);
 
   useEffect(() => {
     const mine = previewGen.current + 1;
@@ -354,7 +387,7 @@ export function ConfigTuning({
           if (!cancel) {
             const message = caught instanceof Error ? caught.message : String(caught);
             setError(message);
-            notifyError(caught);
+            notifyError(caught, "config-tune-preview");
           }
         })
         .finally(() => {
@@ -369,6 +402,15 @@ export function ConfigTuning({
     };
   }, [previewRequest]);
 
+  function clearEditor() {
+    setXml("");
+    setForm(null);
+    setIntegrity(null);
+    setFile("");
+    setDirty(false);
+    setPreview(null);
+  }
+
   async function loadFile(path: string, cancelled: () => boolean = () => false): Promise<boolean> {
     setOpening(true);
     try {
@@ -380,6 +422,7 @@ export function ConfigTuning({
       setForm(loaded.form);
       setIntegrity(loaded.integrity);
       setDirty(false);
+      autoMu.current = null;
       setPreview(null);
       return true;
     } finally {
@@ -389,15 +432,34 @@ export function ConfigTuning({
     }
   }
 
+  const dialogRef = useRef(false);
+
   async function browse() {
-    const selected = await open({ directory: true, multiple: false, title: "Configuration folder" });
+    // busy arms only after the dialog closes — a second click would open a
+    // racing dialog whose later resolution wins.
+    if (dialogRef.current) {
+      return;
+    }
+    dialogRef.current = true;
+    let selected: unknown;
+    try {
+      selected = await open({ directory: true, multiple: false, title: "Configuration folder" }).catch((reason: unknown) => {
+        notifyError(reason);
+        return null;
+      });
+    } finally {
+      dialogRef.current = false;
+    }
     if (typeof selected !== "string") {
       return;
     }
-    if (dirty && !window.confirm("Discard unsaved edits in this file?")) {
+    if (dirtyRef.current && !window.confirm("Discard unsaved edits in this file?")) {
       return;
     }
     const seq = ++openSeq.current;
+    // Superseding an in-flight auto-open transfers the opening flag here —
+    // its finally defers to the seq owner, so clear it or it never falls.
+    setOpening(false);
     setBusy(true);
     try {
       const opened = await invoke<Opened>("scan_kit_config_open", { path: selected });
@@ -406,6 +468,7 @@ export function ConfigTuning({
       }
       setConfigDir(opened.path ?? "");
       setFiles(opened.files);
+      clearEditor();
       const preferred = opened.files.find((name) => name.endsWith("devices.xml")) ?? opened.files[0] ?? "";
       if (preferred.length > 0 && opened.path != null) {
         if (await loadFile(joinPath(opened.path, preferred), () => seq !== openSeq.current)) {
@@ -440,11 +503,21 @@ export function ConfigTuning({
   }
 
   function changeField(id: string, value: string) {
+    // A save is in flight — edits landing now would be overwritten by the
+    // saved form and the dirty flag cleared, losing them silently.
+    if (busyRef.current) {
+      return;
+    }
+    editSeq.current += 1;
     setForm((current) => (current == null ? current : { ...current, nodes: editField(current.nodes, id, value) }));
     setDirty(true);
   }
 
   function changeCell(id: string, cell: Item, value: string) {
+    if (busyRef.current) {
+      return;
+    }
+    editSeq.current += 1;
     setForm((current) =>
       current == null
         ? current
@@ -454,15 +527,37 @@ export function ConfigTuning({
   }
 
   async function toggleHide(next: boolean) {
-    setHideUnused(next);
+    const seq = ++hideSeq.current;
+    // save() reads this ref for what the user last set — record the click
+    // now, not when the invoke lands.
+    hideUnusedRef.current = next;
+    const run = hideChain.current.then(() =>
+      invoke("scan_kit_config_hide", { hideUnused: next }),
+    );
+    hideChain.current = run.catch(() => undefined);
     try {
-      await invoke("scan_kit_config_hide", { hideUnused: next });
+      await run;
+      // A slower earlier call must not overwrite the newest click.
+      if (seq === hideSeq.current) {
+        setHideUnused(next);
+        editSeq.current += 1;
+      }
     } catch (caught) {
+      // The Toggle snaps back to `hideUnused` — the ref must too, or
+      // save() persists a flag the UI shows as off.
+      if (seq === hideSeq.current) {
+        hideUnusedRef.current = hideUnused;
+      }
       notifyError(caught);
     }
   }
 
   function applyPreview() {
+    // busyRef covers an in-flight loadFile — the applied edits would be
+    // overwritten when it resolves, exactly like a dropped changeField.
+    if (busyRef.current) {
+      return;
+    }
     if (workflow == null || matched == null || !matched.changed) {
       return;
     }
@@ -472,24 +567,51 @@ export function ConfigTuning({
     setXml(matched.xml);
     setForm(matched.form);
     setDirty(true);
+    // This is an edit save() must notice - without the bump an Apply during
+    // the folder dialog is overwritten by the stale pre-Apply snapshot.
+    editSeq.current += 1;
     notify(matched.summary);
   }
 
+  const savingRef = useRef(false);
+
   async function save() {
-    if (configDir.length === 0 || file.length === 0) {
+    // busy only arms after the folder dialog — a second click during it
+    // would open another dialog and its save would orphan the first's
+    // post-state (configDir/dirty) via the seq bump.
+    if (savingRef.current || configDir.length === 0 || file.length === 0) {
       return;
     }
+    savingRef.current = true;
+    const edits = editSeq.current;
     const selected = await open({
       directory: true,
       multiple: false,
       title: "Save configuration folder",
       defaultPath: configDir,
+    }).catch((reason: unknown) => {
+      notifyError(reason);
+      return null;
     });
     if (typeof selected !== "string") {
+      savingRef.current = false;
       return;
     }
+    // A loadFile already in flight would resolve under the new configDir and
+    // restore the previous folder's XML — it must not outlive this save. A
+    // later browse bumps the seq again, so this save's late setters must also
+    // defer to it or configDir/file/xml can land from mismatched folders.
+    const seq = ++openSeq.current;
+    setOpening(false);
     setBusy(true);
     try {
+      // An edit landing while the native folder dialog was open is not in
+      // the captured form — saving would write stale xml and clear its
+      // dirty flag.
+      if (editSeq.current !== edits) {
+        notify("The file changed while the save dialog was open — review and save again.");
+        return;
+      }
       let nextXml = xml;
       let nextForm = form;
       if (dirty && form != null) {
@@ -500,22 +622,35 @@ export function ConfigTuning({
         nextXml = applied.xml;
         nextForm = applied.form;
       }
+      // hide_unused has its own writer — scan_kit_config_hide lands the
+      // toggle directly. Sending the snapshot captured when save started
+      // would overwrite a newer toggle that landed during the copy.
       await invoke("scan_kit_config_save", {
         source: configDir,
         dest: selected,
         files: [{ rel: file, xml: nextXml }],
-        hideUnused,
       });
+      // Same guard after the awaits — an edit landing during apply/save must
+      // not have its dirty flag cleared by the older snapshot.
+      if (seq !== openSeq.current || editSeq.current !== edits) {
+        return;
+      }
       setConfigDir(selected);
       setXml(nextXml);
       setForm(nextForm);
       setDirty(false);
       const opened = await invoke<Opened>("scan_kit_config_open", { path: selected });
+      if (seq !== openSeq.current) {
+        return;
+      }
       setFiles(opened.files);
       if (nextForm != null) {
         const loaded = await invoke<Loaded>("scan_kit_config_form", {
           path: joinPath(selected, file),
         });
+        if (seq !== openSeq.current) {
+          return;
+        }
         setIntegrity(loaded.integrity);
       }
       notifySaved(selected, {
@@ -526,6 +661,7 @@ export function ConfigTuning({
     } catch (caught) {
       notifyError(caught);
     } finally {
+      savingRef.current = false;
       setBusy(false);
     }
   }
@@ -674,7 +810,7 @@ export function ConfigTuning({
                   size="sm"
                   className="shrink-0"
                   onClick={applyPreview}
-                  disabled={busy || previewing || matched == null || !matched.changed}
+                  disabled={busy || opening || previewing || matched == null || !matched.changed}
                   title="Apply the preview to devices.xml. The file stays unsaved until you save."
                 >
                   <Check />
@@ -731,6 +867,7 @@ export function ConfigTuning({
                 }
                 setWorkflowId(next.id);
                 setParams(defaultsOf(next));
+                autoMu.current = null;
                 setPreview(null);
               }}
             />
@@ -789,7 +926,7 @@ function PreviewGrid({ columns, rows }: { columns: string[]; rows: PreviewCell[]
   const theme = useMemo(() => gridTheme(), []);
   const tones = useMemo(() => toneColors(), []);
   const baseColumns = useMemo<GridColumn[]>(
-    () => columns.map((title) => ({ title, id: title, width: 150 })),
+    () => columns.map((title, index) => ({ title, id: `${title}#${index}`, width: 150 })),
     [columns],
   );
   const { columns: gridColumns, onColumnResize } = useResizableColumns(baseColumns);
@@ -802,7 +939,11 @@ function PreviewGrid({ columns, rows }: { columns: string[]; rows: PreviewCell[]
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
-    return () => observer.disconnect();
+    node.addEventListener("wheel", forwardWheel, { passive: false });
+    return () => {
+      observer.disconnect();
+      node.removeEventListener("wheel", forwardWheel);
+    };
   }, []);
   function getCell([column, row]: Item): GridCell {
     const cell = rows[row]?.[column];
@@ -826,7 +967,6 @@ function PreviewGrid({ columns, rows }: { columns: string[]; rows: PreviewCell[]
       ref={host}
       className="h-full w-full min-w-0 overflow-hidden"
       style={{ overflowAnchor: "none" }}
-      onWheel={forwardWheel}
     >
       {size.width > 0 && height > 0 ? (
         <DataEditor

@@ -14,10 +14,13 @@ use super::histogram::{bin_button, bin_share, bins_control, hist_bin_count, shar
 use super::marks::{control, flag, labeled, pick, text};
 mod glyphs;
 
-use super::tables::{median, same, session_columns, span, timeslice_energy_only, Grain};
+use super::tables::{
+    median, point_time_stamp, same, session_columns, span, timeslice_energy_only, Grain,
+};
 use glyphs::{
-    begin_grown, binned_trend, box_series, contour_series, corr_panel, grown_violin, hist_panel,
-    hline, interlock_guides, mean_series, note_panel, scatter_series, scatter_trend, violin_series,
+    begin_grown, binned_trend, box_series, contour_series, corr_panel, empty_slot_marks,
+    grown_violin, hist_panel, hline, interlock_guides, mean_series, note_panel, scatter_series,
+    scatter_trend, violin_series,
 };
 
 const OFFSET: f32 = 0.35;
@@ -503,9 +506,13 @@ enum Trend {
 }
 
 fn trend_mode(options: &Value) -> Trend {
-    match text(options, "trend", "Off") {
-        "Linear" | "linear" | "On" | "on" | "true" | "1" => Trend::Linear,
-        "Polynomial" | "polynomial" => Trend::Polynomial,
+    match text(options, "trend", "Off")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "linear" | "on" | "true" | "1" => Trend::Linear,
+        "polynomial" => Trend::Polynomial,
         _ => Trend::Off,
     }
 }
@@ -545,7 +552,7 @@ struct PreparedSeries {
     label: String,
     y_label: String,
     glyphs: Vec<Vec<Series>>,
-    contour: Vec<Series>,
+    contour: Vec<Vec<Series>>,
     ymin: f32,
     ymax: f32,
 }
@@ -609,10 +616,24 @@ fn prepared_key(
 fn session_stamp(root: &Path, session: &str) -> u128 {
     let dir = discover::session_directory(root, session);
     let mut stamp = mtime_ns(&dir);
-    for name in ["spot_data.csv", "input_map.csv"] {
-        stamp ^= discover::meta_stamp(&dir.join(name));
+    // devices.xml / scan_dose_system.xml / point times feed the spot fills a
+    // prepared table can be built from — in-place rewrites must invalidate.
+    for name in [
+        "spot_data.csv",
+        "input_map.csv",
+        "config/map2map/devices.xml",
+        "config/map2map/scan_dose_system.xml",
+    ] {
+        stamp = stamp
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add(discover::meta_stamp(&dir.join(name)));
     }
-    stamp
+    // layer-*/run-* spot files feed point/beam-on times — a rewrite there
+    // must invalidate prepared beam_on/overhead glyphs too.
+    stamp ^= point_time_stamp(&dir);
+    // A same-length timeslice rewrite leaves the row-count keys unchanged —
+    // without this the grown violins keep serving the previous distribution.
+    stamp ^ discover::timeslice_stamp(&dir)
 }
 
 fn mtime_ns(path: &Path) -> u128 {
@@ -664,7 +685,7 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
         frame,
         x: x_id,
         grain: coarse,
-        controls: source_controls,
+        controls: mut source_controls,
         ..
     } = picked;
     let metric = y.as_str();
@@ -691,6 +712,8 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
     let hist_bins = hist_bin_count(&hist_label);
     let cutoff = text(options, "cutoff", "5")
         .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
         .unwrap_or(5.0)
         .clamp(0.0, 90.0);
     let source = sources_for(group.id)
@@ -785,13 +808,25 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
             names.push(x_column);
             let loaded = session_columns(root, session, grain, &names);
             let clock = time_end(loaded.get("time_s").map(Vec::as_slice));
-            let loaded = if group.id == "dose_rate" {
-                std::sync::Arc::new(dose_rate_table(loaded.as_ref()))
+            let (loaded, protect): (_, &[&str]) = if group.id == "dose_rate" {
+                // dose_rate_table aliases the per-layer rate_energy to
+                // energy — protect it from the per-spot time mask too.
+                (
+                    std::sync::Arc::new(dose_rate_table(loaded.as_ref())),
+                    &["energy"],
+                )
             } else {
-                loaded
+                (loaded, &[])
             };
             (
-                plotted_columns(loaded.as_ref(), &names, &metric, &segments, group.filter),
+                plotted_columns(
+                    loaded.as_ref(),
+                    &names,
+                    &metric,
+                    &segments,
+                    group.filter,
+                    protect,
+                ),
                 clock,
             )
         };
@@ -800,9 +835,14 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
             session_ids.iter().map(load_one).collect::<Vec<_>>()
         } else {
             std::thread::scope(|scope| {
+                let load_one = &load_one;
                 let mut joins = Vec::with_capacity(session_ids.len());
                 for session in session_ids {
-                    joins.push(scope.spawn(|| load_one(session)));
+                    let inherit = crate::tables::inherit_slice();
+                    joins.push(scope.spawn(move || {
+                        let _slice = inherit.map(crate::tables::BoundScope::install);
+                        load_one(session)
+                    }));
                 }
                 joins
                     .into_iter()
@@ -816,6 +856,13 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
             end = end.max(clock);
             tables.push(table);
         }
+        // A menu-offered column the active grain never emits would draw an
+        // empty category axis — fall back to the one column every grain has.
+        let x_column = if tables.iter().all(|table| !has_finite(table.get(x_column))) {
+            "energy"
+        } else {
+            x_column
+        };
         let (categories, stable_bins) = if raw_x {
             (Vec::new(), false)
         } else {
@@ -830,7 +877,9 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
             .iter()
             .filter(|series| tables.iter().any(|table| has_finite(table.get(series.key))))
             .collect();
-        let (xmin, xmax) = x_span(&tables, &categories, raw_x, x_column, present.len());
+        // The dodge spreads one OFFSET per session (table) — the series
+        // count is unrelated.
+        let (xmin, xmax) = x_span(&tables, &categories, raw_x, x_column, tables.len());
         let x_labels = if raw_x {
             Vec::new()
         } else {
@@ -851,10 +900,10 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
                     .enumerate()
                     .map(|(index, table)| {
                         let Some(y) = table.get(series.key) else {
-                            return Vec::new();
+                            return empty_slot_marks(glyph);
                         };
                         if !has_finite(Some(y)) {
-                            return Vec::new();
+                            return empty_slot_marks(glyph);
                         }
                         for value in y {
                             if value.is_finite() {
@@ -876,10 +925,12 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
                             },
                         ];
                         match glyph {
-                            "mean" => mean_series(table, y, &categories, index, color),
+                            "mean" => {
+                                mean_series(table, y, &categories, index, tables.len(), color)
+                            }
                             "scatter" => vec![scatter_series(table, y, x_column, color)],
                             "contour" => Vec::new(),
-                            "box" => box_series(table, y, &categories, index, color),
+                            "box" => box_series(table, y, &categories, index, tables.len(), color),
                             _ if grow => grown_violin(
                                 &format!("{grow_key}|{}|{index}", series.key),
                                 table.get("_bin").map(Vec::as_slice).unwrap_or(&[]),
@@ -928,6 +979,10 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
         }
     });
 
+    // interlock_ok gated the toggle on the requested x — the grain fallback
+    // may have swapped it for "energy", which would leave an On toggle over
+    // guides that can never draw.
+    interlock = interlock && interlock_ok(group.id, &prepared.x_column, glyph);
     let pairs = if corr && !prepared.series.is_empty() {
         let shown: Vec<&YSeries> = prepared
             .series
@@ -977,7 +1032,9 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
                 ));
             }
             if let Some((left, right)) = pairs.get(index) {
-                panels.push(corr_panel(left, right, &prepared.tables, group.label));
+                if let Some(panel) = corr_panel(left, right, &prepared.tables, group.label) {
+                    panels.push(panel);
+                }
             }
         }
     }
@@ -987,9 +1044,14 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
     let mut weights = vec![8.0];
     weights.extend(std::iter::repeat_n(1.65, side as usize));
     PlotScene {
-        title: format!("{} vs {}", group.label, x_label(x_column)),
+        title: format!("{} vs {}", group.label, x_label(&prepared.x_column)),
         panels,
         controls: {
+            for control in &mut source_controls {
+                if control.id == "x" {
+                    control.value = x_label(&prepared.x_column).to_string();
+                }
+            }
             let mut controls = controls(
                 source_controls,
                 group.id,
@@ -1115,6 +1177,26 @@ fn assemble_panel(
     let mut drawn = Vec::new();
     for (session, table) in prepared.tables.iter().enumerate() {
         drawn.extend(item.glyphs[session].clone());
+        if glyph == "contour" {
+            // Contour marks live outside glyphs (they need every session's
+            // frame first). Each entry holds that session's palette slot,
+            // and the trend appended here links to this session's marks —
+            // a post-loop append would leave every trend in the last
+            // session's color.
+            drawn.extend(item.contour[session].clone());
+            if trend != Trend::Off {
+                if let Some(guide) = scatter_trend(
+                    table,
+                    &item.key,
+                    x_column,
+                    prepared.xmin,
+                    prepared.xmax,
+                    trend,
+                ) {
+                    drawn.push(guide);
+                }
+            }
+        }
         let Some(y) = table.get(&item.key) else {
             continue;
         };
@@ -1127,6 +1209,7 @@ fn assemble_panel(
                 y,
                 &prepared.categories,
                 session,
+                prepared.tables.len(),
                 prepared.xmin,
                 prepared.xmax,
                 trend,
@@ -1162,26 +1245,12 @@ fn assemble_panel(
             }
         }
     }
-    drawn.extend(item.contour.clone());
-    if trend != Trend::Off && glyph == "contour" {
-        for table in &prepared.tables {
-            if let Some(guide) = scatter_trend(
-                table,
-                &item.key,
-                x_column,
-                prepared.xmin,
-                prepared.xmax,
-                trend,
-            ) {
-                drawn.push(guide);
-            }
-        }
-    }
     if interlock {
         drawn.extend(interlock_guides(
             &prepared.tables,
             &prepared.categories,
             group.id,
+            &item.key,
             x_column,
             glyph,
             prepared.xmin,
@@ -1191,7 +1260,10 @@ fn assemble_panel(
     Panel {
         title: item.label.clone(),
         y_label: item.y_label.clone(),
-        x_label: String::new(),
+        // An empty x label is how the renderer recognizes a time panel —
+        // bins panels must carry a real label or a scrub re-fits them to
+        // the seconds window and clips their guides.
+        x_label: x_label(x_column).to_owned(),
         xmin: prepared.xmin,
         xmax: prepared.xmax,
         ymin: item.ymin,
@@ -1224,7 +1296,7 @@ fn x_span(
     categories: &[f32],
     raw_x: bool,
     x_column: &str,
-    _series: usize,
+    sessions: usize,
 ) -> (f32, f32) {
     if raw_x {
         let values: Vec<f32> = tables
@@ -1233,15 +1305,19 @@ fn x_span(
             .filter(|value| value.is_finite())
             .collect();
         let (lo, hi) = span(&values);
-        return (
-            lo - (hi - lo).max(1.0) * 0.05,
-            hi + (hi - lo).max(1.0) * 0.05,
-        );
+        // Padding can overflow to ±inf on extreme-but-finite columns — a
+        // non-finite extent feeds an unbounded sampling loop downstream.
+        let pad = (hi - lo).max(1.0) * 0.05;
+        return ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX));
     }
     if categories.is_empty() {
         return (-0.5, 0.5);
     }
-    (-0.6, categories.len() as f32 - 0.4)
+    // Dodged marks spread (sessions - 1) * OFFSET either side of a tick and
+    // box/mean half-widths ride on top — a fixed 0.6 margin clips them at
+    // four or more sessions.
+    let over = (sessions as f32 - 1.0).max(0.0) * OFFSET + BOX_WIDTH * 0.5;
+    (-0.6 - over, categories.len() as f32 - 0.4 + over)
 }
 
 fn x_label(column: &str) -> &'static str {
@@ -1340,9 +1416,7 @@ fn interlock_ok(metric: &str, x: &str, glyph: &str) -> bool {
     match metric {
         "position_error" | "position_error_rel" | "distance_error" | "distance_error_rel" => true,
         "dose_error" => x == "target_mu",
-        "sigma" | "sigma_error" | "sigma_error_pct" => {
-            x == "energy" && !matches!(glyph, "scatter" | "contour")
-        }
+        "sigma" | "sigma_error" => x == "energy" && !matches!(glyph, "scatter" | "contour"),
         _ => false,
     }
 }
@@ -1409,6 +1483,9 @@ fn quantized_levels(
             if levels.iter().any(|have| same(*have, *value)) {
                 continue;
             }
+            // Fewer than `limit` distinct values stay categorical — at the
+            // limit the axis regroups into quantile bins instead of drawing
+            // one single-element category per value.
             if levels.len() + 1 >= limit {
                 return None;
             }
@@ -1486,6 +1563,7 @@ fn plotted_columns(
     rank_on: &[&str],
     segments: &[Segment],
     filter: bool,
+    extra_protect: &[&str],
 ) -> BTreeMap<String, Vec<f32>> {
     let rank_on: Vec<&str> = rank_on
         .iter()
@@ -1514,13 +1592,18 @@ fn plotted_columns(
         }
     }
     want.extend([
-        "expected_sigma",
         "session_avg_rate",
         "rate_energy",
         "mu_rate",
         "energy",
         "beam_on",
     ]);
+    want.extend(
+        loaded
+            .keys()
+            .filter(|name| name.starts_with("expected_sigma"))
+            .map(String::as_str),
+    );
     let mut table = BTreeMap::new();
     for name in want {
         let Some(values) = loaded.get(name) else {
@@ -1530,7 +1613,15 @@ fn plotted_columns(
             continue;
         }
         let mut values = values.clone();
-        let protect = matches!(name, "beam_on" | "expected_sigma" | "session_avg_rate");
+        // rate_energy/mu_rate are per-layer summaries — masking them by
+        // spot-row timestamps misaligns the two row domains. extra_protect
+        // covers caller-renamed columns like the dose-rate table's energy.
+        let protect = extra_protect.contains(&name)
+            || matches!(
+                name,
+                "beam_on" | "session_avg_rate" | "rate_energy" | "mu_rate"
+            )
+            || name.starts_with("expected_sigma");
         if let Some(mask) = &mask {
             if !protect {
                 for (value, keep) in values.iter_mut().zip(mask.iter()) {
@@ -1606,11 +1697,12 @@ mod tests {
     use scan_kit_core::{apply_mask, parse_segments, BeamGate, Rank, Segment};
 
     use super::{
-        assign_x, axis_label, binned_trend, bins, plotted_columns, scatter_series, violin_series,
-        BinChoice, Trend,
+        assign_x, axis_label, binned_trend, bins, dose_rate_table, plotted_columns, scatter_series,
+        violin_series, x_span, BinChoice, Trend,
     };
 
     #[test]
+    #[ignore = "diagnostic: needs test_data/logs, which is not committed"]
     fn first_log_on_disk_has_finite_dose_error() {
         let root =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_data/logs");
@@ -1711,7 +1803,8 @@ mod tests {
 
     #[test]
     fn sigma_is_twice_the_logged_column() {
-        let root = std::env::temp_dir().join("scan-kit-binned-sigma");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-sigma-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(&session).unwrap();
@@ -1739,7 +1832,8 @@ mod tests {
 
     #[test]
     fn chamber_raw_maps_strip_64_5_to_zero() {
-        let root = std::env::temp_dir().join("scan-kit-binned-chamber");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-chamber-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(&session).unwrap();
@@ -1783,7 +1877,8 @@ mod tests {
 
     #[test]
     fn spot_time_uses_time_s_and_time_ns_when_timestamp_is_absent() {
-        let root = std::env::temp_dir().join("scan-kit-binned-times");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-times-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(&session).unwrap();
@@ -1815,7 +1910,8 @@ mod tests {
 
     #[test]
     fn beam_on_time_comes_from_the_layer_run() {
-        let root = std::env::temp_dir().join("scan-kit-binned-point");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-point-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -1852,7 +1948,10 @@ mod tests {
 
     #[test]
     fn timeslice_sigma_stays_in_millimetres() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-sigma");
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-binned-slice-sigma-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -1881,7 +1980,8 @@ mod tests {
 
     #[test]
     fn timeslice_isocenter_error_uses_the_strip_fit() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-pos");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-slice-pos-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -1920,7 +2020,10 @@ mod tests {
 
     #[test]
     fn timeslice_isocenter_error_reads_spot_position() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-spot-pos");
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-binned-slice-spot-pos-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -1959,7 +2062,10 @@ mod tests {
 
     #[test]
     fn timeslice_primary_channel_is_ic_current() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-current");
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-binned-slice-current-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -1991,7 +2097,10 @@ mod tests {
 
     #[test]
     fn timeslice_energy_follows_the_layer_folder() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-energy");
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-binned-slice-energy-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -2039,7 +2148,8 @@ mod tests {
 
     #[test]
     fn timeslice_ic2_uses_its_own_spot_number() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-ic2");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-slice-ic2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -2078,15 +2188,20 @@ mod tests {
 
     #[test]
     fn timeslice_sigma_rejects_low_confidence() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-conf");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-slice-conf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
         std::fs::write(session.join("input_map.csv"), "energy,layer_id\n70,1\n").unwrap();
         std::fs::write(session.join("spot_data.csv"), "ic1_total_dose_spot\n1\n").unwrap();
+        // Two rows with distinct sigmas: a rejected one (confidence 50,
+        // sigma 30) and an accepted one (confidence 90, sigma 4). Without a
+        // surviving sample a gate rejecting everything would pass vacuously;
+        // without distinct values an under-rejecting gate would slip by.
         std::fs::write(
             session.join("layer-0/run-0/timeslice_data_device_units.csv"),
-            "layer_id,rci_in_trigger,r_ic1_x_sigma,r_ic1_x_confidence,ic1_x_fit_ok,r_ic1_x_spot_error_code\n1,1,4,50,1,0\n",
+            "layer_id,rci_in_trigger,r_ic1_x_sigma,r_ic1_x_confidence,ic1_x_fit_ok,r_ic1_x_spot_error_code\n1,1,30,50,1,0\n1,1,4,90,1,0\n",
         )
         .unwrap();
         let scene = bins(
@@ -2094,13 +2209,23 @@ mod tests {
             &["sess".to_string()],
             &serde_json::json!({"metric": "sigma", "source": "timeslice_iso"}),
         );
-        assert!(scene.panels.iter().all(|panel| panel.title != "IC1 SX"));
+        let panel = scene
+            .panels
+            .iter()
+            .find(|panel| panel.title == "IC1 SX")
+            .expect("the high-confidence row must survive the gate");
+        let marks = rect_ys(panel);
+        assert!(marks.iter().all(|value| (*value - 4.0).abs() < 1e-2));
+        assert!(!marks.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn timeslice_chamber_reverses_ic2_when_closer() {
-        let root = std::env::temp_dir().join("scan-kit-binned-slice-chamber");
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-binned-slice-chamber-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("sess");
         std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
@@ -2317,7 +2442,8 @@ mod tests {
 
     #[test]
     fn histograms_keep_each_session_range() {
-        let root = std::env::temp_dir().join("scan-kit-binned-hist");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-hist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for (id, dose) in [("a", "1"), ("b", "2")] {
             let session = root.join(id);
@@ -2361,7 +2487,8 @@ mod tests {
 
     #[test]
     fn page_share_uses_one_range_for_every_histogram() {
-        let root = std::env::temp_dir().join("scan-kit-binned-page");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let session = root.join("a");
         std::fs::create_dir_all(&session).unwrap();
@@ -2430,6 +2557,7 @@ mod tests {
             &table["y"],
             &[10.0, 20.0, 30.0],
             0,
+            1,
             -0.6,
             2.6,
             Trend::Linear,
@@ -2445,12 +2573,22 @@ mod tests {
         curved.insert("_bin".to_string(), vec![0.0, 1.0, 2.0]);
         curved.insert("y".to_string(), vec![0.0, 1.0, 0.0]);
         let y_at_middle = |mode: Trend| {
-            let line =
-                binned_trend(&curved, &curved["y"], &[0.0, 1.0, 2.0], 0, -0.6, 2.6, mode).unwrap();
+            let line = binned_trend(
+                &curved,
+                &curved["y"],
+                &[0.0, 1.0, 2.0],
+                0,
+                1,
+                -0.6,
+                2.6,
+                mode,
+            )
+            .unwrap();
             let Series::Polyline { xs, ys, .. } = line else {
                 panic!("trend is a polyline");
             };
-            let middle = 1.0 + (0.0 - 0.5) * super::OFFSET;
+            // One session dodges to the category center.
+            let middle = 1.0;
             let (mut best, mut y) = (f32::MAX, 0.0);
             for (x, value) in xs.iter().zip(&ys) {
                 let distance = (x - middle).abs();
@@ -2540,6 +2678,7 @@ mod tests {
                 which: Rank::Lower95,
             }],
             true,
+            &[],
         );
         assert!(
             ranked["energy"].contains(&230.0),
@@ -2844,7 +2983,8 @@ mod tests {
 
     #[test]
     fn position_error_correlations_use_session_colors_and_the_four_questions() {
-        let root = std::env::temp_dir().join("scan-kit-binned-corr");
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-corr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let header = "ic1_total_dose_spot,r_ic1_x_spot_position,r_ic1_y_spot_position,r_ic2_x_spot_position,r_ic2_y_spot_position\n";
         write_position_session(&root, "a", &format!("{header}1,1,0,2,1\n1,2,3,6,4\n"));
@@ -2886,5 +3026,80 @@ mod tests {
             )));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn layer_rate_columns_survive_the_spot_time_mask() {
+        // rate_energy/mu_rate index layer rows; the playhead mask indexes
+        // spot rows — masking them positionally was misalignment.
+        let mut loaded = BTreeMap::new();
+        loaded.insert("time_s".to_string(), vec![0.0, 1.0, 2.0]);
+        loaded.insert("rate_energy".to_string(), vec![100.0, 120.0]);
+        loaded.insert("mu_rate".to_string(), vec![5.0, 6.0]);
+        let segments = vec![Segment::Range {
+            column: "time_s".to_string(),
+            lo: 0.5,
+            hi: 2.0,
+        }];
+        let table = plotted_columns(
+            &loaded,
+            &["rate_energy", "mu_rate"],
+            &[],
+            &segments,
+            false,
+            &[],
+        );
+        assert!(table["mu_rate"].iter().all(|v| v.is_finite()));
+        assert!(table["rate_energy"].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn the_dose_rate_alias_survives_the_spot_time_mask() {
+        // dose_rate_table renames rate_energy to energy — the alias must get
+        // the same per-layer protection or the mask misaligns again.
+        let mut loaded = BTreeMap::new();
+        loaded.insert("time_s".to_string(), vec![0.0, 1.0, 2.0]);
+        loaded.insert("rate_energy".to_string(), vec![100.0, 120.0]);
+        loaded.insert("mu_rate".to_string(), vec![5.0, 6.0]);
+        let aliased = dose_rate_table(&loaded);
+        let segments = vec![Segment::Range {
+            column: "time_s".to_string(),
+            lo: 0.5,
+            hi: 2.0,
+        }];
+        let table = plotted_columns(
+            &aliased,
+            &["energy", "mu_rate"],
+            &[],
+            &segments,
+            false,
+            &["energy"],
+        );
+        assert!(table["energy"].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn an_infinite_dose_gate_span_is_bounded() {
+        // An xmax that overflowed to +inf must not loop forever growing the
+        // sample list — the gate collapses to empty instead.
+        // The function returns three gate guides regardless; the regression
+        // is that the call returns at all, with bounded points.
+        for guides in [
+            super::glyphs::dose_gates(&[], "scatter", 0.0, f32::INFINITY),
+            super::glyphs::dose_gates(&[], "scatter", f32::MAX, f32::MAX),
+        ] {
+            assert!(guides.iter().all(|s| match s {
+                Series::Guide { xs, .. } => xs.len() <= 41,
+                _ => true,
+            }));
+        }
+    }
+
+    #[test]
+    fn dodged_marks_widen_the_category_axis() {
+        // Five sessions dodge +/-0.7 around each tick plus the mark half
+        // width — a fixed 0.6 margin clipped the outer boxes and means.
+        let (lo, _) = x_span(&[], &[0.0, 1.0], false, "energy", 5);
+        assert!(lo < -1.0, "{lo}");
     }
 }

@@ -10,18 +10,38 @@ pub enum CloudStyle {
     Contour,
 }
 
+/// serde_json writes non-finite floats as `null`; read them back as NaN so a
+/// `PlotScene` (isoline separators, masked cells) survives the JSON round-trip.
+mod nan_seq {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Vec::<Option<f32>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|value| value.unwrap_or(f32::NAN))
+            .collect())
+    }
+}
+
 /// One drawable series in data coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Series {
     Polyline {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         xs: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         ys: Vec<f32>,
         color: [f32; 4],
         thickness: f32,
     },
     Points {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         xs: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         ys: Vec<f32>,
         color: [f32; 4],
         radius: f32,
@@ -29,10 +49,13 @@ pub enum Series {
         /// A live scatter fills this so playback can hide rows outside the playhead
         /// without building the cloud again.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         times: Vec<f32>,
     },
     Bars {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         edges: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         counts: Vec<f32>,
         color: [f32; 4],
     },
@@ -40,6 +63,7 @@ pub enum Series {
     /// `color` from clear to that ink. `lo` and `hi` are the color window;
     /// `hi <= lo` stretches each image to its own min and max.
     Heatmap {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         values: Vec<f32>,
         cols: u32,
         rows: u32,
@@ -54,21 +78,29 @@ pub enum Series {
     },
     /// Filled rectangles in data coordinates. `x` and `y` are the lower-left corner.
     Rects {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         x: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         y: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         w: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         h: Vec<f32>,
         color: [f32; 4],
     },
     /// Filled triangles in data coordinates. `xs` and `ys` are groups of three corners.
     Triangles {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         xs: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         ys: Vec<f32>,
         color: [f32; 4],
     },
     /// A polyline the shell palette leaves alone. Reference lines use this.
     Guide {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         xs: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         ys: Vec<f32>,
         color: [f32; 4],
         thickness: f32,
@@ -77,8 +109,11 @@ pub enum Series {
     /// draw these as dots. A playhead step counts the visible window into the
     /// heatmap or contour that precedes this series.
     Cloud {
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         xs: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         ys: Vec<f32>,
+        #[serde(deserialize_with = "nan_seq::deserialize")]
         times: Vec<f32>,
         x0: f32,
         x1: f32,
@@ -284,6 +319,9 @@ pub struct VolumeMark {
     pub shape: [u32; 3],
     pub origin: [f32; 3],
     pub voxel: f32,
+    /// Millimetres along X, Y, and Z. Zero keeps a cube of `voxel`.
+    #[serde(default)]
+    pub spacing: [f32; 3],
     #[serde(default)]
     pub ramp: u8,
     #[serde(default)]
@@ -341,6 +379,22 @@ pub struct VolumeMark {
     /// the 2D gamma of the summed doses here.
     #[serde(default)]
     pub integrals: Vec<Vec<f32>>,
+    /// Occupancy, peak, and plane sums for `values`. The payload sends this
+    /// instead of walking the cube again. Empty scans at encode time.
+    #[serde(skip)]
+    pub prepared: Option<crate::dose::VolumeScan>,
+}
+
+impl VolumeMark {
+    /// Voxel size along X, Y, and Z. A missing spacing is the old cubic grid.
+    pub fn axes(&self) -> [f32; 3] {
+        if self.spacing.iter().all(|mm| *mm > 0.0) {
+            self.spacing
+        } else {
+            let step = self.voxel.max(1e-3);
+            [step, step, step]
+        }
+    }
 }
 
 /// One session cube for the dose line plots. Empty `values` means the main cube.
@@ -435,6 +489,17 @@ impl Camera {
         self.xmax = x + (self.xmax - x) / factor;
         self.ymin = y - (y - self.ymin) / factor;
         self.ymax = y + (self.ymax - y) / factor;
+        // Sub-ulp spans round to a point and can never zoom back out.
+        for (lo, hi, anchor) in [
+            (&mut self.xmin, &mut self.xmax, x),
+            (&mut self.ymin, &mut self.ymax, y),
+        ] {
+            let floor = anchor.abs().max(1.0) * f32::EPSILON;
+            if *hi - *lo < floor {
+                *lo = anchor - floor * 0.5;
+                *hi = anchor + floor * 0.5;
+            }
+        }
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -472,24 +537,25 @@ impl Camera {
     }
 
     pub fn data_at(&self, px: f32, py: f32, plot: PlotRect, width: f32, height: f32) -> [f32; 2] {
-        let matrix = self.clip_from_data(plot, width, height);
-        let width = width.max(1.0);
-        let height = height.max(1.0);
-        let ndc_x = (px / width) * 2.0 - 1.0;
-        let ndc_y = 1.0 - (py / height) * 2.0;
-        let ax = matrix[0];
-        let ay = matrix[5];
+        // The render transform is exactly pixel-affine: xmin lands at
+        // plot.x, xmax at plot.x + plot.w. Inverting it directly never
+        // divides by the tiny coefficient a wide domain produces, and y
+        // flips because data grows up while pixels grow down.
+        let _ = (width, height);
+        let nonzero = |span: f32| {
+            if span == 0.0 || !span.is_finite() {
+                1.0
+            } else {
+                span
+            }
+        };
+        let xspan = nonzero(self.xmax - self.xmin);
+        let yspan = nonzero(self.ymax - self.ymin);
+        let w = plot.w.max(1.0e-3);
+        let h = plot.h.max(1.0e-3);
         [
-            if ax.abs() < 1.0e-12 {
-                self.xmin
-            } else {
-                (ndc_x - matrix[12]) / ax
-            },
-            if ay.abs() < 1.0e-12 {
-                self.ymin
-            } else {
-                (ndc_y - matrix[13]) / ay
-            },
+            self.xmin + ((px - plot.x) / w) * xspan,
+            self.ymin + ((plot.y + plot.h - py) / h) * yspan,
         ]
     }
 
@@ -499,8 +565,18 @@ impl Camera {
     pub fn clip_from_data(&self, plot: PlotRect, width: f32, height: f32) -> [f32; 16] {
         let width = width.max(1.0);
         let height = height.max(1.0);
-        let xspan = (self.xmax - self.xmin).max(1.0e-6);
-        let yspan = (self.ymax - self.ymin).max(1.0e-6);
+        // Only exact degeneracy substitutes — a real small span is valid
+        // data, and clamping it renders a different transform than the
+        // camera holds while pan_pixels keeps the real one.
+        let nonzero = |span: f32| {
+            if span == 0.0 || !span.is_finite() {
+                1.0
+            } else {
+                span
+            }
+        };
+        let xspan = nonzero(self.xmax - self.xmin);
+        let yspan = nonzero(self.ymax - self.ymin);
         let ax = (2.0 * plot.w / width) / xspan;
         let ay = (2.0 * plot.h / height) / yspan;
         let bx = (2.0 * plot.x / width) - 1.0 - ax * self.xmin;
@@ -515,7 +591,7 @@ fn span(min: f32, max: f32) -> (f32, f32) {
     if !min.is_finite() || !max.is_finite() {
         return (0.0, 1.0);
     }
-    if (max - min).abs() < 1.0e-6 {
+    if max == min {
         return (min - 0.5, min + 0.5);
     }
     if min <= max {
@@ -538,7 +614,9 @@ pub fn apply_clip(matrix: [f32; 16], x: f32, y: f32, z: f32) -> [f32; 4] {
 /// Framebuffer pixel of a data point. `y` grows downward. Matches the vertex shader.
 pub fn project(matrix: [f32; 16], point: [f32; 3], width: f32, height: f32) -> [f32; 2] {
     let clip = apply_clip(matrix, point[0], point[1], point[2]);
-    let w = if clip[3].abs() < 1.0e-8 { 1.0 } else { clip[3] };
+    // Clamp like the shader's to_px (max(w, 1e-6)) — a negative or tiny w
+    // must diverge identically in hover/CPU-fallback projection and GPU paint.
+    let w = clip[3].max(1.0e-6);
     let ndc_x = clip[0] / w;
     let ndc_y = clip[1] / w;
     let width = width.max(1.0);
@@ -571,19 +649,34 @@ pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
     if step <= 0.0 || !step.is_finite() {
         return vec![lo, hi];
     }
-    let mut value = (lo / step).ceil() * step;
-    if value < lo {
-        value += step;
-    }
+    // Index iteration, not accumulation — `value += step` stalls when step
+    // is below half the ulp of value and the same tick repeats 24 times.
+    let mut k = (lo / step).ceil();
     let mut out = Vec::new();
-    let mut guard = 0;
-    while value <= hi + step * 1.0e-3 && guard < 24 {
+    // Hard iteration bound: k + 1.0 also stalls once the ulp of k
+    // exceeds 1, and dedup means out.len() may never grow.
+    for _ in 0..64 {
+        if out.len() >= 24 {
+            break;
+        }
+        let value = k * step;
+        if value > hi + step * 1.0e-3 {
+            break;
+        }
         let snapped = (value / step).round() * step;
-        if snapped >= lo - step * 1.0e-3 && snapped <= hi + step * 1.0e-3 {
+        if snapped >= lo - step * 1.0e-3
+            && snapped <= hi + step * 1.0e-3
+            // Snapping collapses sub-ulp steps onto one float — dedup like
+            // locator_ticks does.
+            && out.last().is_none_or(|prev: &f32| (snapped - *prev).abs() > step * 0.25)
+        {
             out.push(snapped);
         }
-        value += step;
-        guard += 1;
+        let next = k + 1.0;
+        if next == k || !next.is_finite() {
+            break;
+        }
+        k = next;
     }
     if out.is_empty() {
         vec![lo]
@@ -620,6 +713,48 @@ pub fn map_span(value: f32, vmin: f32, vmax: f32, start: f32, end: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_at_inverts_a_wide_domain_instead_of_returning_xmin() {
+        // ax falls below the old 1e-12 threshold past a span of ~2e12 —
+        // hover returned xmin for every pixel.
+        let camera = Camera::new(0.0, 1.0e13, 0.0, 1.0);
+        let plot = PlotRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1000.0,
+            h: 1000.0,
+        };
+        let [x, _] = camera.data_at(500.0, 500.0, plot, 1000.0, 1000.0);
+        assert!((x - 5.0e12).abs() / 5.0e12 < 1.0e-3, "{x}");
+    }
+
+    #[test]
+    fn data_at_round_trips_with_project() {
+        let camera = Camera::new(-3.0, 17.0, 2.0, 9.0);
+        let plot = PlotRect {
+            x: 40.0,
+            y: 30.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        let matrix = camera.clip_from_data(plot, 640.0, 480.0);
+        for [x, y] in [[-3.0, 2.0], [17.0, 9.0], [7.0, 5.5]] {
+            let px = project(matrix, [x, y, 0.0], 640.0, 480.0);
+            let back = camera.data_at(px[0], px[1], plot, 640.0, 480.0);
+            assert!((back[0] - x).abs() < 1.0e-3, "x {} -> {}", x, back[0]);
+            assert!((back[1] - y).abs() < 1.0e-3, "y {} -> {}", y, back[1]);
+        }
+    }
+
+    #[test]
+    fn a_real_small_span_survives_construction() {
+        // The 1e-6 floors used to rewrite [0, 1e-9] into a width-one domain
+        // and render deep zooms with a span the camera does not hold.
+        let camera = Camera::new(0.0, 1.0e-9, 0.0, 1.0);
+        assert_eq!(camera.xmin, 0.0);
+        assert_eq!(camera.xmax, 1.0e-9);
+    }
 
     #[test]
     fn ticks_are_one_two_five_and_zoom_keeps_the_point() {
@@ -664,5 +799,27 @@ mod tests {
         );
         assert!((origin[0]).abs() < 1.0e-3);
         assert!((origin[1] - 80.0).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn a_wedged_axis_still_zooms_back_out() {
+        // Epoch-ms span: zoom until the sub-ulp span collapses — the floor
+        // must keep a nonzero window so the next zoom can grow it again.
+        let mut camera = Camera::new(1.7e12, 1.7e12 + 1.0e9, 0.0, 10.0);
+        for _ in 0..60 {
+            camera.zoom_at(1.7e12, 0.0, 1000.0);
+        }
+        assert!(camera.xmax - camera.xmin > 0.0);
+        camera.zoom_at(1.7e12, 0.0, 0.5);
+        assert!(camera.xmax - camera.xmin > 0.0);
+    }
+
+    #[test]
+    fn a_sub_ulp_step_does_not_emit_duplicate_ticks() {
+        // step=50 on a 1.7e9 axis is below half the ulp — index iteration
+        // must not repeat one snapped tick 24 times.
+        let out = ticks(1.7e9, 1.7e9 + 200.0);
+        let unique: std::collections::HashSet<u32> = out.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(unique.len(), out.len(), "duplicate ticks: {out:?}");
     }
 }

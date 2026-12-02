@@ -35,6 +35,10 @@ pub(crate) enum Scheme {
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub canonical: String,
+    /// Wire-only query (e.g. a presigned-URL signature). It stays out of
+    /// `canonical` so nothing persisted or echoed carries a live credential;
+    /// `connect` reattaches it via `request_url`/`query_of`.
+    pub query: String,
     pub scheme: Scheme,
     pub username: String,
     pub password: Option<String>,
@@ -48,6 +52,7 @@ impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Remote")
             .field("canonical", &self.canonical)
+            .field("query", &if self.query.is_empty() { "" } else { "…" })
             .field("scheme", &self.scheme)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "…"))
@@ -135,7 +140,10 @@ pub(crate) fn open_root(spec: &str) -> Result<(String, Opened), String> {
     }
 }
 
-pub(crate) fn discover_remote(canonical: &str) -> Result<Found, String> {
+pub(crate) fn discover_remote(
+    canonical: &str,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Found, String> {
     let remote = require_remote(canonical)?;
     if matches!(remote.scheme, Scheme::Http | Scheme::Https) {
         return http_archive(&remote);
@@ -145,6 +153,7 @@ pub(crate) fn discover_remote(canonical: &str) -> Result<Found, String> {
     let mut skipped = Vec::new();
     let mut archives = Vec::new();
     let mut exams = Vec::new();
+    let mut walk_failed = false;
     let root_name = remote
         .path
         .trim_end_matches('/')
@@ -163,7 +172,7 @@ pub(crate) fn discover_remote(canonical: &str) -> Result<Found, String> {
             },
             root_name,
         );
-    } else if let Some(exam) = remote_exam(&mut *fs, &remote.path, root_name, canonical)? {
+    } else if let Some(exam) = remote_exam(&mut *fs, &remote.path, root_name, canonical, keep)? {
         discover::add_exam(&mut exams, &mut skipped, exam, root_name);
     } else {
         walk_remote(
@@ -176,6 +185,8 @@ pub(crate) fn discover_remote(canonical: &str) -> Result<Found, String> {
             &mut skipped,
             &mut archives,
             &mut exams,
+            &mut walk_failed,
+            keep,
         )?;
     }
     discover::add_archives(&mut entries, &mut skipped, archives);
@@ -184,31 +195,64 @@ pub(crate) fn discover_remote(canonical: &str) -> Result<Found, String> {
         entries,
         skipped,
         exams,
+        walk_failed,
     })
 }
 
+#[cfg(test)]
 pub(crate) fn read_remote_session_file(
     session_url: &str,
     session_id: &str,
     filename: &str,
 ) -> Option<Vec<u8>> {
-    let remote = require_remote(session_url).ok()?;
+    try_read_remote_session_file(session_url, session_id, filename)
+        .ok()
+        .flatten()
+}
+
+/// Tri-state remote read — a connect/download failure is transient storage
+/// trouble, not absence. Only a definitive miss on the resolved candidates
+/// is `Ok(None)`.
+pub(crate) fn try_read_remote_session_file(
+    session_url: &str,
+    session_id: &str,
+    filename: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let remote = require_remote(session_url)?;
     if archive_name(&remote.path) {
-        let local = materialize(session_url, session_url).ok()?;
-        return discover::read_session_file(&local, session_id, filename);
+        let local = materialize(session_url, session_url)?;
+        return discover::try_read_session_file(&local, session_id, filename);
     }
-    let mut fs = crate::remote::connect(&remote, &password_of(&remote)).ok()?;
+    let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
     let base = remote.path.trim_end_matches('/');
-    let mut candidates = vec![format!("{base}/{filename}")];
-    if discover::valid_session_id(session_id) {
+    // Nested first — resolve_container prefers the inner dir when both
+    // layouts exist; a flat-first remote read would diverge from local.
+    let mut candidates = Vec::new();
+    // The nested candidate must carry the session marker — a stray
+    // {id}/{id}/ dir with no input_map.csv cannot steal the read, the same
+    // way the local session_directory gates nested on marker_file.
+    if discover::valid_session_id(session_id)
+        && matches!(
+            fs.read(&format!("{base}/{session_id}/input_map.csv")),
+            Ok(Some(_))
+        )
+    {
         candidates.push(format!("{base}/{session_id}/{filename}"));
+    } else {
+        // No nested marker — the flat file is what the reader serves. When
+        // the marker does hold the nested tree is authoritative instead: a
+        // stale flat file must not hydrate what the nested layout lacks,
+        // matching session_directory locally.
+        candidates.push(format!("{base}/{filename}"));
     }
     for path in candidates {
-        if let Ok(Some(bytes)) = fs.read(&path) {
-            return Some(bytes);
+        // A read error on the resolved candidate is transient storage
+        // trouble — trying the other layout would serve the wrong file.
+        if let Some(bytes) = fs.read(&path)? {
+            return Ok(Some(bytes));
         }
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn remote_fingerprint(session_url: &str, session_id: &str) -> Option<(i64, i64)> {
@@ -216,19 +260,73 @@ pub(crate) fn remote_fingerprint(session_url: &str, session_id: &str) -> Option<
     let mut fs = crate::remote::connect(&remote, &password_of(&remote)).ok()?;
     let base = remote.path.trim_end_matches('/');
     let mut candidates = vec![base.to_owned()];
-    if !archive_name(&remote.path) {
-        candidates.insert(0, format!("{base}/termination_summary.txt"));
-        if discover::valid_session_id(session_id) {
-            candidates.insert(1, format!("{base}/{session_id}/termination_summary.txt"));
+    if !archive_name(&remote.path) && discover::valid_session_id(session_id) {
+        let nested = format!("{base}/{session_id}");
+        // Reads serve the nested file only when the nested marker exists —
+        // probe in the order the reader resolves so the fingerprint
+        // certifies the file that is actually read.
+        let inner_first = matches!(fs.stat(&format!("{nested}/input_map.csv")), Ok(Some(_)));
+        // With the nested marker the nested tree is authoritative — probing
+        // the flat files would fingerprint bytes the reader never serves.
+        if inner_first {
+            candidates.splice(
+                0..0,
+                [
+                    format!("{nested}/termination_summary.txt"),
+                    format!("{nested}/input_map.csv"),
+                ],
+            );
+            // Before `base`, mirroring remote_stamp — the container's frozen
+            // mtime would freeze the fingerprint on a growing session.
+            candidates.insert(2, nested);
+        } else {
+            candidates.splice(
+                0..0,
+                [
+                    format!("{base}/termination_summary.txt"),
+                    format!("{base}/input_map.csv"),
+                ],
+            );
         }
+    } else if !archive_name(&remote.path) {
+        candidates.insert(0, format!("{base}/termination_summary.txt"));
     }
+    let mut dir_stat = None;
     for path in candidates {
-        let stat = fs.stat(&path).ok()??;
+        // A miss on one candidate must not end the search — the nested
+        // session layout stores the marker under {base}/{id}/{id}/. An
+        // Err is not a miss either: remote_stamp aborts on the same
+        // failure, so skipping here would fingerprint a different marker
+        // than the copy validates (and None already reads as "retry").
+        let stat = match fs.stat(&path) {
+            Ok(stat) => stat,
+            Err(_) => return None,
+        };
+        let Some(stat) = stat else {
+            continue;
+        };
         if archive_name(&remote.path) || !stat.dir {
+            // mtime 0 means the protocol stat couldn't certify the file
+            // (SFTP without mtime, FTP LIST without a modify fact) — an
+            // unverifiable fingerprint must not seal stale meta.
+            if stat.mtime_ns == 0 {
+                return None;
+            }
             return Some((stat.mtime_ns, i64::try_from(stat.size).ok()?));
         }
+        // First dir hit wins: the inner session dir tracks a live capture's
+        // growth; the container's mtime froze when the session dir was made.
+        if dir_stat.is_none() {
+            dir_stat = Some(stat);
+        }
     }
-    None
+    // A still-capturing session has no summary yet — its own directory's
+    // metadata still distinguishes it from nothing.
+    let stat = dir_stat?;
+    if stat.mtime_ns == 0 {
+        return None;
+    }
+    Some((stat.mtime_ns, i64::try_from(stat.size).ok()?))
 }
 
 pub(crate) fn recorded_directory(library: &Path, session_id: &str) -> Option<PathBuf> {
@@ -250,6 +348,9 @@ pub(crate) fn catalog_directory(library: &Path, session_id: &str) -> Option<Path
     let key = library_key(library);
     let hit = {
         let map = catalog().lock().unwrap_or_else(|err| err.into_inner());
+        // Catalog keys are display keys — a disambiguated "name · parent" row
+        // resolves through ITS library's place no matter which open library
+        // the caller passes; the `any` check only requires an open library.
         if !map.values().any(|row| row.library == key) {
             return None;
         }
@@ -285,12 +386,30 @@ pub(crate) fn replace_catalog(entries: &[(String, String, String, String)]) {
     }
 }
 
-pub(crate) fn replace_sessions(library: &str, places: &[(String, String)]) {
+/// `complete` is false on a partial walk — replacing then would drop the
+/// bindings of every session under an unlistable directory, the same blind
+/// delete delete_missing is guarded against.
+pub(crate) fn replace_sessions(library: &str, places: &[(String, String)], complete: bool) {
     let mut map = sessions().lock().unwrap_or_else(|err| err.into_inner());
-    map.retain(|(root, _), _| root != library);
+    if complete {
+        map.retain(|(root, _), _| root != library);
+    }
     for (session_id, place) in places {
         map.insert((library.to_owned(), session_id.clone()), place.clone());
     }
+}
+
+/// Drop every recorded session binding for a forgotten library — otherwise a
+/// "forgotten" root still resolves and re-downloads remote sessions.
+pub(crate) fn drop_sessions(library: &str) {
+    sessions()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|(root, _), _| root != library);
+    // A forgotten remote library would orphan its whole materialized
+    // cache (up to MAX_COPY_BYTES each) - clear it under the copy lock.
+    let _copy = copy_lock();
+    let _ = std::fs::remove_dir_all(cache_directory(library));
 }
 
 pub(crate) fn cache_directory(library_canonical: &str) -> PathBuf {
@@ -319,13 +438,67 @@ pub(crate) fn fixture_copies(spec: &str) -> u32 {
     crate::remote::fixture_copies(&remote.canonical)
 }
 
+// ponytail: one global lock serializes every remote copy — copies are rare
+// and a per-dest keyed guard is not worth the bookkeeping. Without it two
+// copies of one session can interleave: the first writes the stamp, the
+// second overwrites files under a matching stamp, poisoning the cache.
+// delete_storage's cache removal takes the same lock so a trashed session
+// cannot be resurrected by an in-flight copy stamping the remains.
+static COPY: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn copy_lock() -> std::sync::MutexGuard<'static, ()> {
+    COPY.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
 fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, String> {
+    let _copy = copy_lock();
+    // A forget_data_dir or rescan can drop the binding between the caller's
+    // lookup and this copy - re-check under the copy lock so an orphaned
+    // session isn't re-downloaded into a cache nothing resolves. The
+    // archive-file case (library == session URL) has no map binding.
+    let bound = library_canonical == session_url
+        || sessions()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|((root, _), place)| root == library_canonical && place == session_url)
+        || catalog()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .any(|row| row.library == library_canonical && row.place == session_url);
+    if !bound {
+        return Err("session binding was dropped".into());
+    }
     let session = require_remote(session_url)?;
     let relative = relative_remote(library_canonical, &session);
-    let dest = cache_directory(library_canonical).join(&relative);
+    // Only plain relative segments may join the cache — a `..` escapes it, and
+    // on Windows `join("C:/evil")` discards the base entirely. A name that can
+    // never exist locally (illegal char, DOS stem) fails the copy every time.
+    // A backslash in the remote path is one character there but a
+    // separator locally on Windows — a name like a-backslash-b
+    // materializes as a/b and collides with a real a/b session
+    // dir and stamp.
+    if relative.contains('\\')
+        || !Path::new(&relative).components().all(|part| {
+            matches!(part, std::path::Component::Normal(name)
+                if !crate::remote::unsafe_local_name(&name.to_string_lossy()))
+        })
+    {
+        return Err("remote session path escapes the cache directory".into());
+    }
+    let dest = cache_dest(library_canonical, &relative);
     let stamp_text = remote_stamp(&session)?;
     let stamp_path = stamp_file(&dest);
-    if dest.exists() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp_text.as_str())
+    // "0\n0" means the remote could not be stat'ed (a HEAD-less HTTP server,
+    // an FTP dir with no MLST facts, or a deleted session) — it carries no
+    // freshness information, so it must never validate the cache. On those
+    // servers every open re-copies; stale-forever is the worse failure.
+    if stamp_text != "0\n0"
+        && dest.exists()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp_text.as_str())
     {
         return Ok(dest);
     }
@@ -333,7 +506,51 @@ fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, St
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let mut fs = crate::remote::connect(&session, &password_of(&session))?;
-    fs.copy_to(&session.path, &dest)?;
+    // Copy into a sibling then swap: a failed download keeps the last good
+    // tree, and a half-written copy is never stamped or served. A leftover
+    // tmp from a killed process is reclaimed on entry; the rename makes the
+    // replace atomic to in-process readers — a peer process mid-read can
+    // still see the swap (the per-dest lockfile is the full fix).
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let parent = dest.parent().unwrap_or(Path::new("."));
+    let tmp = parent.join(format!(".{name}.part-{}", std::process::id()));
+    let old = parent.join(format!(".{name}.old-{}", std::process::id()));
+    if tmp.exists() {
+        let _ = fs::remove_dir_all(&tmp).or_else(|_| fs::remove_file(&tmp));
+    }
+    // Orphan backups from crashed runs (any pid suffix). A live peer's
+    // .part-pid staging is not reclaimed here — the COPY lock is
+    // process-local and deleting it would fail that peer's copy.
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let stale = entry.file_name().to_string_lossy().into_owned();
+            if stale.starts_with(&format!(".{name}.old-")) {
+                let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
+            }
+        }
+    }
+    if let Err(err) = fs.copy_to(&session.path, &tmp) {
+        let _ = fs::remove_dir_all(&tmp).or_else(|_| fs::remove_file(&tmp));
+        return Err(err);
+    }
+    if dest.exists() {
+        if old.exists() {
+            let _ = fs::remove_dir_all(&old).or_else(|_| fs::remove_file(&old));
+        }
+        fs::rename(&dest, &old).map_err(|err| {
+            let _ = fs::remove_dir_all(&tmp).or_else(|_| fs::remove_file(&tmp));
+            format!("could not swap the remote cache: {err}")
+        })?;
+    }
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        // The old tree must come back — the cache is not allowed to go
+        // missing over a rename failure.
+        let _ = fs::rename(&old, &dest);
+        return Err(format!("could not swap the remote cache: {err}"));
+    }
+    if old.exists() {
+        let _ = fs::remove_dir_all(&old).or_else(|_| fs::remove_file(&old));
+    }
     if let Some(parent) = stamp_path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -343,12 +560,87 @@ fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, St
 
 fn remote_stamp(session: &Remote) -> Result<String, String> {
     let mut fs = crate::remote::connect(session, &password_of(session))?;
-    let stat = fs.stat(&session.path)?.unwrap_or(crate::remote::Stat {
+    // The directory's mtime only moves on entry add/remove — a file rewritten
+    // in place needs the marker's stat or the cache never refreshes. A nested
+    // session keeps its markers under {base}/{id}/; probe both layouts, inner
+    // dir before container — mirroring remote_fingerprint's candidates.
+    let base = session.path.trim_end_matches('/');
+    let leaf = base.rsplit('/').next().unwrap_or(base);
+    let mut dir_stat = None;
+    // Same resolved order remote_fingerprint and the local
+    // storage_fingerprint use — the nested files first when the nested
+    // marker exists, because that is the file the reader serves.
+    let inner_first = matches!(
+        fs.stat(&format!("{base}/{leaf}/input_map.csv")),
+        Ok(Some(_))
+    );
+    // With the nested marker the nested tree is authoritative — probing
+    // the flat markers would stamp bytes the reader never serves.
+    let markers: Vec<String> = if inner_first {
+        vec![
+            format!("{base}/{leaf}/termination_summary.txt"),
+            format!("{base}/{leaf}/input_map.csv"),
+            format!("{base}/{leaf}"),
+            base.to_owned(),
+        ]
+    } else {
+        vec![
+            format!("{base}/termination_summary.txt"),
+            format!("{base}/input_map.csv"),
+            base.to_owned(),
+        ]
+    };
+    for marker in markers {
+        let Some(stat) = fs.stat(&marker)? else {
+            continue;
+        };
+        if !stat.dir {
+            // mtime 0 means the server gave no timestamp - certifying
+            // size alone seals a same-size replace forever (the
+            // fingerprint layer already refuses this).
+            if stat.mtime_ns == 0 {
+                return Ok("0\n0".into());
+            }
+            return Ok(format!("{}\n{}", stat.mtime_ns, stat.size));
+        }
+        if dir_stat.is_none() {
+            dir_stat = Some(stat);
+        }
+    }
+    let stat = dir_stat.unwrap_or(crate::remote::Stat {
         dir: true,
         size: 0,
         mtime_ns: 0,
     });
+    if stat.mtime_ns == 0 {
+        return Ok("0\n0".into());
+    }
     Ok(format!("{}\n{}", stat.mtime_ns, stat.size))
+}
+
+/// The local cache path for a remote session — a case-insensitive NTFS
+/// can't hold Foo and foo side by side, so the relative path's hash joins
+/// the leaf and case-only-distinct remotes never share a dest or stamp.
+fn cache_dest(library_canonical: &str, relative: &str) -> PathBuf {
+    let base = cache_directory(library_canonical);
+    let hash = &crate::location::hex_sha256(relative)[..8];
+    // The archive readers key the format (zip vs tar) and the decoder off
+    // the filename suffix — the hash must join the stem, not follow the
+    // suffix, or a cached run.zip@hash reads as an uncompressed tar.
+    let leaf_name = |leaf: &str| {
+        let lower = leaf.to_ascii_lowercase();
+        for (suffix, _) in discover::ARCHIVE_SUFFIXES {
+            if lower.ends_with(suffix) {
+                let stem = &leaf[..leaf.len() - suffix.len()];
+                return format!("{stem}@{hash}{}", &leaf[leaf.len() - suffix.len()..]);
+            }
+        }
+        format!("{leaf}@{hash}")
+    };
+    match relative.rsplit_once('/') {
+        Some((parent, leaf)) => base.join(parent).join(leaf_name(leaf)),
+        None => base.join(leaf_name(relative)),
+    }
 }
 
 fn stamp_file(dest: &Path) -> PathBuf {
@@ -362,10 +654,12 @@ fn relative_remote(library_canonical: &str, session: &Remote) -> String {
         .unwrap_or_default();
     let path = session.path.trim_end_matches('/');
     let lib = lib_path.trim_end_matches('/');
-    let rel = path
+    // `strip_prefix` is a string match: `/a/bcd` starts with `/a/b` but is not
+    // inside it. Only a segment boundary counts as the library prefix.
+    let child = path
         .strip_prefix(lib)
-        .unwrap_or(path)
-        .trim_start_matches('/');
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let rel = child.unwrap_or(path).trim_start_matches('/');
     if rel.is_empty() {
         path.rsplit('/')
             .next()
@@ -382,7 +676,7 @@ fn resolve_container(container: &Path, session_id: &str) -> PathBuf {
         return container.to_path_buf();
     }
     let inner = container.join(session_id);
-    if inner.join("input_map.csv").is_file() {
+    if discover::unlinked_dir(&inner) && discover::marker_file(&inner.join("input_map.csv")) {
         return inner;
     }
     container.to_path_buf()
@@ -406,6 +700,7 @@ fn http_archive(remote: &Remote) -> Result<Found, String> {
         }],
         skipped: Vec::new(),
         exams: Vec::new(),
+        walk_failed: false,
     })
 }
 
@@ -419,14 +714,45 @@ fn walk_remote(
     skipped: &mut Vec<String>,
     archives: &mut Vec<(Discovered, String)>,
     exams: &mut Vec<discover::ExamHit>,
+    walk_failed: &mut bool,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<(), String> {
+    if !keep(0, 0) {
+        return Err("cancelled".into());
+    }
     if depth >= NEST_DEPTH {
+        // An unvisited subtree is not an empty one — flag it like the local
+        // walk so delete_missing can't prune below the cap.
+        *walk_failed = true;
         return Ok(());
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for item in fs.list(path)? {
-        if item.name.is_empty() || item.name == "." || item.name == ".." {
+    // The library root itself must list; an unreadable child matches the local
+    // walk — skip it instead of failing the whole discovery.
+    let items = match fs.list(path) {
+        Ok(items) => items,
+        Err(err) if depth == 0 => return Err(format!("cannot list {path}: {err}")),
+        Err(_) => {
+            *walk_failed = true;
+            skipped.push(rel.to_owned());
+            return Ok(());
+        }
+    };
+    for item in items {
+        // Same guard as copy_sftp_dir: a hostile or buggy server can return
+        // a name holding separators — splicing one in walks and later
+        // deletes outside the configured root.
+        if item.name.is_empty()
+            || item.name == "."
+            || item.name == ".."
+            || crate::remote::unsafe_remote_name(&item.name)
+        {
+            continue;
+        }
+        // Same staging exclusion the local walk makes — a half-written
+        // tree must not surface as a session.
+        if item.name.starts_with(".session_staging-") {
             continue;
         }
         if item.dir {
@@ -441,19 +767,26 @@ fn walk_remote(
     for name in &dirs {
         let child = join_path(path, name);
         let child_rel = join_rel(rel, name);
-        if is_remote_session(fs, &child, name)? {
-            let url = join_rel(library_url, &child_rel);
-            discover::add_directory(
-                entries,
-                skipped,
-                Discovered {
-                    session_id: name.clone(),
-                    storage_path: PathBuf::from(&url),
-                    kind: "directory",
-                },
-                &child_rel,
-            );
-            sessions.push(name.clone());
+        match is_remote_session(fs, &child, name) {
+            Ok(true) => {
+                let url = join_rel(library_url, &encode_path(&child_rel));
+                discover::add_directory(
+                    entries,
+                    skipped,
+                    Discovered {
+                        session_id: name.clone(),
+                        storage_path: PathBuf::from(&url),
+                        kind: "directory",
+                    },
+                    &child_rel,
+                );
+                sessions.push(name.clone());
+            }
+            Ok(false) => {}
+            Err(_) => {
+                *walk_failed = true;
+                skipped.push(child_rel.clone());
+            }
         }
     }
     for name in &files {
@@ -461,7 +794,7 @@ fn walk_remote(
             continue;
         };
         let child_rel = join_rel(rel, name);
-        let url = join_rel(library_url, &child_rel);
+        let url = join_rel(library_url, &encode_path(&child_rel));
         archives.push((
             Discovered {
                 session_id,
@@ -475,12 +808,31 @@ fn walk_remote(
         if sessions.iter().any(|session| session == name) {
             continue;
         }
+        if skipped.contains(&join_rel(rel, name)) {
+            continue;
+        }
+        if !keep(0, 0) {
+            return Err("cancelled".into());
+        }
         let child = join_path(path, name);
         let child_rel = join_rel(rel, name);
-        let url = join_rel(library_url, &child_rel);
-        if let Some(exam) = remote_exam(fs, &child, name, &url)? {
-            discover::add_exam(exams, skipped, exam, &child_rel);
-            continue;
+        let url = join_rel(library_url, &encode_path(&child_rel));
+        match remote_exam(fs, &child, name, &url, keep) {
+            Ok(Some(exam)) => {
+                discover::add_exam(exams, skipped, exam, &child_rel);
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                // remote_exam's keep() cancel is a real abort, not a
+                // skipped directory.
+                if err == "cancelled" {
+                    return Err(err);
+                }
+                *walk_failed = true;
+                skipped.push(child_rel);
+                continue;
+            }
         }
         walk_remote(
             fs,
@@ -492,6 +844,8 @@ fn walk_remote(
             skipped,
             archives,
             exams,
+            walk_failed,
+            keep,
         )?;
     }
     Ok(())
@@ -502,15 +856,28 @@ fn remote_exam(
     path: &str,
     folder_name: &str,
     storage_url: &str,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Option<discover::ExamHit>, String> {
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut count = 0i64;
     for item in fs.list(path)? {
-        if item.name.is_empty() || item.name == "." || item.name == ".." {
+        if item.name.is_empty()
+            || item.name == "."
+            || item.name == ".."
+            || crate::remote::unsafe_remote_name(&item.name)
+        {
             continue;
         }
-        count += 1;
-        if !item.dir {
+        // Same staging exclusion the local walk makes — a half-written
+        // tree must not surface as a session.
+        if item.name.starts_with(".session_staging-") {
+            continue;
+        }
+        if item.dir {
+            dirs.push(item.name);
+        } else {
+            count += 1;
             files.push(item.name);
         }
     }
@@ -526,15 +893,27 @@ fn remote_exam(
     let Some(sample) = sample else {
         return Ok(None);
     };
-    let bytes = fs
-        .read_prefix(&sample, 4 * 1024 * 1024)?
-        .unwrap_or_default();
-    let peek = scan_kit_dicom::peek_study(&bytes);
-    let study_uid = if peek.study_uid.is_empty() {
-        folder_name.to_owned()
-    } else {
-        peek.study_uid
+    // A stray .dcm beside session folders does not make this an exam — the
+    // walk must keep descending or the nested sessions disappear.
+    for name in &dirs {
+        let child = join_path(path, name);
+        if remote_holds_session(fs, &child, 0, keep)? {
+            return Ok(None);
+        }
+    }
+    if !keep(0, 0) {
+        return Err("cancelled".into());
+    }
+    // An unreadable sample is no exam at all - fabricating one from empty
+    // bytes writes a phantom record with the folder name as its uid.
+    let Some(bytes) = fs.read_prefix(&sample, 4 * 1024 * 1024)? else {
+        return Ok(None);
     };
+    let peek = scan_kit_dicom::peek_study(&bytes);
+    if peek.study_uid.is_empty() {
+        return Ok(None);
+    }
+    let study_uid = peek.study_uid;
     Ok(Some(discover::ExamHit {
         study_uid,
         folder_name: folder_name.to_owned(),
@@ -558,14 +937,49 @@ fn prefix_dicom(fs: &mut dyn crate::remote::Fs, path: &str) -> Result<bool, Stri
     Ok(scan_kit_dicom::looks_like_dicom(&bytes))
 }
 
+/// Mirror of discover::holds_session — a session anywhere below `path`
+/// within the discovery depth makes the folder a container, not an exam.
+fn remote_holds_session(
+    fs: &mut dyn crate::remote::Fs,
+    path: &str,
+    depth: u32,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<bool, String> {
+    if depth >= NEST_DEPTH {
+        return Ok(false);
+    }
+    if !keep(0, 0) {
+        return Err("cancelled".into());
+    }
+    if is_file(fs, &join_path(path, "input_map.csv"))? {
+        return Ok(true);
+    }
+    for item in fs.list(path)? {
+        if item.dir
+            && !item.name.is_empty()
+            && item.name != "."
+            && item.name != ".."
+            && !crate::remote::unsafe_remote_name(&item.name)
+        {
+            let child = join_path(path, &item.name);
+            if remote_holds_session(fs, &child, depth + 1, keep)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn is_remote_session(
     fs: &mut dyn crate::remote::Fs,
     path: &str,
     name: &str,
 ) -> Result<bool, String> {
     let base = path.trim_end_matches('/');
-    Ok(is_file(fs, &format!("{base}/input_map.csv"))?
-        || is_file(fs, &format!("{base}/{name}/input_map.csv"))?)
+    // Probe the nested marker first like the local resolver - a flat-marker
+    // stat error must not mask a real nested session.
+    Ok(is_file(fs, &format!("{base}/{name}/input_map.csv"))?
+        || is_file(fs, &format!("{base}/input_map.csv"))?)
 }
 
 fn is_file(fs: &mut dyn crate::remote::Fs, path: &str) -> Result<bool, String> {
@@ -601,7 +1015,9 @@ fn classify(spec: &str) -> Result<Kind, String> {
         return Ok(Kind::Local(expand_user(spec)));
     };
     if scheme.len() == 1 {
-        return Ok(Kind::Local(PathBuf::from(format!("{scheme}:{rest}"))));
+        // `C://data` split as scheme "C" + rest "data" — without the slash
+        // it becomes drive-relative `C:data`, resolved against the cwd.
+        return Ok(Kind::Local(PathBuf::from(format!("{scheme}:/{rest}"))));
     }
     if scheme.eq_ignore_ascii_case("file") {
         return Ok(Kind::Local(file_uri_path(rest)));
@@ -636,26 +1052,42 @@ fn parse_remote(scheme: Scheme, rest: &str) -> Result<Remote, String> {
         Some(index) => (Some(&authority[..index]), &authority[index + 1..]),
         None => (None, authority),
     };
+    // Split on the raw ':' first — decoding first lets an encoded ':' in
+    // the username slide the password boundary.
     let (username, password) = match userinfo {
-        Some(info) => {
-            let info = percent_decode(info);
-            match info.split_once(':') {
-                Some((user, password)) => (user.to_owned(), Some(password.to_owned())),
-                None => (info, None),
-            }
-        }
+        Some(info) => match info.split_once(':') {
+            Some((user, password)) => (percent_decode(user), Some(percent_decode(password))),
+            None => (percent_decode(info), None),
+        },
         None => (String::new(), None),
     };
     let (host, port) = split_host_port(hostport)?;
+    // An explicit default port is the same server — normalize so the
+    // canonical and host keys match the unadorned spelling.
+    let port = port.filter(|port| Some(*port) != default_port(scheme));
     if host.is_empty() {
         return Err("the URL needs a host".into());
     }
-    let host = host.to_ascii_lowercase();
+    // The path is percent-decoded — the host needs it too, or
+    // `sftp://h%6fst/...` can never resolve.
+    let host = percent_decode(&host).to_ascii_lowercase();
+    // A decoded host holding a URL-structural char reparses to a
+    // different host/path - the persisted canonical retargets.
+    if host.bytes().any(|byte| {
+        matches!(byte, b'/' | b'\\' | b'@' | b'?' | b'#' | b'[' | b']' | b'%')
+            || byte.is_ascii_whitespace()
+    }) {
+        return Err("the URL holds a host that cannot round-trip".into());
+    }
     let mut path = percent_decode(raw_path);
     // Decoded control chars would land verbatim in the canonical key, which
     // is persisted and logged — CR/LF forges fake log lines.
     if path.bytes().any(|byte| byte.is_ascii_control())
+        || host.bytes().any(|byte| byte.is_ascii_control())
         || username.bytes().any(|byte| byte.is_ascii_control())
+        || password
+            .as_deref()
+            .is_some_and(|pass| pass.bytes().any(|byte| byte.is_ascii_control()))
         || query.bytes().any(|byte| byte.is_ascii_control())
     {
         return Err("the URL holds control characters".into());
@@ -663,11 +1095,21 @@ fn parse_remote(scheme: Scheme, rest: &str) -> Result<Remote, String> {
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
-    if path.len() > 1 {
-        path = path.trim_end_matches('/').to_owned();
+    // Every downstream guard treats `..` as traversal - refuse the
+    // spelling at parse; `.` and `//` collapse to one canonical.
+    if path.split('/').any(|part| part == "..") {
+        return Err("the URL path holds a .. segment".into());
     }
+    let path: String = {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        format!("/{}", parts.join("/"))
+    };
     let mut remote = Remote {
         canonical: String::new(),
+        query: query.to_owned(),
         scheme,
         username,
         password,
@@ -675,11 +1117,19 @@ fn parse_remote(scheme: Scheme, rest: &str) -> Result<Remote, String> {
         port,
         path,
     };
-    remote.canonical = canonical_url(&remote, query);
+    remote.canonical = canonical_url(&remote);
+    if remote.query.is_empty() {
+        // A persisted spec lost the query (it never carries one) — recover
+        // the wire token the library root stored for this path or an
+        // ancestor.
+        remote.query = query_of(&remote);
+    } else {
+        store_query(&remote);
+    }
     Ok(remote)
 }
 
-fn canonical_url(remote: &Remote, query: &str) -> String {
+fn canonical_url(remote: &Remote) -> String {
     let mut url = format!(
         "{}://{}{}{}",
         scheme_name(remote.scheme),
@@ -687,12 +1137,30 @@ fn canonical_url(remote: &Remote, query: &str) -> String {
         host_text(&remote.host),
         port_text(remote.port)
     );
-    url.push_str(&remote.path);
-    if !query.is_empty() {
-        url.push('?');
-        url.push_str(query);
-    }
+    url.push_str(&encode_path(&remote.path));
     url
+}
+
+/// The URL requests go to: canonical plus the wire-only query.
+pub(crate) fn request_url(remote: &Remote) -> String {
+    if remote.query.is_empty() {
+        remote.canonical.clone()
+    } else {
+        format!("{}?{}", remote.canonical, remote.query)
+    }
+}
+
+fn default_port(scheme: Scheme) -> Option<u16> {
+    Some(match scheme {
+        Scheme::Sftp => 22,
+        Scheme::Ftp => 21,
+        // The client only does explicit FTPS (AUTH TLS on the cleartext
+        // control channel) — implicit-mode :990 must stay an explicit port.
+        Scheme::Ftps => 21,
+        Scheme::Smb => 445,
+        Scheme::Http => 80,
+        Scheme::Https => 443,
+    })
 }
 
 fn scheme_name(scheme: Scheme) -> &'static str {
@@ -752,8 +1220,9 @@ fn split_host_port(hostport: &str) -> Result<(String, Option<u16>), String> {
         return Ok((host, Some(parse_port(port)?)));
     }
     if let Some((host, port)) = hostport.rsplit_once(':') {
-        if !host.contains(':') && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-        {
+        if !host.contains(':') {
+            // One colon means host:port — a non-numeric or empty tail is a
+            // mistyped port, not an IPv6 literal (those carry many colons).
             return Ok((host.to_owned(), Some(parse_port(port)?)));
         }
     }
@@ -785,7 +1254,7 @@ fn split_scheme(text: &str) -> Option<(&str, &str)> {
     Some((&text[..index], &text[index + 3..]))
 }
 
-fn file_uri_path(rest: &str) -> PathBuf {
+pub fn file_uri_path(rest: &str) -> PathBuf {
     let rest = percent_decode(rest);
     if let Some(path) = rest.strip_prefix('/') {
         if path.len() >= 2 && path.as_bytes().get(1) == Some(&b':') {
@@ -794,8 +1263,25 @@ fn file_uri_path(rest: &str) -> PathBuf {
         return PathBuf::from(format!("/{path}"));
     }
     match rest.split_once('/') {
+        // file://localhost/... names this machine (RFC 8089), not a share.
+        Some((host, path))
+            if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" =>
+        {
+            file_uri_path(&format!("/{path}"))
+        }
         Some((host, path)) if !host.is_empty() => {
+            // The client collapses `..` on the share - same rule as smb://.
+            if path.split('/').any(|part| part == "..") {
+                // An empty path resolves to the cwd — emit a host that
+                // cannot resolve so callers error instead.
+                return PathBuf::from("\\\\file-uri-invalid\\..");
+            }
             PathBuf::from(format!("\\\\{host}\\{}", path.replace('/', "\\")))
+        }
+        _ if !rest.is_empty() => {
+            // file://nas has no path — a bare authority must not become a
+            // relative directory under the cwd. UNC it: it fails honestly.
+            PathBuf::from(format!("\\\\{rest}"))
         }
         _ => PathBuf::from(rest),
     }
@@ -843,11 +1329,28 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// The decoded path carries real `?`/`#`/`%` bytes that would reparse into a
+// different URL — the canonical form must be a faithful encoding.
+fn encode_path(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn encode_user(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         match byte {
-            b'@' | b':' | b'/' | b'%' | b'?' | b'#' | b' ' => {
+            // `byte as char` on a UTF-8 byte above 0x7F emits mojibake — encode
+            // non-ASCII so the reparsed username is byte-identical.
+            b'@' | b':' | b'/' | b'%' | b'?' | b'#' | b' ' | 0x80.. => {
                 out.push_str(&format!("%{byte:02X}"));
             }
             _ => out.push(byte as char),
@@ -863,6 +1366,34 @@ fn hex_sha256(text: &str) -> String {
 
 pub(crate) fn auth_error(detail: &str) -> String {
     format!("{AUTH_REQUIRED}: {detail}")
+}
+
+fn queries() -> &'static Mutex<HashMap<String, String>> {
+    static QUERIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A session spec under a queried root inherits the root's wire query,
+/// the same way `password_of` inherits the host credential.
+fn query_of(remote: &Remote) -> String {
+    let map = queries().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(query) = map.get(&remote.canonical) {
+        return query.clone();
+    }
+    // Longest ancestor wins — HashMap order is arbitrary, and a nested
+    // stored root must not lose to a shallower one.
+    map.iter()
+        .filter(|(key, _)| under_root(&remote.canonical, key))
+        .max_by_key(|(key, _)| key.len())
+        .map(|(_, query)| query.clone())
+        .unwrap_or_default()
+}
+
+fn store_query(remote: &Remote) {
+    queries()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(remote.canonical.clone(), remote.query.clone());
 }
 
 fn passwords() -> &'static Mutex<HashMap<String, String>> {
@@ -887,12 +1418,33 @@ fn catalog() -> &'static Mutex<HashMap<String, CatalogHit>> {
     CATALOG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// `canonical` sits under `key`: a root-path key already ends in '/', so
+/// `key/` matching would look for a doubled slash that never appears.
+pub(crate) fn under_root(canonical: &str, key: &str) -> bool {
+    if key.ends_with('/') {
+        canonical.starts_with(key)
+    } else {
+        canonical.starts_with(&format!("{key}/"))
+    }
+}
+
 pub(crate) fn password_of(remote: &Remote) -> String {
+    if let Some(password) = &remote.password {
+        return password.clone();
+    }
     let map = passwords().lock().unwrap_or_else(|err| err.into_inner());
     if let Some(password) = map.get(&remote.canonical) {
         return password.clone();
     }
-    map.get(&host_key(remote)).cloned().unwrap_or_default()
+    // Session URLs inherit the longest matching library prefix — the host
+    // slot alone would hand sibling libraries each other's credentials.
+    map.iter()
+        .filter(|(key, _)| key.as_str() != host_key(remote).as_str())
+        .filter(|(key, _)| under_root(&remote.canonical, key))
+        .max_by_key(|(key, _)| key.len())
+        .map(|(_, password)| password.clone())
+        .or_else(|| map.get(&host_key(remote)).cloned())
+        .unwrap_or_default()
 }
 
 fn store_password(remote: &Remote, password: &str) {
@@ -910,6 +1462,39 @@ fn recorded(library: &str, session_id: &str) -> Option<String> {
         .unwrap_or_else(|err| err.into_inner())
         .get(&(library.to_owned(), session_id.to_owned()))
         .cloned()
+}
+
+/// A disambiguated display id ('name - parent') is recorded under its own
+/// library's key, so a caller holding a different open root never finds it
+/// through 'recorded'. The catalog cache answers that, but a concurrent
+/// refresh can legitimately be mid-swap — fall back to the recorded places,
+/// which are scoped per library and cannot be clobbered by another root.
+pub(crate) fn recorded_anywhere(display: &str) -> Option<PathBuf> {
+    // Display ids are catalog_key output: a base name, middle-dot, parent
+    // folder name, with a " (n)" spillover when the parent name still
+    // collides. A session id containing the separator splits on the last
+    // one; the (n) spillover stays ambiguous and must not resolve.
+    let (base, suffix) = display.rsplit_once(" · ")?;
+    let parent = suffix.split(" (").next().unwrap_or(suffix);
+    let mut candidates = {
+        let map = sessions().lock().unwrap_or_else(|err| err.into_inner());
+        map.iter()
+            .filter(|((_, id), place)| id == base && crate::parent_folder(place) == parent)
+            .map(|(_, place)| place.clone())
+            .collect::<Vec<String>>()
+            .into_iter()
+    };
+    let place = candidates.next()?;
+    if candidates.next().is_some() {
+        // "name - parent" and its " (n)" siblings are indistinguishable
+        // here - returning either guesses at the wrong session.
+        return None;
+    }
+    let local = PathBuf::from(&place);
+    if is_remote_location(&place) || !local.exists() {
+        return None;
+    }
+    Some(resolve_container(&local, base))
 }
 
 #[cfg(not(windows))]
@@ -930,14 +1515,22 @@ fn connect_smb(remote: &Remote) -> Result<PathBuf, String> {
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             Err(auth_error("the share refused the password"))
         }
-        Err(_) => Err(format!("{} is not a directory", unc.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{} is not a directory", unc.display()))
+        }
+        // An unreachable host or dead share is not a missing directory —
+        // saying it is sends the user debugging the wrong thing.
+        Err(err) => Err(format!("cannot open {}: {err}", unc.display())),
     }
 }
 
 #[cfg(windows)]
 fn unc_path(remote: &Remote) -> Result<PathBuf, String> {
     let path = remote.path.trim_start_matches('/').replace('/', "\\");
-    if remote.host.is_empty() || path.is_empty() {
+    // Every other remote path in this file rejects .. after decoding — UNC
+    // is the one place the client (not the server) does the collapsing, so
+    // smb://h/share/../other would reach a different share.
+    if remote.host.is_empty() || path.is_empty() || path.split('\\').any(|part| part == "..") {
         return Err("the smb URL needs a host and a share".into());
     }
     Ok(PathBuf::from(format!("\\\\{}\\{path}", remote.host)))
@@ -1014,8 +1607,14 @@ fn add_windows_connection(share: &str, username: &str, password: &str) -> Result
             0x4,
         )
     };
-    if code == 0 || code == 1219 {
+    if code == 0 {
         return Ok(());
+    }
+    if code == 1219 {
+        return Err(
+            "a Windows session to that server already exists under different credentials              - close it in Explorer or run 'net use /delete', no password can fix this"
+                .into(),
+        );
     }
     if matches!(code, 5 | 86 | 1323 | 1326 | 2202) {
         return Err(auth_error("the share refused the password"));
@@ -1033,49 +1632,310 @@ pub(crate) fn session_storage_paths(root: &str, session_id: &str) -> Result<Vec<
     if !discover::valid_session_id(session_id) {
         return Err(format!("invalid session id {session_id:?}"));
     }
+    let mut found = Vec::new();
+    // recorded() is in-memory state from the last scan — a session moved
+    // externally since then leaves a dead spec whose delete error would
+    // keep the row. Local paths are verified here; remote specs are
+    // verified by the stat probes below.
+    let mut recorded_parent = None;
+    if let Some(place) = recorded(root, session_id) {
+        if !is_remote_location(&place) {
+            recorded_parent = Path::new(&place).parent().map(|dir| dir.to_path_buf());
+            // A stale/corrupt recorded binding could point outside the opened
+            // library — delete_storage sends every returned path to trash.
+            // The name probe below verifies a zip wraps this session id
+            // before trusting it — a repointed recorded binding must clear
+            // the same bar or trash could take a different session's file.
+            let proven = Path::new(&place).is_dir()
+                || discover::archive_identity(Path::new(&place))
+                    .is_some_and(|(id, _)| id == session_id);
+            if local_under_root(root, &place) && Path::new(&place).exists() && proven {
+                found.push(place);
+            }
+        }
+    }
     let mut names = vec![session_id.to_string()];
     for (suffix, _) in discover::ARCHIVE_SUFFIXES {
         names.push(format!("{session_id}{suffix}"));
     }
-    if is_remote_location(root) {
-        let remote = require_remote(root)?;
-        let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
-        let base = remote.path.trim_end_matches('/');
-        let mut found = Vec::new();
-        for name in names {
-            if fs.stat(&format!("{base}/{name}"))?.is_some() {
-                found.push(format!("{}/{name}", remote.canonical.trim_end_matches('/')));
+    let root = match require_remote(root).ok() {
+        // smb opens as a UNC path — remote::connect errors on it, so storage
+        // paths and deletes resolve locally instead.
+        Some(remote) if remote.scheme == Scheme::Smb => {
+            let unc = connect_smb(&remote)?;
+            // A recorded smb spec maps onto the UNC tree the same way the
+            // delete path strips it — verify it and probe its parent for
+            // sibling archives like other remotes do.
+            if let Some(place) = recorded(root, session_id) {
+                if let Ok(child) = require_remote(&place) {
+                    // An index written before smb opened locally may still
+                    // carry the remote spec — map it onto the UNC tree.
+                    let child_path = child.path.trim_end_matches('/');
+                    let root_path = remote.path.trim_end_matches('/');
+                    let rel = child_path
+                        .strip_prefix(root_path)
+                        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                        // Windows normalizes .. client-side on UNC paths —
+                        // an escape here would probe a different share.
+                        .filter(|rest| !rest.split('/').any(|part| part == ".."));
+                    if let Some(rel) = rel {
+                        let local = unc.join(rel.trim_start_matches('/'));
+                        recorded_parent = local.parent().map(|dir| dir.to_path_buf());
+                        if local.exists() {
+                            found.push(local.to_string_lossy().into_owned());
+                        }
+                    }
+                } else {
+                    // Current indexes store the local UNC path — verify it
+                    // under the opened share like the local branch above.
+                    let unc_str = unc.to_string_lossy();
+                    let proven = Path::new(&place).is_dir()
+                        || discover::archive_identity(Path::new(&place))
+                            .is_some_and(|(id, _)| id == session_id);
+                    if local_under_root(&unc_str, &place) && proven {
+                        recorded_parent = Path::new(&place).parent().map(|dir| dir.to_path_buf());
+                        if Path::new(&place).exists() {
+                            found.push(place);
+                        }
+                    }
+                }
+            }
+            unc.to_string_lossy().into_owned()
+        }
+        Some(remote) => {
+            let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
+            // Verify a recorded remote spec too — same dead-spec hazard.
+            if let Some(place) = recorded(root, session_id) {
+                if let Some(child) = require_remote(&place).ok().and_then(|child| {
+                    let clean = child.path.trim_end_matches('/');
+                    // A recorded spec carrying .. resolves server-side outside
+                    // the root — probing it returns an undeletable out-of-root
+                    // spec. The delete path already refuses it; don't collect.
+                    if clean.split('/').any(|part| part == "..") {
+                        None
+                    } else {
+                        fs.stat(clean).ok().flatten().map(|_| place.clone())
+                    }
+                }) {
+                    found.push(child);
+                }
+            }
+            // Probe the library root and the recorded spec's parent —
+            // a nested session's archive sibling lives next to it. The
+            // parent must stay inside the root: a recorded spec pointing
+            // elsewhere is stale state, not a delete candidate.
+            let root_path = remote.path.trim_end_matches('/');
+            let mut bases = vec![root_path.to_string()];
+            if let Some(place) = recorded(root, session_id) {
+                if let Ok(child) = require_remote(&place) {
+                    let parent_path = child.path.trim_end_matches('/');
+                    if let Some((parent, _)) = parent_path.rsplit_once('/') {
+                        let inside = !parent.split('/').any(|part| part == "..")
+                            && (parent == root_path
+                                || parent
+                                    .strip_prefix(root_path)
+                                    .is_some_and(|rest| rest.starts_with('/')));
+                        if inside && !bases.contains(&parent.to_string()) {
+                            bases.push(parent.to_string());
+                        }
+                    }
+                }
+            }
+            for base in &bases {
+                for name in &names {
+                    // Remote storage matches on names alone — a remote driver
+                    // cannot cheaply dir-check or peek inside a zip the way
+                    // the local branch above does, so a remote `sess.zip`
+                    // wrapping `other/` still counts as sess. The remote
+                    // catalog discovers by filename stem the same way.
+                    // Same discrimination as the local branch: the bare
+                    // id must be a dir, an archive name a file — a stray
+                    // `sess` file or `sess.zip` dir is not this session's
+                    // storage and must not be deleted.
+                    if fs
+                        .stat(&format!("{base}/{name}"))?
+                        .is_some_and(|stat| stat.dir == (*name == session_id))
+                    {
+                        let rel = match base.strip_prefix(root_path) {
+                            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                                format!("{rest}/{name}")
+                            }
+                            _ => continue,
+                        };
+                        let place = format!(
+                            "{}/{}",
+                            remote.canonical.trim_end_matches('/'),
+                            encode_path(rel.trim_start_matches('/'))
+                        );
+                        if !found.contains(&place) {
+                            found.push(place);
+                        }
+                    }
+                }
+            }
+            return Ok(found);
+        }
+        None => root.to_owned(),
+    };
+    let mut bases = vec![Path::new(&root).to_path_buf()];
+    if let Some(parent) = recorded_parent {
+        // starts_with is component-wise but .. still escapes — root/.. is a
+        // recorded spec outside the library, not a probe target.
+        let clean = !parent
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir));
+        if parent != bases[0] && parent.starts_with(&bases[0]) && clean {
+            bases.push(parent);
+        }
+    }
+    for base in &bases {
+        for name in &names {
+            let path = base.join(name);
+            // is_dir()/is_file() answer false on ANY metadata error — a
+            // denied stat would shrink the delete list so the row goes while
+            // the storage stays. Only NotFound is absence; the rest aborts.
+            let kind = match path.symlink_metadata() {
+                Ok(meta) => Some(meta.is_dir()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(format!("cannot stat {}: {err}", path.display())),
+            };
+            let hit = if *name == session_id {
+                // A stray file carrying the id is not the session folder.
+                kind == Some(true)
+            } else if name.ends_with(".zip") {
+                // A readable zip's identity is the folder it wraps — one
+                // wrapping another session is not this session's storage,
+                // and trashing must not destroy it. An unreadable file
+                // carries no wrapped id to contradict its name.
+                kind == Some(false)
+                    && match discover::archive_identity(&path) {
+                        Some((id, _)) => id == session_id,
+                        None => true,
+                    }
+            } else {
+                // Tars cannot peek cheaply — their filename stem IS the id.
+                kind == Some(false)
+            };
+            let place = path.to_string_lossy().into_owned();
+            if hit && !found.contains(&place) {
+                found.push(place);
             }
         }
-        return Ok(found);
+        // A zip's session id comes from the folder wrapped inside it, not its
+        // filename — `a.zip` holding `b/` re-discovers as `b` after `b` is
+        // trashed, so probe archives by identity too. Tars cannot peek
+        // cheaply; their identity is the filename stem already covered above.
+        // A transient read_dir failure must not fabricate an empty archive
+        // scan - trash would then delete only what it saw and the wrapped
+        // session would resurrect on the next discover.
+        match fs::read_dir(base) {
+            Ok(read) => {
+                for entry in read {
+                    let entry = entry.map_err(|err| err.to_string())?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let matches =
+                        discover::archive_identity(&path).is_some_and(|(id, _)| id == session_id);
+                    let place = path.to_string_lossy().into_owned();
+                    if matches && !found.contains(&place) {
+                        found.push(place);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
     }
-    let base = Path::new(root);
-    Ok(names
-        .into_iter()
-        .filter_map(|name| {
-            let path = base.join(&name);
-            let hit = if name == session_id {
-                path.exists()
-            } else {
-                path.is_file()
-            };
-            hit.then(|| path.to_string_lossy().into_owned())
-        })
-        .collect())
+    Ok(found)
 }
 
 /// Remove `paths` — OS trash locally, permanent recursive delete on remote
 /// hosts. Returns per-path errors; empty means everything was removed.
 pub(crate) fn delete_storage(root: &str, paths: &[String]) -> Result<Vec<String>, String> {
+    // Deepest first — a parent delete removes its children, whose own
+    // delete would then error "not found" and keep the row.
+    let mut paths: Vec<String> = paths.to_vec();
+    paths.sort_by_key(|spec| {
+        std::cmp::Reverse(spec.chars().filter(|c| *c == '/' || *c == '\\').count())
+    });
     let mut errors = Vec::new();
     if is_remote_location(root) {
         let remote = require_remote(root)?;
+        if remote.scheme == Scheme::Smb {
+            // smb opens as a UNC path — remote::connect errors on it.
+            let unc = connect_smb(&remote)?;
+            for spec in &paths {
+                // The remainder must start at a segment boundary —
+                // `\filer\shareX\y` must not strip `\filer\share`.
+                let unc_str = unc.to_string_lossy();
+                let relative = spec
+                    .strip_prefix(unc_str.as_ref())
+                    .and_then(|rel| rel.strip_prefix('\\').or_else(|| rel.strip_prefix('/')))
+                    .unwrap_or_default();
+                // Same escape guard as materialize: only plain segments join.
+                let safe = !relative.is_empty()
+                    && Path::new(&relative)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)));
+                if !safe {
+                    errors.push(format!("{spec}: not under the share root"));
+                    continue;
+                }
+                let local = unc.join(relative);
+                if let Err(err) = trash_path(&local.to_string_lossy()) {
+                    errors.push(format!("{spec}: {err}"));
+                }
+            }
+            return Ok(errors);
+        }
         let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
-        for spec in paths {
+        for spec in &paths {
             match require_remote(spec) {
                 Ok(child) => {
+                    // Only remove inside the connected root — a stale or
+                    // corrupt recorded spec must not delete elsewhere on
+                    // the server.
+                    let root_path = remote.path.trim_end_matches('/');
+                    // A ".." segment survives percent-decoding and passes the
+                    // prefix check while the server resolves it outside the
+                    // root — reject it before the prefix test.
+                    if child.path.split(['/', '\\']).any(|part| part == "..")
+                        || (!root_path.is_empty()
+                            // The connected root itself is not a delete
+                            // target — a marker at the remote root would
+                            // recursively remove the library.
+                            && !child.path.starts_with(&format!("{root_path}/")))
+                    {
+                        errors.push(format!("{spec}: outside the connected root"));
+                        continue;
+                    }
                     if let Err(err) = fs.remove(&child.path) {
                         errors.push(format!("{spec}: {err}"));
+                    } else {
+                        // Materialized copies outlive the remote session —
+                        // drop the local cache subtree with it. Same escape
+                        // guard as materialize: only plain segments join.
+                        let relative = relative_remote(root, &child);
+                        let safe = !relative.is_empty()
+                            // Same guard as materialize — `a\b` is one
+                            // Normal component here but two path segments
+                            // in the local cache.
+                            && !relative.contains('\\')
+                            && Path::new(&relative)
+                                .components()
+                                .all(|part| matches!(part, std::path::Component::Normal(_)));
+                        if safe {
+                            let cached = cache_dest(root, &relative);
+                            // materialize holds COPY for its whole
+                            // check/clear/copy/stamp — take it here too or
+                            // the copy can re-create and stamp what delete
+                            // removed.
+                            let _copy = copy_lock();
+                            let _ = std::fs::remove_dir_all(&cached);
+                            let _ = std::fs::remove_file(stamp_file(&cached));
+                        }
                     }
                 }
                 Err(err) => errors.push(format!("{spec}: {err}")),
@@ -1083,7 +1943,14 @@ pub(crate) fn delete_storage(root: &str, paths: &[String]) -> Result<Vec<String>
         }
         return Ok(errors);
     }
-    for path in paths {
+    for path in &paths {
+        // Local delete candidates get the same containment rule as remote:
+        // a recorded spec outside the opened root is stale state, not a
+        // delete target.
+        if !is_remote_location(path) && !local_under_root(root, path) {
+            errors.push(format!("{path}: outside the opened root"));
+            continue;
+        }
         if let Err(err) = trash_path(path) {
             errors.push(format!("{path}: {err}"));
         }
@@ -1092,8 +1959,48 @@ pub(crate) fn delete_storage(root: &str, paths: &[String]) -> Result<Vec<String>
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A recorded local path is inside the opened root only when every
+/// component is plain and the root path is a real prefix — `..` segments
+/// pass a string check but escape the library.
+fn local_under_root(root: &str, path: &str) -> bool {
+    let path = Path::new(path);
+    if !path
+        .components()
+        .all(|part| !matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let root = Path::new(root);
+    // Strictly inside — the opened root itself is never a delete target
+    // (a session marker at the library root would trash the library).
+    if path == root || !path.starts_with(root) {
+        return false;
+    }
+    // A spec routed through a symlinked ancestor inside the library resolves
+    // outside it at delete time - compare resolved paths when both exist.
+    if let (Ok(root), Ok(path)) = (fs::canonicalize(root), fs::canonicalize(path)) {
+        return path.starts_with(&root);
+    }
+    true
+}
+
 fn trash_path(path: &str) -> Result<(), String> {
-    trash::delete(path).map_err(|err| err.to_string())
+    match trash::delete(path) {
+        Ok(()) => Ok(()),
+        // There is no recycle bin for network shares — a UNC delete falls back
+        // to a permanent removal, the same as the remote drivers perform.
+        Err(err) if path.starts_with("\\\\") => {
+            let target = Path::new(path);
+            let meta = fs::symlink_metadata(target).map_err(|_| err.to_string())?;
+            let result = if meta.is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(target)
+            } else {
+                fs::remove_file(target)
+            };
+            result.map_err(|e| format!("{err}; permanent delete also failed: {e}"))
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1103,7 +2010,137 @@ fn trash_path(_path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_explicit_ftps_990_port_is_kept() {
+        // FTPS upgrades to TLS on 21 — a bare :990 must survive parsing instead
+        // of being stripped as the "default" and then connected on 21.
+        let remote = super::parse_remote(super::Scheme::Ftps, "archive.example:990/dose")
+            .expect("ftps with an explicit port parses");
+        assert_eq!(remote.port, Some(990));
+    }
+
+    #[test]
+    fn root_keys_match_as_prefixes() {
+        assert!(super::under_root("sftp://h/root/dir", "sftp://h/root/"));
+        assert!(super::under_root("sftp://h/root/", "sftp://h/root/"));
+        assert!(!super::under_root("sftp://h/rootless", "sftp://h/root/"));
+        assert!(super::under_root("a/b", "a/"));
+        assert!(!super::under_root("ab/c", "a/"));
+    }
+
+    #[test]
+    fn a_localhost_file_uri_is_not_a_share() {
+        let local = file_uri_path("localhost/C:/data");
+        assert_eq!(local, std::path::PathBuf::from("C:/data"));
+        let remote = file_uri_path("nas/share/dose");
+        assert!(remote.to_string_lossy().starts_with("\\"), "{remote:?}");
+    }
+
     use super::*;
+
+    #[test]
+    fn storage_paths_finds_a_nested_recorded_session_and_sibling_archive() {
+        // A session recorded under a subdirectory keeps its archive next to
+        // it — probing only the library root misses both.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-nested-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = root.join("group").join("sess");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("group").join("sess.zip"), b"zip").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        sessions().lock().unwrap().insert(
+            (root_str.clone(), "sess".to_string()),
+            nested.to_string_lossy().into_owned(),
+        );
+        let paths = session_storage_paths(&root_str, "sess").unwrap();
+        sessions()
+            .lock()
+            .unwrap()
+            .remove(&(root_str.clone(), "sess".to_string()));
+        assert_eq!(
+            paths.len(),
+            2,
+            "expected the dir and its sibling archive: {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p.ends_with("sess")));
+        assert!(paths.iter().any(|p| p.ends_with("sess.zip")));
+
+        // A stale recorded spec points nowhere — it is ignored, not deleted.
+        sessions().lock().unwrap().insert(
+            (root_str.clone(), "gone".to_string()),
+            root.join("missing").to_string_lossy().into_owned(),
+        );
+        let paths = session_storage_paths(&root_str, "gone").unwrap();
+        sessions()
+            .lock()
+            .unwrap()
+            .remove(&(root_str, "gone".to_string()));
+        assert!(paths.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_paths_finds_a_zip_whose_wrapped_id_differs_from_its_name() {
+        // a.zip wrapping b/ re-discovers as session b after b is trashed —
+        // trash must probe archives by inside identity too.
+        let root = std::env::temp_dir().join(format!("scan-kit-zipid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        discover::write_zip(&root.join("a.zip"), &[("b/input_map.csv", b"energy\n70\n")]).unwrap();
+        let paths = session_storage_paths(&root.to_string_lossy(), "b").unwrap();
+        assert!(
+            paths.iter().any(|p| p.ends_with("a.zip")),
+            "expected a.zip in {paths:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_name_matched_zip_wrapping_another_session_is_not_trashed() {
+        // sess.zip wrapping other/ belongs to session "other" — trashing
+        // "sess" must leave it alone.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-foreignzip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("sess")).unwrap();
+        fs::write(
+            root.join("sess").join("input_map.csv"),
+            b"energy
+70
+",
+        )
+        .unwrap();
+        discover::write_zip(
+            &root.join("sess.zip"),
+            &[(
+                "other/input_map.csv",
+                b"energy
+70
+",
+            )],
+        )
+        .unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let paths = session_storage_paths(&root_str, "sess").unwrap();
+        assert!(
+            paths.iter().all(|p| !p.ends_with("sess.zip")),
+            "foreign zip trashed: {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p.ends_with("sess")));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn urls_classify_and_drop_the_password() {
@@ -1161,5 +2198,410 @@ mod tests {
             Path::new("sftp://pyramid@192.168.101.206/var/log/ptc_ex").to_string_lossy(),
             "sftp://pyramid@192.168.101.206/var/log/ptc_ex"
         );
+    }
+
+    #[test]
+    fn the_canonical_url_reparses_to_the_same_path_and_user() {
+        // A decoded `?`/`%`/`#` in the path used to reparse as structure —
+        // the canonical must round-trip byte-identically.
+        let canonical = canonical_root("sftp://host.invalid/data%3Fsub/x%25y").unwrap();
+        let remote = match classify(&canonical).unwrap() {
+            Kind::Remote(remote) => remote,
+            Kind::Local(_) => panic!("sftp is remote"),
+        };
+        assert_eq!(remote.path, "/data?sub/x%y");
+        assert_eq!(remote.canonical, canonical);
+
+        let canonical = canonical_root("sftp://jos%C3%A9@host.invalid/lib").unwrap();
+        let remote = match classify(&canonical).unwrap() {
+            Kind::Remote(remote) => remote,
+            Kind::Local(_) => panic!("sftp is remote"),
+        };
+        assert_eq!(remote.username, "josé");
+        assert_eq!(remote.canonical, canonical);
+    }
+
+    #[test]
+    fn a_session_cache_path_stays_inside_the_library() {
+        let library = require_remote("sftp://u@h/a/b").unwrap();
+        let child = require_remote("sftp://u@h/a/b/c/d").unwrap();
+        assert_eq!(relative_remote(&library.canonical, &child), "c/d");
+        // `/a/bcd` shares the `/a/b` string prefix without being inside it.
+        let sibling = require_remote("sftp://u@h/a/bcd/x").unwrap();
+        assert_eq!(relative_remote(&library.canonical, &sibling), "a/bcd/x");
+        // A `..` segment is refused at parse so it can never reach the
+        // relative/cache paths to climb.
+        assert!(require_remote("sftp://u@h/a/b/../evil").is_err());
+        // `.` and `//` collapse to one canonical spelling.
+        let dotted = require_remote("sftp://u@h/a/./b//c").unwrap();
+        assert_eq!(relative_remote(&library.canonical, &dotted), "c");
+    }
+    #[test]
+    fn forgetting_a_library_drops_its_recorded_sessions() {
+        replace_sessions(
+            "a-test-lib",
+            &[("sess".to_owned(), "place".to_owned())],
+            true,
+        );
+        assert!(recorded("a-test-lib", "sess").is_some());
+        drop_sessions("a-test-lib");
+        assert!(recorded("a-test-lib", "sess").is_none());
+    }
+
+    #[test]
+    fn a_partial_scan_merges_instead_of_wiping_unseen_sessions() {
+        // A walk that aborted mid-listing must not make every unvisited
+        // session look deleted — the binding map merges, never replaces.
+        let lib = "partial-scan-lib";
+        replace_sessions(lib, &[("a".to_owned(), "p1".to_owned())], true);
+        replace_sessions(lib, &[("b".to_owned(), "p2".to_owned())], false);
+        assert!(recorded(lib, "a").is_some());
+        assert!(recorded(lib, "b").is_some());
+        // A complete scan still drops the rows it no longer sees.
+        replace_sessions(lib, &[("b".to_owned(), "p2".to_owned())], true);
+        assert!(recorded(lib, "a").is_none());
+        drop_sessions(lib);
+    }
+
+    #[test]
+    fn catalog_keys_resolve_through_their_own_library() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-cat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib_a = root.join("a");
+        let lib_b = root.join("b");
+        std::fs::create_dir_all(lib_a.join("s")).unwrap();
+        std::fs::create_dir_all(lib_b.join("s")).unwrap();
+        replace_catalog(&[
+            (
+                "s".to_owned(),
+                library_key(&lib_a),
+                lib_a.join("s").to_string_lossy().into_owned(),
+                "s".to_owned(),
+            ),
+            (
+                "s · p".to_owned(),
+                library_key(&lib_b),
+                lib_b.join("s").to_string_lossy().into_owned(),
+                "s".to_owned(),
+            ),
+        ]);
+        // Display keys are global: "s" names a's row and "s · p" names b's —
+        // either open library resolves both.
+        assert_eq!(catalog_directory(&lib_b, "s"), Some(lib_a.join("s")));
+        assert_eq!(catalog_directory(&lib_b, "s · p"), Some(lib_b.join("s")));
+        replace_catalog(&[]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_url_query_stays_off_the_canonical_but_reaches_the_wire() {
+        // A presigned-URL signature is a live credential — it must not land
+        // in the persisted canonical, prefs, or session storage paths.
+        let canonical = canonical_root("https://u:p@files.example/dose.zip?sig=abc&exp=9").unwrap();
+        assert_eq!(canonical, "https://u@files.example/dose.zip");
+        assert!(!canonical.contains("sig"));
+        // The wire form reattaches the query for the same spec — and for a
+        // session URL parked under the root — through the in-memory map.
+        let remote = match classify(&canonical).unwrap() {
+            Kind::Remote(remote) => remote,
+            Kind::Local(_) => panic!("https is remote"),
+        };
+        assert_eq!(
+            request_url(&remote),
+            "https://u@files.example/dose.zip?sig=abc&exp=9"
+        );
+        let child = match classify(&format!("{canonical}/nested")).unwrap() {
+            Kind::Remote(remote) => remote,
+            Kind::Local(_) => panic!("https is remote"),
+        };
+        assert_eq!(
+            request_url(&child),
+            "https://u@files.example/dose.zip/nested?sig=abc&exp=9"
+        );
+    }
+
+    #[test]
+    fn a_default_port_is_normalized_out_of_the_canonical() {
+        assert_eq!(
+            canonical_root("sftp://u@h.example:22/data").unwrap(),
+            "sftp://u@h.example/data"
+        );
+        assert_eq!(
+            canonical_root("https://files.example:443/dose.zip").unwrap(),
+            "https://files.example/dose.zip"
+        );
+        // A non-default port stays.
+        assert_eq!(
+            canonical_root("sftp://u@h.example:2222/data").unwrap(),
+            "sftp://u@h.example:2222/data"
+        );
+    }
+
+    #[test]
+    fn an_encoded_colon_stays_inside_the_username() {
+        let remote = match classify("sftp://u%3Ax:pw@h.example/data").unwrap() {
+            Kind::Remote(remote) => remote,
+            Kind::Local(_) => panic!("sftp is remote"),
+        };
+        assert_eq!(remote.username, "u:x");
+        assert_eq!(remote.password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn a_non_numeric_port_is_an_error_not_an_ipv6_host() {
+        assert_eq!(
+            split_host_port("host:2222").unwrap(),
+            ("host".to_owned(), Some(2222))
+        );
+        assert!(split_host_port("host:abc").is_err());
+        assert!(split_host_port("host:").is_err());
+        // A multi-colon authority is unbracketed IPv6 — not a port error.
+        assert_eq!(
+            split_host_port("fe80::1").unwrap(),
+            ("fe80::1".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn a_nested_remote_session_fingerprints_the_inner_marker() {
+        // Nested layout: the session's files live under {base}/sess/. The
+        // container dir stat (size 0) must not overwrite the marker's.
+        let url = format!(
+            "sftp://u@host.invalid/nest/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                ("sess/input_map.csv", b"energy\n70\n"),
+                ("sess/termination_summary.txt", b"Configuration name: x\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        let (mtime, size) = remote_fingerprint(&canonical, "sess").unwrap();
+        assert_eq!(mtime, 1_000_000_000);
+        assert_eq!(size, "Configuration name: x\n".len() as i64);
+
+        let remote = require_remote(&canonical).unwrap();
+        let stamp = remote_stamp(&remote).unwrap();
+        assert_eq!(
+            stamp,
+            format!("1000000000\n{}", "Configuration name: x\n".len())
+        );
+    }
+
+    #[test]
+    fn flat_and_nested_markers_stamp_the_same_one_they_fingerprint() {
+        // Both markers present: fingerprint and stamp must pick the same one
+        // (nested first, like the remote probe order) or every scan re-copies.
+        let url = format!(
+            "sftp://u@host.invalid/both/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                ("input_map.csv", b"energy\n70\n"),
+                ("termination_summary.txt", b"flat\n"),
+                ("sess/input_map.csv", b"energy\n70\n"),
+                ("sess/termination_summary.txt", b"nested-marker\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        let (mtime, size) = remote_fingerprint(&canonical, "sess").unwrap();
+        assert_eq!((mtime, size), (1_000_000_000, 14)); // "nested-marker\n"
+        let remote = require_remote(&canonical).unwrap();
+        assert_eq!(remote_stamp(&remote).unwrap(), "1000000000\n14");
+    }
+
+    #[test]
+    fn the_nested_marker_makes_the_nested_tree_the_read_authority() {
+        // Both layouts present: the read must serve the nested file, and a
+        // file missing from the nested tree must not fall through to the
+        // stale flat copy — session_directory resolves it away locally too.
+        let url = format!(
+            "sftp://u@host.invalid/readnest/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                (
+                    "input_map.csv",
+                    b"energy
+70
+",
+                ),
+                (
+                    "termination_summary.txt",
+                    b"flat
+",
+                ),
+                (
+                    "spot_data.csv",
+                    b"flat-only
+",
+                ),
+                (
+                    "sess/input_map.csv",
+                    b"energy
+70
+",
+                ),
+                (
+                    "sess/termination_summary.txt",
+                    b"nested
+",
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            read_remote_session_file(&canonical, "sess", "termination_summary.txt")
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            Some(
+                "nested
+"
+                .to_owned()
+            )
+        );
+        // Present only in the flat tree — the nested marker wins, so None.
+        assert!(read_remote_session_file(&canonical, "sess", "spot_data.csv").is_none());
+
+        // No nested marker: the flat file is what the reader serves.
+        let url = format!(
+            "sftp://u@host.invalid/readflat/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                (
+                    "input_map.csv",
+                    b"energy
+70
+",
+                ),
+                (
+                    "termination_summary.txt",
+                    b"flat
+",
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            read_remote_session_file(&canonical, "sess", "termination_summary.txt")
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            Some(
+                "flat
+"
+                .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn the_cache_leaf_keeps_the_archive_suffix_after_the_hash() {
+        // archive_members keys zip-vs-tar and read_tar keys the decoder off
+        // the filename suffix — run.zip@hash would read as an uncompressed tar.
+        let zip = super::cache_dest("https://h/lib", "nested/run.zip");
+        let tgz = super::cache_dest("https://h/lib", "nested/run.tar.gz");
+        let dir = super::cache_dest("https://h/lib", "nested/run");
+        let zip_leaf = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let tgz_leaf = tgz.file_name().unwrap().to_string_lossy().into_owned();
+        let dir_leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            zip_leaf.starts_with("run@") && zip_leaf.ends_with(".zip"),
+            "{zip_leaf}"
+        );
+        assert!(
+            tgz_leaf.starts_with("run@") && tgz_leaf.ends_with(".tar.gz"),
+            "{tgz_leaf}"
+        );
+        assert!(
+            !dir_leaf.ends_with(".zip") && dir_leaf.starts_with("run@"),
+            "{dir_leaf}"
+        );
+        // The suffix must be exactly what the archive readers match, and the
+        // hash must differ per relative path so case-only-distinct remotes
+        // never share a dest.
+        assert!(zip_leaf.ends_with(".zip") && zip_leaf.len() == "run@".len() + 8 + ".zip".len());
+        assert_eq!(
+            super::discover::archive_kind(&zip_leaf).map(|(_, kind)| kind),
+            Some("zip")
+        );
+        assert_eq!(
+            super::discover::archive_kind(&tgz_leaf).map(|(_, kind)| kind),
+            Some("tar")
+        );
+    }
+
+    #[test]
+    fn a_password_matches_the_longest_remote_prefix() {
+        // Passwords are keyed by remote spec; a session nested under a
+        // stored root must pick the deepest matching key, not a sibling.
+        let tag = format!("h{}", std::process::id());
+        // Stored last, so the host slot holds "root-pw" — a naive host-key
+        // lookup would hand it to /a/sess1; the longest prefix must win.
+        remember_password(&format!("sftp://u@{tag}/a"), "a-pw");
+        remember_password(&format!("sftp://u@{tag}"), "root-pw");
+        let nested = require_remote(&format!("sftp://u@{tag}/a/sess1")).unwrap();
+        assert_eq!(password_of(&nested), "a-pw");
+        let sibling = require_remote(&format!("sftp://u@{tag}/b/sess1")).unwrap();
+        assert_eq!(password_of(&sibling), "root-pw");
+    }
+
+    #[test]
+    fn a_bare_file_authority_is_a_share_not_a_cwd_relative_dir() {
+        // file://nas must not become a relative `nas` under the cwd.
+        let path = file_uri_path("nas");
+        assert!(path.to_string_lossy().starts_with("\\\\"), "{path:?}");
+    }
+
+    #[test]
+    fn a_drive_letter_scheme_keeps_its_root() {
+        // `C://data` without the slash is drive-relative `C:data` — resolved
+        // against the cwd, not C:\.
+        let super::Kind::Local(path) = super::classify("C://data").unwrap() else {
+            panic!("C:// must classify as a local path");
+        };
+        assert_eq!(path, std::path::PathBuf::from("C:/data"));
+    }
+
+    #[test]
+    fn a_recorded_path_outside_the_root_is_not_a_delete_candidate() {
+        // starts_with alone accepts `..` components — the traversal check
+        // must reject them before the prefix test.
+        assert!(local_under_root("C:/lib", "C:/lib/sess"));
+        assert!(!local_under_root("C:/lib", "C:/lib/../victim"));
+        assert!(!local_under_root("C:/lib", "C:/other/sess"));
     }
 }

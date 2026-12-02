@@ -287,12 +287,23 @@ pub fn read_mhd(path: &Path) -> Result<([usize; 3], Vec<f64>), String> {
     if dims.len() != 3 {
         return Err(format!("{path:?}: DimSize {dims:?}"));
     }
+    if head.get("ElementByteOrderMSB").is_some_and(|v| v == "True") {
+        return Err(format!("{path:?}: ElementByteOrderMSB unsupported"));
+    }
+    match head.get("CompressedData").map(String::as_str) {
+        Some("False") | None => {}
+        other => return Err(format!("{path:?}: CompressedData {other:?}")),
+    }
+    match head.get("HeaderSize").map(String::as_str) {
+        None | Some("0") => {}
+        other => return Err(format!("{path:?}: HeaderSize {other:?}")),
+    }
     let raw_path = path
         .parent()
         .unwrap_or(path)
         .join(head.get("ElementDataFile").ok_or("ElementDataFile")?);
     let raw = fs::read(&raw_path).map_err(|err| format!("{raw_path:?}: {err}"))?;
-    let data = match head.get("ElementType").map(String::as_str) {
+    let data: Vec<f64> = match head.get("ElementType").map(String::as_str) {
         Some("MET_FLOAT") => raw
             .as_chunks::<4>()
             .0
@@ -307,6 +318,16 @@ pub fn read_mhd(path: &Path) -> Result<([usize; 3], Vec<f64>), String> {
             .collect(),
         other => return Err(format!("{path:?}: ElementType {other:?}")),
     };
+    let cells = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("{path:?}: DimSize overflow"))?;
+    if data.len() < cells {
+        return Err(format!(
+            "{raw_path:?}: truncated — {cells} voxels expected, {} present",
+            data.len()
+        ));
+    }
     Ok(([dims[0], dims[1], dims[2]], data))
 }
 
@@ -372,11 +393,21 @@ pub fn run_mcsquare(
     if !done.status.success() || !dose_path.is_file() {
         let stdout = String::from_utf8_lossy(&done.stdout);
         let stderr = String::from_utf8_lossy(&done.stderr);
+        // Byte-slicing a String mid-char panics — tail on char boundaries.
+        let tail = |text: &str| -> String {
+            text.chars()
+                .rev()
+                .take(2000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
         return Err(format!(
             "MCsquare failed on {}:\n{}\n{}",
             case.name,
-            &stdout[stdout.len().saturating_sub(2000)..],
-            &stderr[stderr.len().saturating_sub(2000)..]
+            tail(&stdout),
+            tail(&stderr)
         ));
     }
     let lat = case.lateral;

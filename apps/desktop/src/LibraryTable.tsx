@@ -83,9 +83,9 @@ export type LibraryRow = {
   config: string;
 };
 
-export type NoteEdit = { sessionId: string; before: string; after: string };
+export type NoteEdit = { sessionId: string; library: string; before: string; after: string };
 
-export type SessionMenu = { sessionId: string; x: number; y: number; rowIds: string[] };
+export type SessionMenu = { sessionId: string; library: string; x: number; y: number; rowIds: string[] };
 
 function paintedColor(
   className: string,
@@ -131,6 +131,8 @@ function sortValue(row: LibraryRow, key: SortKey): string | number | null {
   }
 }
 
+const textCollator = new Intl.Collator();
+
 export function compareRows(left: LibraryRow, right: LibraryRow, sort: Sort): number {
   const a = sortValue(left, sort.key);
   const b = sortValue(right, sort.key);
@@ -144,7 +146,9 @@ export function compareRows(left: LibraryRow, right: LibraryRow, sort: Sort): nu
     return -1;
   }
   const order =
-    typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b));
+    typeof a === "number" && typeof b === "number"
+      ? a - b
+      : textCollator.compare(String(a), String(b));
   return sort.direction === "asc" ? order : -order;
 }
 
@@ -191,6 +195,7 @@ export function LibraryTable({
   onHeaderCheck,
   onCommitNote,
   onOpenMenu,
+  pendingNotes,
 }: {
   rows: LibraryRow[];
   order: number[];
@@ -207,10 +212,13 @@ export function LibraryTable({
   onSort: (key: SortKey) => void;
   onRowCheck: (sessionId: string, checked: boolean) => void;
   onHeaderCheck: () => void;
-  onCommitNote: (edit: NoteEdit) => void;
+  onCommitNote: (edit: NoteEdit) => Promise<boolean>;
   onOpenMenu: (menu: SessionMenu) => void;
+  // Shared with the undo/redo writes in App — a note write from any path
+  // stays pending until rows reflect it.
+  pendingNotes: { current: Map<string, string> };
 }) {
-  const lastRowToggle = useRef<{ row: number; at: number } | null>(null);
+  const lastRowToggle = useRef<{ row: string; at: number } | null>(null);
   const baseColumns = useMemo(() => libraryColumns(sort), [sort]);
   const { columns, onColumnResize } = useResizableColumns(baseColumns);
   const changeSelection = useCallback(
@@ -219,11 +227,72 @@ export function LibraryTable({
     },
     [columns.length, onGridSelectionChange],
   );
+  // Count only visible rows — a selection holding ids outside this list
+  // must not paint the header fully checked.
+  const selectedVisible = useMemo(() => {
+    if (selectedIds.length === 0) {
+      return 0;
+    }
+    const chosen = new Set(selectedIds);
+    let count = 0;
+    for (const row of rows) {
+      if (chosen.has(row.session_id)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [rows, selectedIds]);
   const { checked: headerChecked, indeterminate: headerMixed } = headerCheck(
     rows.length,
-    selectedIds.length,
+    selectedVisible,
   );
 
+  const noteEdit = useRef<{ cell: Item; id: string; note: string; library: string } | null>(null);
+  // A committed note stays "after" until rows catch up with the write —
+  // a second edit opened in that window must not capture the stale cell
+  // as `before` (it would prefill the old text and corrupt the undo chain).
+  // session_id is not unique across locations — the pending map keys on
+    // the same composite noteEdit captures.
+  const noteKey = (library: string, id: string) => `${library}\0${id}`;
+  const onCellActivated = useCallback(
+    (cell: Item) => {
+      const [col, rowIndex] = cell;
+      const source = order[rowIndex];
+      const row = source == null ? undefined : rows[source];
+      // rows caught up after a commit — drop entries the catalog reflects.
+      for (const [key, note] of pendingNotes.current) {
+        const at = key.indexOf("\0");
+        const current = rows.find(
+          (entry) =>
+            entry.session_id === key.slice(at + 1) &&
+            (entry.library ?? folder ?? "") === key.slice(0, at),
+        );
+        // Only a row that reflects the write clears the entry — an absent
+        // row is not proof the write landed, and dropping the entry here
+        // reopens the stale-before hole the map exists to close.
+        if (current != null && current.note === note) {
+          pendingNotes.current.delete(key);
+        }
+      }
+      // Capture the session and its note when the editor opens — an
+      // in-flight catalog refresh can move a different session into this
+      // row before commit, and undo restores `before` verbatim.
+      const pending =
+        row == null
+          ? undefined
+          : pendingNotes.current.get(noteKey(row.library ?? folder ?? "", row.session_id));
+      noteEdit.current =
+        clickEditsNote(col) && row != null
+          ? {
+              cell,
+              id: row.session_id,
+              note: pending ?? row.note,
+              library: row.library ?? folder ?? "",
+            }
+          : null;
+    },
+    [folder, order, pendingNotes, rows],
+  );
   const onCellEdited = useCallback(
     (cell: Item, newValue: EditableGridCell) => {
       const [col, rowIndex] = cell;
@@ -232,11 +301,48 @@ export function LibraryTable({
       if (row == null || folder == null) {
         return;
       }
-      if (clickEditsNote(col) && newValue.kind === GridCellKind.Text && newValue.data !== row.note) {
-        onCommitNote({ sessionId: row.session_id, before: row.note, after: newValue.data });
+      if (col === 0 && newValue.kind === GridCellKind.Boolean) {
+        // Keyboard toggling lands here — clicks are handled by onCellClicked.
+        onRowCheck(row.session_id, newValue.data === true);
+        return;
+      }
+      // The activation capture only covers the cell that was activated —
+      // a bulk paste fires per target cell without activating each, so a
+      // mismatched cell must fall back to its own row, not the capture.
+      const edit =
+        noteEdit.current?.cell[0] === col && noteEdit.current.cell[1] === rowIndex
+          ? noteEdit.current
+          : null;
+      // A bulk paste skips activation — without the pending lookup a paste
+      // landing mid-write captures the stale row text as `before`, and undo
+      // reverts past the in-flight edit.
+      const before =
+        edit?.note ??
+        pendingNotes.current.get(noteKey(row.library ?? folder ?? "", row.session_id)) ??
+        row.note;
+      if (clickEditsNote(col) && newValue.kind === GridCellKind.Text && newValue.data !== before) {
+        const key = noteKey(
+          edit?.library ?? row.library ?? folder ?? "",
+          edit?.id ?? row.session_id,
+        );
+        pendingNotes.current.set(key, newValue.data);
+        // A rejected write must not poison the entry — an identical retry
+        // would compare against a note that never persisted.
+        void onCommitNote({
+          sessionId: edit?.id ?? row.session_id,
+          library: edit?.library ?? row.library ?? folder ?? "",
+          before,
+          after: newValue.data,
+        }).then((ok) => {
+          // Only clear the marker this commit left — a newer pending
+          // write to the same cell must survive a stale rejection.
+          if (ok === false && pendingNotes.current.get(key) === newValue.data) {
+            pendingNotes.current.delete(key);
+          }
+        });
       }
     },
-    [folder, onCommitNote, order, rows],
+    [folder, onCommitNote, onRowCheck, order, pendingNotes, rows],
   );
 
   const getCellContent = useCallback(
@@ -254,7 +360,7 @@ export function LibraryTable({
           data: checked,
           allowOverlay: false,
           readonly: true,
-          copyData: checked ? "true" : "false",
+          copyData: "",
           cursor: "pointer",
         };
       }
@@ -331,6 +437,7 @@ export function LibraryTable({
       getCellContent={getCellContent}
       drawCell={drawGridCell}
       drawHeader={drawGridHeader}
+      onCellActivated={onCellActivated}
       onCellEdited={onCellEdited}
       onCellClicked={([col, rowIndex], event) => {
         const source = order[rowIndex];
@@ -339,14 +446,22 @@ export function LibraryTable({
           return;
         }
         const recent = lastRowToggle.current;
+        // A re-sorted table reuses the index for a different row — key on the
+        // session id so a different session's double-click is not eaten.
         const justToggled =
-          recent != null && recent.row === rowIndex && performance.now() - recent.at < 500;
+          recent != null &&
+          recent.row === row.session_id &&
+          performance.now() - recent.at < 500;
         if (event.isDoubleClick) {
           event.preventDefault();
         }
         if (shouldToggleRow(col, event.isDoubleClick === true, justToggled)) {
-          lastRowToggle.current = { row: rowIndex, at: performance.now() };
+          lastRowToggle.current = { row: row.session_id, at: performance.now() };
           onRowCheck(row.session_id, !selectedIds.includes(row.session_id));
+        } else if (event.isDoubleClick !== true) {
+          // A non-toggling click provably opens a new gesture — the next
+          // dblclick tail must not be deduped against the stale record.
+          lastRowToggle.current = null;
         }
       }}
       onCellContextMenu={([, rowIndex], event) => {
@@ -362,6 +477,7 @@ export function LibraryTable({
         }
         onOpenMenu({
           sessionId: row.session_id,
+          library: row.library ?? folder ?? "",
           x: point.x,
           y: point.y,
           rowIds: selectedSessionIds(displayIds, gridSelection, rowIndex),

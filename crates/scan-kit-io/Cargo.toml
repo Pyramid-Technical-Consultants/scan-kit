@@ -7,6 +7,9 @@ publish.workspace = true
 authors.workspace = true
 description = "Scan Kit session discovery, sqlite store, and columnar loads"
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
@@ -14,33 +17,35 @@ workspace = true
 scan-kit-core = { workspace = true }
 scan-kit-dicom = { workspace = true }
 serde_json = { workspace = true }
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 tar = "0.4"
 flate2 = "1"
-bzip2 = "0.5"
+bzip2 = "0.6"
 xz2 = { version = "0.1", features = ["static"] }
 csv = "1"
-md-5 = "0.10"
-similar = "2.7"
+md-5 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rmpv = "1"
-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
-sha2 = "0.10"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+sha2 = "0.11"
 krilla = "0.8.2"
 fontdue = "0.9"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-suppaftp = { version = "10.0.2", default-features = false, features = ["rustls-ring"] }
-ureq = { version = "2", default-features = false, features = ["native-tls"] }
-native-tls = "0.2"
+suppaftp = { version = "13.0.0", default-features = false, features = ["rustls-ring"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 rustls-native-certs = "0.8"
-trash = "5.2.9"
+trash = "5.4.0"
 
 # Windows libssh2 uses WinCNG. Unix builds OpenSSL from source; that needs Perl.
 [target.'cfg(all(not(target_arch = "wasm32"), windows))'.dependencies]
-ssh2 = "0.9.6"
+ssh2 = "0.9.7"
 
 [target.'cfg(all(not(target_arch = "wasm32"), unix))'.dependencies]
-ssh2 = { version = "0.9.6", features = ["vendored-openssl"] }
+# Feature unification only: vendored OpenSSL for ureq. The code does not call this crate.
 native-tls = { version = "0.2", features = ["vendored"] }
+ssh2 = { version = "0.9.7", features = ["vendored-openssl"] }
+
+[package.metadata.cargo-machete]
+ignored = ["native-tls", "md-5"]

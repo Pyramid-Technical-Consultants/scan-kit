@@ -20,8 +20,14 @@ export function Splitter({
 }) {
   const origin = useRef(0);
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // Only a primary left-button press starts a drag — a right-click would
+    // resize (and capture), and a second pointer would clobber origin.
+    if (event.button !== 0 || !event.isPrimary) {
+      return;
+    }
     event.preventDefault();
     const handle = event.currentTarget;
+    handle.focus();
     handle.setPointerCapture(event.pointerId);
     origin.current = orientation === "vertical" ? event.clientX : event.clientY;
     onStart();
@@ -33,10 +39,14 @@ export function Splitter({
       handle.removeEventListener("pointermove", onPointerMove);
       handle.removeEventListener("pointerup", onUp);
       handle.removeEventListener("pointercancel", onUp);
+      handle.removeEventListener("lostpointercapture", onUp);
     };
     handle.addEventListener("pointermove", onPointerMove);
     handle.addEventListener("pointerup", onUp);
     handle.addEventListener("pointercancel", onUp);
+    // An implicit capture release (re-parented node, second gesture source)
+    // skips pointerup — the armed move handler must still come down.
+    handle.addEventListener("lostpointercapture", onUp);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step =

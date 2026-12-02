@@ -44,7 +44,14 @@ pub(super) fn prepare(
     let mut residual = Vec::with_capacity(pencils.len());
     let mut kept = Vec::with_capacity(pencils.len());
     for pencil in pencils {
-        if !pencil.energy.is_finite() || !pencil.amount.is_finite() || pencil.amount == 0.0 {
+        if !pencil.energy.is_finite()
+            || !pencil.amount.is_finite()
+            || pencil.amount == 0.0
+            || !pencil.x.is_finite()
+            || !pencil.y.is_finite()
+            || !pencil.sx.is_finite()
+            || !pencil.sy.is_finite()
+        {
             residual.push(0.0);
             kept.push(0.0);
             continue;
@@ -59,13 +66,30 @@ pub(super) fn prepare(
         if energy <= 1.0 || factor <= 0.0 {
             continue;
         }
-        let protons = match quantity {
-            Quantity::Protons => f64::from(pencil.amount),
-            Quantity::Dose | Quantity::Mu => {
-                protons_from_mu(f64::from(pencil.amount), f64::from(energy), gap_mm, k_mu)
+        // amount is always a MU/charge reading — the Protons map needs the
+        // energy-dependent proton count like Dose does, not the raw MU.
+        // The monitor chamber sits upstream of the entrance absorber, so the
+        // charge conversion runs at the INCIDENT energy; `factor` is what
+        // accounts for primaries lost in the absorber (as the MC slab path
+        // does by passing the incident energy to transport).
+        let protons = protons_from_mu(
+            f64::from(pencil.amount),
+            f64::from(pencil.energy),
+            gap_mm,
+            k_mu,
+        ) * f64::from(factor);
+        // The Mu deposit weights by amount*factor — the charge conversion is
+        // not part of it, so a zero/negative k_mu must not zero the map.
+        // For the other quantities protons <= 0 (negative k_mu) would deposit
+        // a uniformly negative map; skipping is the same answer as zero.
+        if quantity == Quantity::Mu {
+            // The proton check skipped non-finite factors too — the MU weight
+            // is amount*factor, so gate on that directly.
+            let mu = f64::from(pencil.amount) * f64::from(factor);
+            if !mu.is_finite() || mu <= 0.0 {
+                continue;
             }
-        } * f64::from(factor);
-        if !protons.is_finite() || protons == 0.0 {
+        } else if !protons.is_finite() || protons <= 0.0 {
             continue;
         }
         let row = layer_of(&kernel, energy);
@@ -89,6 +113,11 @@ pub(super) fn prepare(
                 end,
             )
         };
+        // The f64 checks pass but a large-but-legal amount can still
+        // overflow the f32 store — depositing inf across the box.
+        if !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
         out.push(Prepared {
             x: pencil.x,
             y: pencil.y,
@@ -109,6 +138,11 @@ pub(super) fn dose_grid(
     voxel: f32,
     z_floor: Option<f32>,
 ) -> ([f32; 3], [usize; 3]) {
+    if !voxel.is_finite() {
+        // clamp() passes NaN through — a NaN voxel would fabricate a NaN
+        // origin under a [1,1,1] shape.
+        return ([0.0, 0.0, 0.0], [0, 0, 0]);
+    }
     let v = voxel.clamp(0.25, 10.0);
     if spots.is_empty() {
         return ([0.0, 0.0, 0.0], [1, 1, 1]);
@@ -116,6 +150,14 @@ pub(super) fn dose_grid(
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for spot in spots {
+        if ![
+            spot.x, spot.y, spot.z0, spot.z1, spot.sx, spot.sy, spot.grow,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+        {
+            continue;
+        }
         let reach_x = SIGMA_CUT as f32 * hypot(spot.sx, spot.grow);
         let reach_y = SIGMA_CUT as f32 * hypot(spot.sy, spot.grow);
         lo[0] = lo[0].min(spot.x - reach_x);
@@ -125,6 +167,12 @@ pub(super) fn dose_grid(
         lo[2] = lo[2].min(spot.z0);
         hi[2] = hi[2].max(spot.z1);
     }
+    // Every spot skipped as non-finite leaves lo/hi at the sentinels —
+    // floor(MAX) / ceil(MIN) would emit an inf origin instead of an
+    // empty grid like the no-spots case above.
+    if lo[0] == f32::MAX {
+        return ([0.0, 0.0, 0.0], [1, 1, 1]);
+    }
     let mut lo_i = [
         (lo[0] / v).floor(),
         (lo[1] / v).floor(),
@@ -132,17 +180,33 @@ pub(super) fn dose_grid(
     ];
     let mut hi_i = [(hi[0] / v).ceil(), (hi[1] / v).ceil(), (hi[2] / v).ceil()];
     if let Some(floor) = z_floor {
-        lo_i[2] = lo_i[2].max((floor / v).ceil());
+        // floor() like the x/y extents — ceil() can shave the last voxel
+        // off an explicitly requested slab depth.
+        lo_i[2] = lo_i[2].max((floor / v).floor());
         hi_i[2] = hi_i[2].max(lo_i[2] + 1.0);
+    }
+    // A finite-but-extreme coordinate still floors/ceils to +/-inf - bail
+    // to the empty grid instead of emitting a non-finite origin.
+    if !lo_i.iter().all(|v| v.is_finite()) || !hi_i.iter().all(|v| v.is_finite()) {
+        return ([0.0, 0.0, 0.0], [1, 1, 1]);
     }
     let mut shape = [1usize; 3];
     for i in 0..3 {
         shape[i] = (hi_i[i] - lo_i[i]).round().max(1.0) as usize;
         if shape[i] > MAX_CELLS {
-            let mid = 0.5 * (lo_i[i] + hi_i[i]);
-            lo_i[i] = (mid - MAX_CELLS as f32 / 2.0).floor();
+            // ponytail: a span wider than MAX_CELLS recenters on the
+            // midpoint and drops out-of-window dose rather than coarsening
+            // the voxel — the GPU texture budget fixes the side.
+            // f64: same-sign f32 extremes overflow a plain (lo + hi) / 2.
+            let mid = (lo_i[i] as f64 + hi_i[i] as f64) * 0.5;
+            lo_i[i] = (mid - MAX_CELLS as f64 / 2.0).floor() as f32;
             shape[i] = MAX_CELLS;
         }
+    }
+    // Recentering an extreme span can still leave a non-finite lo corner -
+    // an inf origin would poison every index_of/sample_mm.
+    if !lo_i.iter().all(|v| v.is_finite()) {
+        return ([0.0, 0.0, 0.0], [1, 1, 1]);
     }
     ([lo_i[0] * v, lo_i[1] * v, lo_i[2] * v], shape)
 }
@@ -234,7 +298,12 @@ pub fn dose_frame(
         None
     };
     let (origin, shape) = dose_grid(&spots, voxel_mm, floor);
-    let voxel = voxel_mm.clamp(0.25, 10.0);
+    // clamp() passes NaN through — mirror dose_grid's finite guard.
+    let voxel = if voxel_mm.is_finite() {
+        voxel_mm.clamp(0.25, 10.0)
+    } else {
+        2.0
+    };
     let focus = focus_index(&kernel, &spots, origin, shape, voxel, dose_mode);
     let visits = visit_count(&spots, origin, shape, voxel, dose_mode);
     DoseFrame {
@@ -273,10 +342,45 @@ pub fn analytic_on(
     );
     let floor = (phantom_mm > 0.0).then_some(-phantom_mm);
     let (origin, shape, v) = if let Some((origin, shape, voxel)) = grid {
-        (origin, shape, voxel.clamp(0.25, 10.0))
+        // A caller grid follows the same volume budget dose_grid's window can
+        // reach — an unrepresentable or oversized product becomes an empty
+        // volume rather than an allocation failure.
+        let cells = shape
+            .iter()
+            .try_fold(1usize, |acc, side| acc.checked_mul(*side));
+        let shape = if cells.is_some_and(|cells| cells <= MAX_CELLS.pow(3)) {
+            shape
+        } else {
+            [0, 0, 0]
+        };
+        // Same NaN rule as dose_grid: clamp() passes NaN through, and an
+        // unrepresentable origin maps every query through index 0.
+        (
+            if origin.iter().all(|v| v.is_finite()) {
+                origin
+            } else {
+                [0.0; 3]
+            },
+            shape,
+            if voxel.is_finite() {
+                voxel.clamp(0.25, 10.0)
+            } else {
+                2.0
+            },
+        )
     } else {
         let (origin, shape) = dose_grid(&spots, voxel_mm, floor);
-        (origin, shape, voxel_mm.clamp(0.25, 10.0))
+        // dose_grid returns an empty shape for NaN, but clamp() would still
+        // pass it into Volume.spacing.
+        (
+            origin,
+            shape,
+            if voxel_mm.is_finite() {
+                voxel_mm.clamp(0.25, 10.0)
+            } else {
+                2.0
+            },
+        )
     };
     let [nx, ny, nz] = shape;
     let dose_mode = quantity == Quantity::Dose;
@@ -297,10 +401,15 @@ pub fn analytic_on(
             shape,
             v,
             dose_mode,
-            (quantity == Quantity::Dose).then_some(1.0 / (v * v * v)),
+            // Every quantity is a density per voxel — MU/mm³ and protons/mm³
+            // need the same 1/v³ as dose or the map reads v³ too high at
+            // coarsened preview voxels.
+            Some(1.0 / (v * v * v)),
         )
     };
-    if quantity == Quantity::Dose && planes.is_some() {
+    if planes.is_some() {
+        // Same density scale as the lattice path — all three quantities
+        // are per-voxel densities.
         let scale = 1.0 / (v * v * v);
         for value in &mut values {
             *value *= scale;
@@ -309,7 +418,7 @@ pub fn analytic_on(
     Volume {
         origin,
         shape,
-        voxel: v,
+        spacing: [v; 3],
         values,
     }
 }
@@ -324,7 +433,10 @@ fn deposit_lattice(
     scale: Option<f32>,
 ) -> Vec<f32> {
     let [nx, ny, nz] = shape;
-    let mut values = vec![0.0f32; nx.saturating_mul(ny).saturating_mul(nz)];
+    let Some(cells) = nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) else {
+        return Vec::new();
+    };
+    let mut values = vec![0.0f32; cells];
     if nx == 0 || ny == 0 || nz == 0 {
         return values;
     }
@@ -503,8 +615,8 @@ fn enroll(
 ) -> usize {
     if let Some(&id) = map.get(&key) {
         let shift = voxel_shift(center, groups[id].center, voxel);
-        let rel0 = i0 as isize - shift;
-        let rel1 = i1 as isize - shift;
+        let rel0 = (i0 as isize).saturating_sub(shift);
+        let rel1 = (i1 as isize).saturating_sub(shift);
         let group = &mut groups[id];
         group.rel0 = group.rel0.min(rel0);
         group.rel1 = group.rel1.max(rel1);
@@ -671,7 +783,7 @@ fn write_group_rows(
         if let Some(slot) = fz.as_deref_mut() {
             slot[index] = mass;
         }
-        if mass == 0.0 {
+        if mass <= 0.0 {
             continue;
         }
         fill_normal(
@@ -745,7 +857,7 @@ fn paint_band(
                 continue;
             }
             let fz = x_fz[column.x_group];
-            if fz == 0.0 || column.ix0 >= column.ix1 {
+            if fz <= 0.0 || column.ix0 >= column.ix1 {
                 continue;
             }
             let acc = &mut col_y[c * ny..(c + 1) * ny];
@@ -1036,7 +1148,7 @@ pub(super) fn axis_index(coord: f32, origin: f32, voxel: f32, n: usize) -> usize
         return 0;
     }
     let i = ((coord - origin) / voxel).floor() as i32;
-    i.clamp(0, n as i32 - 1) as usize
+    i.clamp(0, i32::try_from(n - 1).unwrap_or(i32::MAX)) as usize
 }
 
 pub(super) fn depth_lateral(
@@ -1140,7 +1252,7 @@ fn fill_normal_edges(center: f32, sigma: f32, origin: f32, i0: isize, voxel: f32
     for (i, slot) in out.iter_mut().enumerate() {
         let edge = i0 + i as isize + 1;
         let next = erf_as((origin + edge as f64 * step - center) / sig);
-        *slot = (0.5 * (next - prev)) as f32;
+        *slot = (0.5 * (next - prev)).max(0.0) as f32;
         prev = next;
     }
 }
@@ -1155,6 +1267,12 @@ pub(super) fn accumulate_planes(
     dose_mode: bool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let [nx, ny, nz] = shape;
+    // The three plane buffers are pair products of a shape the caller picks —
+    // overflow becomes empty planes, not an allocation failure.
+    let products = (nx.checked_mul(ny), nx.checked_mul(nz), ny.checked_mul(nz));
+    let (Some(ax), Some(co), Some(sa)) = products else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -1167,9 +1285,9 @@ pub(super) fn accumulate_planes(
     let size = spots.len().div_ceil(parts);
     let chunks: Vec<_> = spots.chunks(size.max(1)).collect();
     if chunks.len() <= 1 {
-        let mut axial = vec![0.0; nx * ny];
-        let mut coronal = vec![0.0; nx * nz];
-        let mut sagittal = vec![0.0; ny * nz];
+        let mut axial = vec![0.0; ax];
+        let mut coronal = vec![0.0; co];
+        let mut sagittal = vec![0.0; sa];
         paint_planes(
             kernel,
             spots,
@@ -1188,9 +1306,9 @@ pub(super) fn accumulate_planes(
         let mut joins = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             joins.push(scope.spawn(move || {
-                let mut axial = vec![0.0; nx * ny];
-                let mut coronal = vec![0.0; nx * nz];
-                let mut sagittal = vec![0.0; ny * nz];
+                let mut axial = vec![0.0; ax];
+                let mut coronal = vec![0.0; co];
+                let mut sagittal = vec![0.0; sa];
                 paint_planes(
                     kernel,
                     chunk,
@@ -1256,7 +1374,7 @@ pub(super) fn paint_planes(
             }
             let z_lo = origin[2] + iz as f32 * voxel;
             let (mass, sx, sy) = depth_lateral(kernel, spot, z_lo, voxel, dose_mode);
-            if mass == 0.0 {
+            if mass <= 0.0 {
                 continue;
             }
             if on_z || hit_y {
@@ -1306,8 +1424,22 @@ pub(super) fn scatter_planes(
     sagittal: &[f32],
 ) -> Vec<f32> {
     let [nx, ny, nz] = shape;
-    let [fx, fy, fz] = focus;
-    let mut values = vec![0.0f32; nx * ny * nz];
+    // Callers clamp focus to the shape — clamp again here rather than
+    // trusting the pub(super) signature to keep the panic unreachable.
+    let [fx, fy, fz] = [
+        focus[0].min(nx.saturating_sub(1)),
+        focus[1].min(ny.saturating_sub(1)),
+        focus[2].min(nz.saturating_sub(1)),
+    ];
+    let Some(len) = nx
+        .checked_mul(ny)
+        .and_then(|n| n.checked_mul(nz))
+        .filter(|&n| n > 0)
+    else {
+        // A zero axis would index into an empty buffer.
+        return Vec::new();
+    };
+    let mut values = vec![0.0f32; len];
     for y in 0..ny {
         for x in 0..nx {
             values[x + nx * (y + ny * fz)] = axial[x + nx * y];
@@ -1338,7 +1470,28 @@ pub(super) fn scatter_planes(
 #[cfg(test)]
 mod tests {
     use super::super::{csda_range_mm, Pencil, Quantity, Volume, WATER};
-    use super::{analytic_on, analytic_volume, dose_frame};
+    use super::{analytic_on, analytic_volume, dose_frame, scatter_planes};
+
+    #[test]
+    fn the_proton_weight_uses_the_incident_energy_through_an_absorber() {
+        // The monitor chamber is upstream of the entrance absorber — the
+        // charge conversion must run at the incident energy while `kept`
+        // carries the attenuation. Converting at the residual energy would
+        // undercount protons on top of it.
+        let pencils = [Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 150.0,
+            amount: 1.0,
+        }];
+        let (_, dry) = super::prepare(WATER, &pencils, Quantity::Protons, 1.0, 0.0, 1e-6, 10.0);
+        let (_, wet) = super::prepare(WATER, &pencils, Quantity::Protons, 1.0, 100.0, 1e-6, 10.0);
+        let (_, kept) = super::super::through_wet(150.0, 100.0);
+        let ratio = wet[0].weight / dry[0].weight;
+        assert!((f64::from(ratio) - kept).abs() < 1e-3, "{ratio} vs {kept}");
+    }
 
     #[test]
     fn deposited_peak_sits_on_the_spot() {
@@ -1361,9 +1514,9 @@ mod tests {
             10.0,
         );
         let (ix, iy, iz) = volume.peak_index();
-        let x = volume.origin[0] + (ix as f32 + 0.5) * volume.voxel;
-        let y = volume.origin[1] + (iy as f32 + 0.5) * volume.voxel;
-        let depth = -(volume.origin[2] + (iz as f32 + 0.5) * volume.voxel);
+        let x = volume.origin[0] + (ix as f32 + 0.5) * volume.axis(0);
+        let y = volume.origin[1] + (iy as f32 + 0.5) * volume.axis(1);
+        let depth = -(volume.origin[2] + (iz as f32 + 0.5) * volume.axis(2));
         let range = csda_range_mm(WATER, 100.0) as f32;
         assert!((x - 5.0).abs() < 1.5, "{x}");
         assert!((y + 3.0).abs() < 1.5, "{y}");
@@ -1399,6 +1552,14 @@ mod tests {
 
     #[test]
     fn planes_match_the_full_deposit_on_the_cross() {
+        // The 2 mm leg pins the 1/v³ density scale on the planes path — at
+        // unit voxels the scale is 1.0 and the comparison is vacuous.
+        for voxel in [1.0f32, 2.0] {
+            planes_match_at_voxel(voxel);
+        }
+    }
+
+    fn planes_match_at_voxel(voxel: f32) {
         let pencil = Pencil {
             x: 5.0,
             y: -3.0,
@@ -1414,12 +1575,12 @@ mod tests {
             1.0,
             0.0,
             0.0,
-            1.0,
+            voxel,
             2.0e-8,
             10.0,
         );
         let (ix, iy, iz) = full.peak_index();
-        let grid = Some((full.origin, full.shape, full.voxel));
+        let grid = Some((full.origin, full.shape, full.axis(0)));
         let cross = analytic_on(
             WATER,
             &[pencil],
@@ -1427,7 +1588,7 @@ mod tests {
             1.0,
             0.0,
             0.0,
-            1.0,
+            voxel,
             2.0e-8,
             10.0,
             grid,
@@ -1711,7 +1872,7 @@ mod tests {
         let volume = Volume {
             origin: [-1.0, -1.0, -4.0],
             shape: [3, 3, 4],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![0.0; 36],
         };
         let (depth, _) = volume.depth_profile(1, 1);
@@ -1855,5 +2016,214 @@ mod tests {
                 "worst {worst} peak {peak} mode {dose_mode}"
             );
         }
+    }
+
+    #[test]
+    fn mu_deposit_does_not_need_k_mu() {
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 100.0,
+            amount: 0.1,
+        };
+        // A zero k_mu zeroed the MU map even though the deposit weights by
+        // pencil MU — no charge calibration involved.
+        let volume = analytic_volume(
+            WATER,
+            &[pencil],
+            Quantity::Mu,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            10.0,
+        );
+        assert!(volume.values.iter().sum::<f32>() > 0.0);
+        // And a negative k_mu must not deposit a negative dose map.
+        let volume = analytic_volume(
+            WATER,
+            &[pencil],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            -1.0,
+            10.0,
+        );
+        assert!(volume.values.iter().all(|v| *v >= 0.0));
+    }
+
+    #[test]
+    fn an_all_nonfinite_spot_list_returns_an_empty_grid_not_inf() {
+        let volume = analytic_volume(
+            WATER,
+            &[Pencil {
+                x: f32::NAN,
+                y: 0.0,
+                sx: 3.0,
+                sy: 3.0,
+                energy: 100.0,
+                amount: 1.0,
+            }],
+            Quantity::Dose,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+        );
+        assert!(volume.origin.iter().all(|value| value.is_finite()));
+        assert_eq!(volume.shape, [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_nan_voxel_produces_no_grid() {
+        // clamp() passes NaN through — before the check it built a NaN
+        // origin under a fabricated 1x1x1 shape.
+        let volume = analytic_volume(
+            WATER,
+            &[Pencil {
+                x: 0.0,
+                y: 0.0,
+                sx: 3.0,
+                sy: 3.0,
+                energy: 100.0,
+                amount: 1.0,
+            }],
+            Quantity::Dose,
+            0.0,
+            0.0,
+            0.0,
+            f32::NAN,
+            1.0,
+            0.0,
+        );
+        assert!(volume.origin.iter().all(|value| value.is_finite()));
+        assert_eq!(volume.shape, [0, 0, 0]);
+        assert!(volume.values.is_empty());
+    }
+
+    #[test]
+    fn scatter_on_a_zero_axis_returns_empty() {
+        // values[0] on an empty buffer used to panic.
+        assert!(scatter_planes([0, 2, 2], [0, 0, 0], &[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_caller_grid_past_the_volume_budget_is_empty() {
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 4.0,
+            sy: 4.0,
+            energy: 160.0,
+            amount: 1.0,
+        };
+        let wide = analytic_on(
+            WATER,
+            &[pencil],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            2.0e-8,
+            10.0,
+            Some(([0.0, 0.0, 0.0], [usize::MAX, 2, 2], 1.0)),
+            None,
+        );
+        assert!(wide.values.is_empty());
+        let too_big = analytic_on(
+            WATER,
+            &[pencil],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            2.0e-8,
+            10.0,
+            Some(([0.0, 0.0, 0.0], [513, 513, 513], 1.0)),
+            None,
+        );
+        assert!(too_big.values.is_empty());
+    }
+
+    #[test]
+    fn an_extreme_finite_spot_still_returns_an_empty_grid() {
+        // 3e38 is finite but floors to +inf in voxel units - the grid
+        // must bail rather than emit a non-finite origin.
+        let spot = super::Prepared {
+            x: 3.0e38,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 150.0,
+            weight: 1.0,
+            z0: 0.0,
+            z1: 10.0,
+            grow: 0.0,
+        };
+        let (origin, shape) = super::dose_grid(&[spot], 0.25, None);
+        assert!(origin.iter().all(|v| v.is_finite()));
+        assert_eq!(shape, [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_nan_spot_width_is_skipped_not_shrunk() {
+        // A NaN sigma used to pass .max(0.2) and deposit a tight pencil.
+        let volume = analytic_volume(
+            WATER,
+            &[Pencil {
+                x: 0.0,
+                y: 0.0,
+                sx: f32::NAN,
+                sy: 3.0,
+                energy: 100.0,
+                amount: 1.0,
+            }],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            2.0e-8,
+            10.0,
+        );
+        assert!(volume.values.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn an_extreme_same_sign_span_keeps_a_finite_origin() {
+        // lo/hi around 2.5e38: (lo + hi) / 2 overflows f32, which used to
+        // emit an inf origin and poison every index_of/sample_mm.
+        let volume = analytic_volume(
+            WATER,
+            &[Pencil {
+                x: 2.5e38,
+                y: 0.0,
+                sx: 1.2e37,
+                sy: 3.0,
+                energy: 150.0,
+                amount: 0.1,
+            }],
+            Quantity::Dose,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1e-8,
+            10.0,
+        );
+        assert!(
+            volume.origin.iter().all(|v| v.is_finite()),
+            "{:?}",
+            volume.origin
+        );
     }
 }

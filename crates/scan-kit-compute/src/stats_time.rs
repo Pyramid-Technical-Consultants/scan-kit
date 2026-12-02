@@ -65,6 +65,11 @@ fn reduce_input(
     var count = 0u;
     for (var i = gid.x * 256u + lid.x; i < n; i = i + stride) {
         let v = input[i];
+        // reduce_finite drops non-finite samples — the GPU must match or
+        // NaN folds into sum/count and min/max is driver-indeterminate.
+        if (!(abs(v) <= 3.4028235e38)) {
+            continue;
+        }
         if (count == 0u) {
             lo = v;
             hi = v;
@@ -296,14 +301,40 @@ impl Reducer {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+        // Same bound as mc's collect_read — a wedged driver must not hang.
+        let started = std::time::Instant::now();
+        loop {
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(50)),
+            }) {
+                Ok(_) | Err(wgpu::PollError::Timeout) => {}
+                Err(err) => {
+                    job.staging.unmap();
+                    return Err(err.to_string());
+                }
+            }
+            match receiver.try_recv() {
+                Ok(result) => {
+                    result.map_err(|err| err.to_string())?;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(err) => {
+                    job.staging.unmap();
+                    return Err(err.to_string());
+                }
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                job.staging.unmap();
+                return Err("GPU readback timed out".into());
+            }
+        }
+        let mapped = job
+            .staging
+            .slice(..)
+            .get_mapped_range()
             .map_err(|err| err.to_string())?;
-        receiver
-            .recv()
-            .map_err(|err| err.to_string())?
-            .map_err(|err| err.to_string())?;
-        let mapped = job.staging.slice(..).get_mapped_range();
         let ends = Ends {
             min: f32::from_le_bytes(mapped[0..4].try_into().unwrap()),
             max: f32::from_le_bytes(mapped[4..8].try_into().unwrap()),
@@ -375,8 +406,8 @@ fn pipeline(
 ) -> wgpu::ComputePipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[group],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(group)],
+        immediate_size: 0,
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
@@ -410,11 +441,12 @@ fn a_short_column_matches_the_cpu_reduction() {
     assert_eq!(group_count(256), 1);
     assert_eq!(group_count(257), 2);
     assert_eq!(group_count(256 * 400), 256);
-    let elapsed = best_of(1, || {});
-    assert!(elapsed < std::time::Duration::from_secs(2));
     let gpu = match block_on(crate::request_device()) {
         Ok((device, queue)) => Reducer::new(device, queue),
-        Err(crate::ComputeError::NoAdapter) => return,
+        Err(crate::ComputeError::NoAdapter) => {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        }
         Err(error) => panic!("{error}"),
     };
     let data: Vec<f32> = (0..300).map(|index| index as f32 - 40.0).collect();
@@ -426,7 +458,7 @@ fn a_short_column_matches_the_cpu_reduction() {
     assert_eq!(check.min, want.min);
     assert_eq!(check.max, want.max);
     let scale = want.sum.abs().max(1.0);
-    assert!((check.sum - want.sum).abs() / scale < 1.0e-4);
+    assert!((f64::from(check.sum) - want.sum).abs() / scale < 1.0e-4);
 }
 
 #[test]
@@ -458,7 +490,7 @@ fn stats_cpu_vs_gpu_reduction() {
         assert_eq!(check.min, want.min, "n={n}");
         assert_eq!(check.max, want.max, "n={n}");
         let scale = want.sum.abs().max(1.0);
-        let sum_ratio = (check.sum - want.sum).abs() / scale;
+        let sum_ratio = (f64::from(check.sum) - want.sum).abs() / scale;
         assert!(
             sum_ratio < 1.0e-2,
             "n={n} gpu sum {} cpu {}",

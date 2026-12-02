@@ -214,6 +214,10 @@ pub fn write_plan(path: &Path, name: &str, fields: &[PlanField]) -> Result<(), S
 
 /// Fields of an MCsquare Plan.txt, as [`write_plan`] writes them (rs_wet 0
 /// when the shifter is out).
+fn parse_num(nxt: &str, key: &str) -> Result<f64, String> {
+    nxt.parse().map_err(|_| format!("bad {key}: {nxt:?}"))
+}
+
 pub fn read_plan(path: &Path) -> Result<Vec<PlanField>, String> {
     let lines: Vec<String> = fs::read_to_string(path)
         .map_err(|err| format!("{path:?}: {err}"))?
@@ -242,21 +246,23 @@ pub fn read_plan(path: &Path) -> Result<Vec<PlanField>, String> {
             });
         } else if key == "###GantryAngle" {
             if let Some(f) = field.as_mut() {
-                f.gantry = nxt.parse().unwrap_or(0.0);
+                f.gantry = parse_num(nxt, key)?;
             }
         } else if key == "###PatientSupportAngle" {
             if let Some(f) = field.as_mut() {
-                f.couch = nxt.parse().unwrap_or(0.0);
+                f.couch = parse_num(nxt, key)?;
             }
         } else if key == "###IsocenterPosition" {
-            let v: Vec<f64> = nxt
-                .split_whitespace()
-                .map(|s| s.parse().unwrap_or(0.0))
-                .collect();
-            if v.len() == 3 {
-                if let Some(f) = field.as_mut() {
-                    f.iso = [v[0], v[1], v[2]];
-                }
+            let v: Vec<&str> = nxt.split_whitespace().collect();
+            if v.len() != 3 {
+                return Err(format!("bad {key}: {nxt:?}"));
+            }
+            if let Some(f) = field.as_mut() {
+                f.iso = [
+                    parse_num(v[0], key)?,
+                    parse_num(v[1], key)?,
+                    parse_num(v[2], key)?,
+                ];
             }
         } else if key == "###RangeShifterID" {
             if let Some(f) = field.as_mut() {
@@ -269,7 +275,7 @@ pub fn read_plan(path: &Path) -> Result<Vec<PlanField>, String> {
             });
         } else if key.starts_with("####Energy") {
             if let Some(ly) = layers.last_mut() {
-                ly.energy = nxt.parse().unwrap_or(0.0);
+                ly.energy = parse_num(nxt, key)?;
             }
         } else if key == "####RangeShifterSetting" {
             if let Some(ly) = layers.last_mut() {
@@ -281,23 +287,25 @@ pub fn read_plan(path: &Path) -> Result<Vec<PlanField>, String> {
             }
         } else if key == "####RangeShifterWaterEquivalentThickness" {
             if let Some(ly) = layers.last_mut() {
-                ly.rs_wet = nxt.parse().unwrap_or(0.0);
+                ly.rs_wet = parse_num(nxt, key)?;
             }
         } else if key == "####NbOfScannedSpots" {
-            n_spots = nxt.parse().unwrap_or(0);
+            n_spots = nxt.parse().map_err(|_| format!("bad {key}: {nxt:?}"))?;
         } else if key.starts_with("####X") {
             if let Some(ly) = layers.last_mut() {
                 for k in 0..n_spots {
-                    if let Some(row) = lines.get(i + 1 + k) {
-                        let v: Vec<f64> = row
-                            .split_whitespace()
-                            .take(3)
-                            .map(|s| s.parse().unwrap_or(0.0))
-                            .collect();
-                        if v.len() == 3 {
-                            ly.spots.push([v[0], v[1], v[2]]);
-                        }
+                    let row = lines
+                        .get(i + 1 + k)
+                        .ok_or_else(|| format!("truncated spot rows at {key}"))?;
+                    let v: Vec<&str> = row.split_whitespace().take(3).collect();
+                    if v.len() != 3 {
+                        return Err(format!("bad spot row: {row:?}"));
                     }
+                    ly.spots.push([
+                        parse_num(v[0], key)?,
+                        parse_num(v[1], key)?,
+                        parse_num(v[2], key)?,
+                    ]);
                 }
             }
             i += n_spots;
@@ -354,12 +362,16 @@ pub fn write_patient_inputs(work: &Path, primaries: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn plan_protons(fields: &[PlanField], model: &BeamModel) -> f64 {
+fn plan_protons(fields: &[PlanField], model: &BeamModel) -> Result<f64, String> {
     fields
         .iter()
         .flat_map(|f| f.layers.iter())
         .flat_map(|(e, _, _, spots)| spots.iter().map(move |s| (e, s)))
-        .map(|(e, s)| s[2] * f64::from(model.protons_per_mu(*e as f32)))
+        .map(|(e, s)| {
+            model
+                .protons_per_mu(*e as f32)
+                .map(|rate| s[2] * f64::from(rate))
+        })
         .sum()
 }
 
@@ -382,16 +394,26 @@ pub fn run_mcsquare_patient(
     if !done.status.success() || !out.join("Dose.mhd").is_file() {
         let stdout = String::from_utf8_lossy(&done.stdout);
         let stderr = String::from_utf8_lossy(&done.stderr);
+        // Byte-slicing a String mid-char panics — tail on char boundaries.
+        let tail = |text: &str| -> String {
+            text.chars()
+                .rev()
+                .take(2000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
         return Err(format!(
             "MCsquare failed on {}:\n{}\n{}",
             case.name,
-            &stdout[stdout.len().saturating_sub(2000)..],
-            &stderr[stderr.len().saturating_sub(2000)..]
+            tail(&stdout),
+            tail(&stderr)
         ));
     }
     let model = BeamModel::read(&patient_bdl())?;
     let fields = read_plan(&work.join("Plan.txt"))?;
-    let protons = plan_protons(&fields, &model);
+    let protons = plan_protons(&fields, &model)?;
     let (_, dose) = read_mhd(&out.join("Dose.mhd"))?;
     let (_, let_d) = read_mhd(&out.join("LET.mhd"))?;
     Ok((
@@ -446,7 +468,7 @@ pub fn run_gpu_patient(
                     *wet as f32,
                     *dist as f32,
                 )?);
-                protons.push((s[2] * f64::from(model.protons_per_mu(*energy as f32))) as f32);
+                protons.push((s[2] * f64::from(model.protons_per_mu(*energy as f32)?)) as f32);
             }
         }
     }
@@ -459,7 +481,7 @@ pub fn run_gpu_patient(
         spacing_mm: [spacing[0] as f32, spacing[1] as f32, spacing[2] as f32],
         origin_mm: [0.0, 0.0, 0.0],
         shape: [nx, ny, nz],
-        histories: histories as u32,
+        histories: histories.min(u64::from(u32::MAX)) as u32,
         seed: SEED,
         dose_to_water: true,
         score_let: true,
@@ -474,6 +496,7 @@ pub fn patient_hash(work: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for p in [
+        work.join("CT.mhd"),
         work.join("CT.raw"),
         work.join("Plan.txt"),
         patient_bdl(),
@@ -482,7 +505,11 @@ pub fn patient_hash(work: &Path) -> Result<String, String> {
     ] {
         h.update(fs::read(&p).map_err(|err| format!("{p:?}: {err}"))?);
     }
-    Ok(format!("{:x}", h.finalize())[..16].to_string())
+    Ok(h.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()[..16]
+        .to_string())
 }
 
 /// `(lo, hi)` crop + f16 dose/let + metadata, like `write_patient_golden`.
@@ -539,19 +566,31 @@ pub struct PatientGolden {
 pub fn load_patient_golden(path: &Path) -> Result<PatientGolden, String> {
     let files = load_npz(path)?;
     let crop = files.get("crop").ok_or("crop")?.i64s()?;
-    if crop.len() != 6 {
+    if crop.len() != 6 || crop.iter().any(|&v| v < 0) {
         return Err("crop".into());
     }
     let lo = [crop[0] as usize, crop[1] as usize, crop[2] as usize];
     let hi = [crop[3] as usize, crop[4] as usize, crop[5] as usize];
+    if (0..3).any(|a| lo[a] > hi[a]) {
+        return Err("crop lo > hi".into());
+    }
     let shape = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let cells = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or("crop shape overflow")?;
+    let dose = files.get("dose").ok_or("dose")?.f16s()?;
+    let let_d = files.get("let").ok_or("let")?.f16s()?;
+    if dose.len() < cells || let_d.len() < cells {
+        return Err("dose/let shorter than crop".into());
+    }
     Ok(PatientGolden {
         inputs: files.get("inputs").ok_or("inputs")?.scalar_string()?,
         crop: (lo, hi),
         dose_scale: files.get("dose_scale").ok_or("dose_scale")?.scalar_f64()?,
         shape,
-        dose: files.get("dose").ok_or("dose")?.f16s()?,
-        let_d: files.get("let").ok_or("let")?.f16s()?,
+        dose,
+        let_d,
     })
 }
 

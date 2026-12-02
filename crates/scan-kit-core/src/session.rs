@@ -28,7 +28,43 @@ pub struct SummaryDate {
 /// archives, so `.`, `..`, and separators are not ids — they are traversals.
 /// Ids minted from zip member names or device tables are checked with this too.
 pub fn valid_session_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+    if id.is_empty()
+        || id != id.trim_end_matches(['.', ' '])
+        || id.contains(['/', '\\', ':', '?', '*', '"', '<', '>', '|'])
+    {
+        return false;
+    }
+    // Windows refuses DOS device stems even with an extension (`nul.txt`) —
+    // an id minted from an archive or table must not name one.
+    !matches!(
+        id.split('.')
+            .next()
+            .unwrap_or(id)
+            .to_ascii_lowercase()
+            .as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 impl SessionMeta {
@@ -84,6 +120,7 @@ impl SessionMeta {
     pub fn short_time(&self) -> String {
         match self.treatment_time_s {
             Some(seconds) => {
+                let seconds = seconds.max(0);
                 let minutes = seconds.div_euclid(60);
                 let remain = seconds.rem_euclid(60);
                 format!("{minutes}:{remain:02}")
@@ -125,6 +162,14 @@ impl SummaryDate {
             return None;
         }
         let second: u32 = second_text.split('.').next()?.parse().ok()?;
+        if !(1..=12).contains(&month)
+            || !(1..=days_in_month(year, month)).contains(&day)
+            || hour > 23
+            || minute > 59
+            || second > 60
+        {
+            return None;
+        }
         Some(Self {
             year,
             month,
@@ -173,15 +218,15 @@ pub fn parse_termination_summary_text(text: &str) -> SessionMeta {
             }
         } else if line.starts_with("Primary total dose:") {
             if let Some(parsed) = labeled_number(line, "Primary total dose") {
-                primary_mu = Some(parsed);
+                primary_mu = (parsed > 0.0).then_some(parsed);
             }
         } else if line.starts_with("Treatment time:") {
             if let Some(parsed) = labeled_number(line, "Treatment time") {
-                treatment_s = Some(parsed as i32);
+                treatment_s = i32::try_from(parsed as i64).ok().filter(|v| *v >= 0);
             }
         } else if line.starts_with("Room number:") {
             if let Some(parsed) = labeled_number(line, "Room number") {
-                room_number = Some(parsed as i32);
+                room_number = i32::try_from(parsed as i64).ok().filter(|v| *v >= 0);
             }
         } else if let Some(rest) = labeled(line, "Configuration name") {
             let name = rest.trim();
@@ -192,11 +237,11 @@ pub fn parse_termination_summary_text(text: &str) -> SessionMeta {
             };
         } else if line.starts_with("Spot extent width:") {
             if let Some(parsed) = labeled_number(line, "Spot extent width") {
-                extent_w = Some(parsed);
+                extent_w = (parsed >= 0.0).then_some(parsed);
             }
         } else if line.starts_with("Spot extent height:") {
             if let Some(parsed) = labeled_number(line, "Spot extent height") {
-                extent_h = Some(parsed);
+                extent_h = (parsed >= 0.0).then_some(parsed);
             }
         } else if line.starts_with("Layer delivery:") {
             if let Some(parsed) = parse_layer_delivery(line) {
@@ -240,7 +285,11 @@ fn parse_layer_delivery(line: &str) -> Option<i32> {
     if let Some((_, planned)) = rest.split_once('/') {
         rest = planned.trim();
     }
-    Some(leading_number(rest)? as i32)
+    // A non-positive or overflowing count is corrupt text, not geometry —
+    // leaving it None keeps the geom_incomplete seal.
+    i32::try_from(leading_number(rest)? as i64)
+        .ok()
+        .filter(|count| *count > 0)
 }
 
 fn leading_number(text: &str) -> Option<f64> {
@@ -270,7 +319,21 @@ fn leading_number(text: &str) -> Option<f64> {
     if !saw_digit {
         return None;
     }
-    text[..index].parse().ok()
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        let mantissa = index;
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let digits = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits {
+            index = mantissa;
+        }
+    }
+    text[..index].parse().ok().filter(|v: &f64| v.is_finite())
 }
 
 fn parse_summary_date(rest: &str) -> Option<SummaryDate> {
@@ -281,13 +344,15 @@ fn parse_summary_date(rest: &str) -> Option<SummaryDate> {
     let month = month_index(parts[1])?;
     let day: u32 = parts[2].parse().ok()?;
     let year: i32 = parts[4].parse().ok()?;
+    if !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
     let mut clock = parts[3].split(':');
     let hour: u32 = clock.next()?.parse().ok()?;
     let minute: u32 = clock.next()?.parse().ok()?;
     let second: u32 = clock.next()?.parse().ok()?;
     if clock.next().is_some()
         || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
@@ -302,6 +367,16 @@ fn parse_summary_date(rest: &str) -> Option<SummaryDate> {
         minute,
         second,
     })
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 fn weekday_index(name: &str) -> Option<u8> {
@@ -439,6 +514,19 @@ Configuration name: working_no_hvttt_new_cal
             parse_termination_summary_text("Layer delivery: 18\n").layer_count,
             Some(18)
         );
+        // A corrupt count is corrupt text, not geometry — leaving it None
+        // keeps the geom_incomplete seal.
+        for bogus in [
+            "Layer delivery: -5\n",
+            "Layer delivery: 0\n",
+            "Layer delivery: 1e999\n",
+        ] {
+            assert_eq!(
+                parse_termination_summary_text(bogus).layer_count,
+                None,
+                "{bogus}"
+            );
+        }
         let no_geom = parse_termination_summary_text("Primary total dose: 1.0\n");
         assert_eq!(no_geom.map_extent_mm, None);
         assert_eq!(no_geom.layer_count, None);
@@ -449,5 +537,35 @@ Configuration name: working_no_hvttt_new_cal
         assert_eq!(filled.map_extent_mm, Some(12.0));
         assert_eq!(filled.layer_count, Some(4));
         assert!(merge_session_geom(None, None, None).is_none());
+    }
+
+    #[test]
+    fn session_ids_reject_windows_prefix_components() {
+        assert!(valid_session_id("2024-01-01_abc"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "C:victim", "d:"] {
+            assert!(!valid_session_id(bad), "{bad:?} must not be a session id");
+        }
+        // Windows filename rules — the id becomes a path component there.
+        for bad in [
+            "a?b", "x*y", "a<b", "p|q", "foo ", "foo.", "nul", "NUL.txt", "con", "COM1", "lpt9",
+            "aux",
+        ] {
+            assert!(!valid_session_id(bad), "{bad:?} must not be a session id");
+        }
+        assert!(valid_session_id("annulus_run"));
+        assert!(valid_session_id("null-2024"));
+    }
+
+    #[test]
+    fn parse_iso_rejects_out_of_range_fields() {
+        assert!(SummaryDate::parse_iso("2024-13-45T25:61:99").is_none());
+        assert!(SummaryDate::parse_iso("2024-12-31T23:59:59").is_some());
+    }
+
+    #[test]
+    fn leading_number_keeps_the_exponent() {
+        assert_eq!(leading_number("1.2e2"), Some(120.0));
+        assert_eq!(leading_number("1.2e"), Some(1.2));
+        assert_eq!(leading_number("1.2e-2"), Some(0.012));
     }
 }

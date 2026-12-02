@@ -55,11 +55,27 @@ export function ExamTable({
     indexes.sort((left, right) => {
       const a = examValue(rows[left], sort.key);
       const b = examValue(rows[right], sort.key);
+      // Missing values sink last in both directions, like compareRows.
+      if (a === "" || b === "") {
+        return a === "" && b === "" ? 0 : a === "" ? 1 : -1;
+      }
       const compared = typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b));
       return sort.direction === "asc" ? compared : -compared;
     });
     return indexes;
   }, [rows, sort]);
+  // Positional selection is meaningless across a display-order change — a
+  // re-sort permutes order without touching rows, like LibraryTable. Compare
+  // the ordered keys, not the array: a catalog refresh rebuilds rows with a
+  // new identity every pull and must not wipe a still-valid highlight.
+  const orderKey = order
+    .map((index) => `${rows[index]?.exam ?? ""}\0${rows[index]?.patient_id ?? ""}`)
+    .join("\0");
+  const [prevOrderKey, setPrevOrderKey] = useState(orderKey);
+  if (prevOrderKey !== orderKey) {
+    setPrevOrderKey(orderKey);
+    setGridSelection(emptyGridSelection);
+  }
   const baseColumns: GridColumn[] = COLUMNS.map((column, index) => ({
     title: sort.key === column.key ? `${column.title} ${sort.direction === "desc" ? "↓" : "↑"}` : column.title,
     id: column.key,

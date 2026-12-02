@@ -37,9 +37,15 @@ export function nextSessionSelection(
     if (!checked) {
       return { ids: [], capped: false };
     }
+    // Fill, don't replace — keep the user's existing picks (and their
+    // plot-color order) and append unchecked rows until the cap.
+    const ids = [...selected, ...idsInOrder.filter((id) => !selected.includes(id))].slice(
+      0,
+      MAX_SELECTED,
+    );
     return {
-      ids: idsInOrder.slice(0, MAX_SELECTED),
-      capped: idsInOrder.length > MAX_SELECTED,
+      ids,
+      capped: selected.length + idsInOrder.filter((id) => !selected.includes(id)).length > MAX_SELECTED,
     };
   }
   if (!checked) {

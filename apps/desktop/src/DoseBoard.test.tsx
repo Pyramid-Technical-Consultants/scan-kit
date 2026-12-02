@@ -1,6 +1,6 @@
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import { DoseBoard } from "./DoseBoard";
 
@@ -25,6 +25,7 @@ function board() {
       acquire={async () => {
         throw new Error("the canvas has no size");
       }}
+      release={() => undefined}
       onChange={() => undefined}
       onAction={() => undefined}
       onReady={() => undefined}
@@ -38,7 +39,6 @@ function board() {
 it("tries a canvas again after its plot failed to open", async () => {
   const resized: ResizeObserverCallback[] = [];
   const realObserver = globalThis.ResizeObserver;
-  const realRect = HTMLElement.prototype.getBoundingClientRect;
   globalThis.ResizeObserver = class {
     constructor(callback: ResizeObserverCallback) {
       resized.push(callback);
@@ -47,7 +47,9 @@ it("tries a canvas again after its plot failed to open", async () => {
     unobserve() {}
     disconnect() {}
   } as unknown as typeof ResizeObserver;
-  HTMLElement.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 200, 100);
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => new DOMRect(0, 0, 200, 100));
   let attempts = 0;
   const ready: number[] = [];
   const errors: unknown[] = [];
@@ -70,6 +72,7 @@ it("tries a canvas again after its plot failed to open", async () => {
             }
             return plot as never;
           }}
+          release={() => undefined}
           onChange={() => undefined}
           onAction={() => undefined}
           onReady={(panel) => ready.push(panel)}
@@ -89,7 +92,7 @@ it("tries a canvas again after its plot failed to open", async () => {
     expect(ready.sort()).toEqual([0, 1, 2, 3, 4, 5]);
   } finally {
     globalThis.ResizeObserver = realObserver;
-    HTMLElement.prototype.getBoundingClientRect = realRect;
+    rectSpy.mockRestore();
   }
 });
 

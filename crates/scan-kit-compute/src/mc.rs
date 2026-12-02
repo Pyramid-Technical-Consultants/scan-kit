@@ -2,6 +2,7 @@
 //!
 //! [`McRun`] is the sliced form of the same transport. [`run_mc`] drains it.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,9 @@ struct Fold {
 @group(0) @binding(2) var<storage, read_write> dose_sq: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dose_out: array<f32>;
 @group(0) @binding(4) var<uniform> P: Fold;
+// stats: 0 dose_sum peak bits, 1-2 rel sum (u64, 1e-6 quanta), 3 rel count,
+// 4 batch count written by the host. Reduces what the CPU used to read back.
+@group(0) @binding(5) var<storage, read_write> stats: array<atomic<u32>>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: vec3u) {
@@ -47,10 +51,75 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: v
     dose_sq[i] += b * b;
     if (P.mode == 1) { dose_out[i] = s * P.gain; }
 }
+
+var<workgroup> red_s: array<f32, 256>;
+var<workgroup> red_c: array<u32, 256>;
+
+// stats_peak then stats_rel in the same pass: peak of dose_sum, then the relative
+// spread of voxels above half of it, so the host reads 16 bytes, not 2 cubes.
+@compute @workgroup_size(256)
+fn stats_peak(
+    @builtin(global_invocation_id) g: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = g.x + g.y * nwg.x * 256u;
+    var v = 0.0;
+    if (i < P.n) { v = max(dose_sum[i], 0.0); }
+    red_s[lid] = v;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) { red_s[lid] = max(red_s[lid], red_s[lid + s]); }
+        workgroupBarrier();
+    }
+    if (lid == 0u) { atomicMax(&stats[0u], bitcast<u32>(red_s[0])); }
+}
+
+@compute @workgroup_size(256)
+fn stats_rel(
+    @builtin(global_invocation_id) g: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = g.x + g.y * nwg.x * 256u;
+    let n = f32(atomicLoad(&stats[4u]));
+    var acc = 0.0;
+    var cnt = 0u;
+    if (i < P.n && n > 0.0) {
+        let dose = dose_sum[i];
+        if (dose > 0.5 * bitcast<f32>(atomicLoad(&stats[0u]))) {
+            // (n·Σb² − (Σb)²)/((n−1)·(Σb)²) — the unbiased form; the n
+            // divisor under-reports by √((n−1)/n).
+            acc = sqrt(max((n * dose_sq[i] - dose * dose) / max(n - 1.0, 1.0), 0.0)) / dose;
+            cnt = 1u;
+        }
+    }
+    red_s[lid] = acc;
+    red_c[lid] = cnt;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            red_s[lid] += red_s[lid + s];
+            red_c[lid] += red_c[lid + s];
+        }
+        workgroupBarrier();
+    }
+    if (lid == 0u) {
+        // An out-of-range float→u32 cast is a dynamic error — clamp first so a
+        // huge accumulation can't wrap into a valid-looking dose sum.
+        let q = u32(min(red_s[0] * 1e6, 4294967040.0));
+        let old = atomicAdd(&stats[1u], q);
+        if (old + q < old) { atomicAdd(&stats[2u], 1u); }
+        atomicAdd(&stats[3u], red_c[0]);
+    }
+}
 "#;
 
 /// How often a running transport copies the cube for the view.
 const PREVIEW_GAP: Duration = Duration::from_millis(200);
+/// Transport chunks a run keeps queued before its step paces on the oldest.
+/// Deep enough that sibling polls and preview copies never find the GPU dry.
+const MAX_INFLIGHT: usize = 8;
 
 /// The suite shares one device. A test holds this for its whole body so two
 /// polls never overlap; an overlapping read made a voxel change look stuck.
@@ -80,21 +149,14 @@ struct Launch {
     density: Vec<f32>,
     beams: Vec<f32>,
     origin_mm: [f32; 3],
-    voxel_mm: f32,
 }
 
-/// GPU identity for dose provenance — `scan_kit.gpu.adapter_info`.
+/// GPU identity for dose provenance — `scan_kit.gpu.adapter_info`. Read
+/// from the shared device: a fresh adapter request here could name a
+/// different GPU than the one the dose ran on, and it parks the poll thread
+/// for the full adapter timeout on a wedged driver.
 pub fn adapter_info() -> String {
-    block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .ok()?;
-        let info = adapter.get_info();
-        Some(format!("{} / {:?}", info.name, info.backend))
-    })
-    .unwrap_or_default()
+    block_on(async { shared_gpu().await.ok().map(|gpu| gpu.info.clone()) }).unwrap_or_default()
 }
 
 pub fn run_mc(job: &McJob) -> Result<McResult, ComputeError> {
@@ -120,7 +182,16 @@ impl McRun {
             McJob::Slab(request) => slab_launch(request)?,
             McJob::Patient(request) => patient_launch(request)?,
         };
-        if launch.protons <= 0.0 || launch.spots.is_empty() {
+        if launch.protons <= 0.0 || launch.spots.is_empty() || launch.histories == 0 {
+            // The empty path skips prepare's binding-cap check — bound the
+            // placeholder allocation itself.
+            let nvox = launch.shape[0]
+                .max(1)
+                .saturating_mul(launch.shape[1].max(1))
+                .saturating_mul(launch.shape[2].max(1));
+            if nvox > 1 << 28 {
+                return Err(ComputeError::Message("voxel grid is too large".into()));
+            }
             return Ok(Self {
                 live: None,
                 done: Some(empty_result(&launch)),
@@ -143,10 +214,15 @@ impl McRun {
             return Poll::Failed("monte carlo has no buffers".into());
         };
         if budget >= Duration::from_secs(30) {
-            return match live.drain() {
+            return match live.drain(cancel) {
                 Ok(result) => {
                     self.done = Some(result.clone());
                     Poll::Ready(result)
+                }
+                // A cancel landing inside the drain aborts it — that is a
+                // cancellation, not a failure.
+                Err(err) if cancel.is_cancelled() && err.to_string() == "cancelled" => {
+                    Poll::Cancelled
                 }
                 Err(err) => Poll::Failed(err.to_string()),
             };
@@ -161,6 +237,9 @@ impl McRun {
                 Poll::Ready(result)
             }
             Ok(Slice::Cancelled) => Poll::Cancelled,
+            // A cancel landing inside finish()'s read aborts it — same
+            // treatment the drain arm gives the identical error.
+            Err(err) if cancel.is_cancelled() && err.to_string() == "cancelled" => Poll::Cancelled,
             Err(err) => Poll::Failed(err.to_string()),
         }
     }
@@ -170,13 +249,24 @@ impl McRun {
         let Some(live) = self.live.as_mut() else {
             return false;
         };
-        let target = (histories / live.per_batch).max(1) * live.per_batch;
-        if target < live.next {
+        // saturating_mul can land on u32::MAX — not a per_batch multiple,
+        // but the last submission folds its tail batch anyway.
+        let target = histories
+            .div_ceil(live.per_batch)
+            .max(1)
+            .saturating_mul(live.per_batch);
+        // A run cannot shrink — a smaller request must not drop issued
+        // work or rewrite delivered history counts.
+        if target < live.next || target < live.histories {
             return false;
         }
         if target != live.histories {
             live.histories = target;
             live.finished = false;
+            // A preview parked when the target moved is stale the moment
+            // the run resumes — it would publish a pre-extend snapshot as
+            // the resumed run's first result.
+            live.pending_read = None;
             self.done = None;
         }
         true
@@ -203,19 +293,30 @@ enum Slice {
     Cancelled,
 }
 
+struct ReadTicket {
+    index: wgpu::SubmissionIndex,
+    /// One buffer per read: a dropped ticket can never leave a later read's
+    /// staging mid-map.
+    staging: wgpu::Buffer,
+    receiver: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    histories: u32,
+}
+
 struct Live {
+    gpu: Arc<McGpu>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     transport_pipe: wgpu::ComputePipeline,
     transport_group: wgpu::BindGroup,
     fold_pipe: wgpu::ComputePipeline,
+    stats_peak_pipe: wgpu::ComputePipeline,
+    stats_rel_pipe: wgpu::ComputePipeline,
     fold_group: wgpu::BindGroup,
     params: wgpu::Buffer,
     ledger: wgpu::Buffer,
     fold_params: wgpu::Buffer,
     out: wgpu::Buffer,
-    sum: wgpu::Buffer,
-    sq: wgpu::Buffer,
+    stats: wgpu::Buffer,
     /// Buffers the bind groups borrow. Read so the field is not dead.
     kept: Vec<wgpu::Buffer>,
     base: [u8; 80],
@@ -229,12 +330,21 @@ struct Live {
     scale: f32,
     shape: [usize; 3],
     origin: [f32; 3],
-    voxel: f32,
-    inflight: bool,
+    spacing: [f32; 3],
+    /// Transport submissions queued but not yet known retired. A step only
+    /// waits on the oldest once the window fills, so the GPU keeps a few
+    /// chunks deep — the shared queue never drains dry between worker polls.
+    inflight: VecDeque<(wgpu::SubmissionIndex, u32)>,
+    /// A preview copy already submitted. Its map lands whenever the copy
+    /// retires — collecting it never blocks a step.
+    pending_read: Option<ReadTicket>,
     finished: bool,
     previews: u32,
     last_preview: Instant,
     cached: Option<McResult>,
+    /// The last readback's uncertainty for the report — cloning a whole cube
+    /// per preview just for this f32 was the cost before.
+    cached_uncertainty: f32,
     score_let: bool,
     let_buf: wgpu::Buffer,
 }
@@ -248,6 +358,29 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
         .ok_or_else(|| ComputeError::Message(format!("no material {}", request.medium)))?
         as i32;
     let n = request.energy.len();
+    // The shader bounds voxel_index against f32(dims) — an odd axis past
+    // 2^24 rounds up and admits the boundary index into the next row.
+    if request.shape.iter().any(|dim| *dim > (1 << 23)) {
+        return Err(ComputeError::Message(
+            "a grid axis cannot exceed 8M voxels".into(),
+        ));
+    }
+    // A ragged spot array silently truncates or zero-fills a spot —
+    // same contract patient_launch already enforces.
+    if [
+        request.protons.len(),
+        request.x.len(),
+        request.y.len(),
+        request.sx.len(),
+        request.sy.len(),
+    ]
+    .iter()
+    .any(|&len| len != n)
+    {
+        return Err(ComputeError::Message(
+            "spot arrays must carry one entry per energy".into(),
+        ));
+    }
     let mut spots = Vec::new();
     let mut weights = Vec::new();
     for i in 0..n {
@@ -257,20 +390,28 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
         let y = request.y.get(i).copied().unwrap_or(f32::NAN);
         let sx = request.sx.get(i).copied().unwrap_or(0.0);
         let sy = request.sy.get(i).copied().unwrap_or(0.0);
+        let spread = f64::from(request.spread_pct).max(0.0) / 100.0 * f64::from(energy);
         if energy.is_finite()
             && weight.is_finite()
             && x.is_finite()
             && y.is_finite()
+            && sx.is_finite()
+            && sy.is_finite()
             && energy > 0.0
+            && energy <= 400.0
             && weight > 0.0
+            && spread.is_finite()
+            && spread <= f64::from(f32::MAX)
         {
             spots.extend([
                 x / 10.0,
                 y / 10.0,
-                sx.max(0.0) / 10.0,
-                sy.max(0.0) / 10.0,
+                // Same 0.2 mm floor the analytic deposit uses — a zero
+                // sigma spot must not be pencil-thin here and Gaussian there.
+                sx.max(0.2) / 10.0,
+                sy.max(0.2) / 10.0,
                 energy,
-                request.spread_pct.max(0.0) / 100.0 * energy,
+                spread as f32,
                 0.0,
                 0.0,
             ]);
@@ -286,6 +427,24 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
         }
         let last = spots.len() - 2;
         spots[last] = 1.0;
+    }
+    if !request.spread_pct.is_finite()
+        || !request.voxel_mm.is_finite()
+        || !request.depth_mm.is_finite()
+        || !request.wet_mm.is_finite()
+        || request.origin.iter().any(|v| !v.is_finite())
+    {
+        return Err(ComputeError::Message(
+            "slab scalars and origin must be finite".into(),
+        ));
+    }
+    // spread = pct * energy / 100 and energy <= 400 — a pct past MAX/4 makes
+    // at least one spot's spread unrepresentable, and the per-spot gate
+    // would drop it silently into an empty launch.
+    if f64::from(request.spread_pct) * 4.0 > f64::from(f32::MAX) {
+        return Err(ComputeError::Message(
+            "slab spread_pct is unrepresentable".into(),
+        ));
     }
     let voxel = request.voxel_mm.max(0.25);
     let cm = voxel / 10.0;
@@ -306,23 +465,141 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
         density: vec![0.0],
         beams: vec![0.0; 16],
         origin_mm: request.origin,
-        voxel_mm: voxel,
     })
 }
 
 fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
-    let [nx, ny, nz] = request.shape;
+    // The shader bounds voxel_index against f32(dims) — an odd axis past
+    // 2^24 rounds up and admits the boundary index into the next row. Same
+    // contract slab_launch enforces.
+    if request.shape.iter().any(|dim| *dim > (1 << 23)) {
+        return Err(ComputeError::Message(
+            "a grid axis cannot exceed 8M voxels".into(),
+        ));
+    }
+    // The shader clamps each axis to >=1 — the material/density check must
+    // read the same shape or a zero axis validates 0-length buffers the GPU
+    // then indexes out of bounds.
+    let [nx, ny, nz] = request.shape.map(|dim| dim.max(1));
     let nvox = nx.saturating_mul(ny).saturating_mul(nz);
     if request.material.len() != nvox || request.density.len() != nvox {
         return Err(ComputeError::Message("material and density differ".into()));
     }
+    let media = mc_tables().media.len();
+    if request.material.iter().any(|&m| m as usize >= media) {
+        return Err(ComputeError::Message("material index out of range".into()));
+    }
+    // LET-in-water is only meaningful when LET is scored — a bare flag
+    // silently returns an empty buffer.
+    if request.let_water && !request.score_let {
+        return Err(ComputeError::Message("let_water needs score_let".into()));
+    }
+    if !request.spacing_mm.iter().all(|v| v.is_finite())
+        || !request.origin_mm.iter().all(|v| v.is_finite())
+        || request
+            .spacing_mm
+            .iter()
+            .zip(request.shape.iter())
+            .any(|(mm, n)| {
+                let extent = f64::from(*mm) * (*n as f64);
+                *mm <= 0.0 || extent.is_nan() || extent > 1e5
+            })
+    {
+        return Err(ComputeError::Message(
+            "grid origin and spacing must be finite and the extent physical".into(),
+        ));
+    }
+    if request
+        .density
+        .iter()
+        .any(|d| !d.is_finite() || *d <= 0.0 || *d > 30.0)
+    {
+        return Err(ComputeError::Message(
+            "density must be finite, positive, and within the material range".into(),
+        ));
+    }
+    // smx/smy are divisors in the shader — zero produces a NaN particle
+    // whose voxel index is indeterminate, and a negative one mirrors the
+    // beam frame: finite, silently wrong deposits.
+    if !request.beams.len().is_multiple_of(16)
+        || !request.beams.iter().all(|value| value.is_finite())
+        || request
+            .beams
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .any(|r| r[12] <= 0.0 || r[13] <= 0.0 || r[14] <= 0.0)
+    {
+        return Err(ComputeError::Message(
+            "beams must be whole finite 16-float records".into(),
+        ));
+    }
+    if !request.spots.len().is_multiple_of(40) {
+        return Err(ComputeError::Message(
+            "spots must be whole 40-float records".into(),
+        ));
+    }
     let mut kept_spots = Vec::new();
     let mut weights = Vec::new();
     let rows = request.spots.len() / 40;
+    if request.protons.len() != rows {
+        return Err(ComputeError::Message(
+            "protons must carry one weight per spot record".into(),
+        ));
+    }
     for row in 0..rows {
         let weight = request.protons.get(row).copied().unwrap_or(0.0);
-        if weight.is_finite() && weight > 0.0 {
-            kept_spots.extend_from_slice(&request.spots[row * 40..(row + 1) * 40]);
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(ComputeError::Message(format!(
+                "spot {row} has a non-finite or negative meterset weight"
+            )));
+        }
+        if weight > 0.0 {
+            let record = &request.spots[row * 40..(row + 1) * 40];
+            if !record.iter().all(|value| value.is_finite()) {
+                return Err(ComputeError::Message(
+                    "spot record holds a non-finite field".into(),
+                ));
+            }
+            if !(0.0..=1.0).contains(&record[4]) {
+                return Err(ComputeError::Message(
+                    "spot gaussian share outside 0..=1".into(),
+                ));
+            }
+            // Outside the table the shader clamps the stopping power —
+            // error rather than transport with the wrong physics. The
+            // floor matters too: a non-positive energy silently lands in
+            // the bottom bin (slab_launch requires the same range).
+            if record[2] <= 0.0 || record[2] > 400.0 {
+                return Err(ComputeError::Message(
+                    "spot energy outside the table range".into(),
+                ));
+            }
+            let beam = record[6];
+            if beam < 0.0 || beam.fract() != 0.0 || beam as usize >= request.beams.len() / 16 {
+                return Err(ComputeError::Message("spot beam index out of range".into()));
+            }
+            // spots[32..35] = range shifter (thickness, exit, material,
+            // rho); a shifted
+            // spot's material indexes mc_tables().media like slab_launch's.
+            if record[32] < 0.0 || record[33] < 0.0 {
+                return Err(ComputeError::Message(
+                    "spot range-shifter fields out of range".into(),
+                ));
+            }
+            if record[32] > 0.0 {
+                if !(0.0..media as f32).contains(&record[34]) || record[34].fract() != 0.0 {
+                    return Err(ComputeError::Message(
+                        "spot range-shifter material out of range".into(),
+                    ));
+                }
+                if record[35] <= 0.0 {
+                    return Err(ComputeError::Message(
+                        "spot range-shifter density must be positive".into(),
+                    ));
+                }
+            }
+            kept_spots.extend_from_slice(record);
             weights.push(f64::from(weight));
         }
     }
@@ -344,7 +621,11 @@ fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .collect();
-    let spacing = request.spacing_mm.map(|mm| mm.max(0.25) / 10.0);
+    // Patient spacing is measured CT geometry, not a scoring-resolution
+    // knob — clamping it would stretch the same tissue voxels over a larger
+    // physical volume and skew dose normalization. The validation above
+    // already enforces finite positive extents.
+    let spacing = request.spacing_mm.map(|mm| mm / 10.0);
     Ok(Launch {
         spots: kept_spots,
         protons,
@@ -368,23 +649,31 @@ fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
             request.beams.clone()
         },
         origin_mm: request.origin_mm,
-        voxel_mm: request.spacing_mm[0].max(0.25),
     })
 }
 
 fn empty_result(launch: &Launch) -> McResult {
     let [nx, ny, nz] = launch.shape;
-    let nvox = nx.saturating_mul(ny).saturating_mul(nz).max(1);
+    let shape = [nx.max(1), ny.max(1), nz.max(1)];
+    // Size values from the clamped shape so product(shape) == values.len().
+    let nvox = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
     McResult {
         volume: Volume {
             origin: launch.origin_mm,
-            shape: [nx.max(1), ny.max(1), nz.max(1)],
-            voxel: launch.voxel_mm,
+            shape,
+            spacing: launch.spacing_cm.map(|cm| cm * 10.0),
             values: vec![0.0; nvox],
         },
         uncertainty: 0.0,
+        histories: 0,
         ledger: [0.0; 6],
-        let_d: Vec::new(),
+        // values pairs voxel-for-voxel with let_d when the job asked for
+        // LET — the empty path follows the same shape contract.
+        let_d: if launch.flags & 2 != 0 {
+            vec![0.0; nvox]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -395,13 +684,98 @@ struct McGpu {
     fold_layout: wgpu::BindGroupLayout,
     transport_pipe: wgpu::ComputePipeline,
     fold_pipe: wgpu::ComputePipeline,
+    stats_peak_pipe: wgpu::ComputePipeline,
+    stats_rel_pipe: wgpu::ComputePipeline,
+    /// Consecutive stuck-queue checks across runs sharing this device.
+    /// Sibling backlog explains one or two; a device whose queue head never
+    /// retires is wedged and must be evicted like a lost one.
+    timeouts: std::sync::atomic::AtomicUsize,
+    /// Adapter identity for `scan_kit.gpu.adapter_info` provenance —
+    /// captured at open so a later probe can't name a different GPU.
+    info: String,
+    /// (index, submitted-at) for every submission on the shared queue,
+    /// oldest first. The flat wait bound can't tell a wedged device from
+    /// sibling backlog — every earlier submission must retire before ours
+    /// can — so the wait loops probe the oldest recorded submission: if it
+    /// retired, the queue drains; if it's older than the bound and still
+    /// pending, the device is wedged.
+    submissions: Mutex<VecDeque<(wgpu::SubmissionIndex, Instant)>>,
+}
+
+/// Is the shared queue's oldest recorded submission stuck? Returns true
+/// when nothing is pending ahead (our own index is then the head, already
+/// bounded by the caller) or when the oldest pending submission is itself
+/// past the bound — every chunk is designed well under it. A head that
+/// retires proves the queue drains, so the caller waits another window.
+fn head_stuck(device: &wgpu::Device, gpu: &McGpu) -> bool {
+    let mut subs = gpu
+        .submissions
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    while let Some((index, at)) = subs.front() {
+        if device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(Duration::ZERO),
+            })
+            .is_ok()
+        {
+            subs.pop_front();
+            // The stamp is submission time — time spent queued behind
+            // healthy siblings is not time spent stuck at the head. Reset
+            // the newly exposed front's clock so only continuous time as
+            // the oldest pending submission counts toward the wedge bound.
+            if let Some((_, at)) = subs.front_mut() {
+                *at = Instant::now();
+            }
+            continue;
+        }
+        return at.elapsed() > Duration::from_secs(30);
+    }
+    true
+}
+
+/// Record a submission for `head_stuck`. Bounded — a wedge stops pops,
+/// not pushes, so cap the deque and drop the oldest (losing an entry only
+/// makes the probe see a younger head, which errs toward waiting).
+fn record_submit(gpu: &McGpu, index: &wgpu::SubmissionIndex) {
+    let mut subs = gpu
+        .submissions
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if subs.len() >= 128 {
+        subs.pop_front();
+    }
+    subs.push_back((index.clone(), Instant::now()));
 }
 
 /// One device and one compiled transport for the process. Opening a device and
 /// the transport shader is the slow part of switching into Monte Carlo.
 /// ponytail: one shared queue. Two runs at once interleave submits on it.
+static GPU: Mutex<Option<Arc<McGpu>>> = Mutex::new(None);
+
+/// A wedged or lost device would otherwise poison every future run — drop the
+/// cache so the next open builds a fresh device instead of cloning a dead one.
+fn gpu_lost(gpu: &Arc<McGpu>) {
+    let mut cached = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    if cached.as_ref().is_some_and(|held| Arc::ptr_eq(held, gpu)) {
+        *cached = None;
+    }
+}
+
 async fn shared_gpu() -> Result<Arc<McGpu>, ComputeError> {
-    static GPU: Mutex<Option<Arc<McGpu>>> = Mutex::new(None);
+    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if let Some(gpu) = GPU
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .map(Arc::clone)
+    {
+        return Ok(gpu);
+    }
+    // Two cold-start opens on different worker threads would each build a
+    // device — serialize the slow path, then check once more.
+    let _opening = OPENING.lock().await;
     if let Some(gpu) = GPU
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -411,12 +785,24 @@ async fn shared_gpu() -> Result<Arc<McGpu>, ComputeError> {
         return Ok(gpu);
     }
     let gpu = Arc::new(open_gpu().await?);
+    // wgpu 30 PANICS out of Device::poll on device loss rather than
+    // returning a PollError — the wait loops' gpu_lost arm is unreachable
+    // on that path. The lost callback is the only eviction that always
+    // fires: drop the cache so the next open builds a fresh device instead
+    // of cloning the dead one.
+    let weak = Arc::downgrade(&gpu);
+    gpu.device.set_device_lost_callback(move |reason, message| {
+        eprintln!("scan-kit-mc: GPU device lost ({reason:?}): {message}");
+        if let Some(gpu) = weak.upgrade() {
+            gpu_lost(&gpu);
+        }
+    });
     *GPU.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&gpu));
     Ok(gpu)
 }
 
 async fn open_gpu() -> Result<McGpu, ComputeError> {
-    let (device, queue) = mc_device().await?;
+    let (device, queue, info) = mc_device().await?;
     let transport = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("mc transport"),
         source: wgpu::ShaderSource::Wgsl(TRANSPORT.into()),
@@ -448,11 +834,17 @@ async fn open_gpu() -> Result<McGpu, ComputeError> {
             store(false),
             store(false),
             uniform(),
+            store(false),
         ],
     );
     Ok(McGpu {
-        transport_pipe: pipeline(&device, &transport_layout, &transport),
-        fold_pipe: pipeline(&device, &fold_layout, &fold),
+        transport_pipe: pipeline(&device, &transport_layout, &transport, "main"),
+        fold_pipe: pipeline(&device, &fold_layout, &fold, "main"),
+        stats_peak_pipe: pipeline(&device, &fold_layout, &fold, "stats_peak"),
+        stats_rel_pipe: pipeline(&device, &fold_layout, &fold, "stats_rel"),
+        timeouts: std::sync::atomic::AtomicUsize::new(0),
+        info,
+        submissions: Mutex::new(VecDeque::new()),
         device,
         queue,
         transport_layout,
@@ -462,38 +854,78 @@ async fn open_gpu() -> Result<McGpu, ComputeError> {
 
 async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
     let [nx, ny, nz] = launch.shape;
-    let nvox = nx.saturating_mul(ny).saturating_mul(nz).max(1);
+    let shape = [nx.max(1), ny.max(1), nz.max(1)];
+    let nvox = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
     let gpu = shared_gpu().await?;
+    // The LET buffer binds nvox*16 bytes — a grid whose largest buffer beats
+    // the storage binding limit fails create_buffer validation as a panic,
+    // so bound it here where the failure is a clean ComputeError.
+    let limits = gpu.device.limits();
+    let binding_cap = limits.max_storage_buffer_binding_size as usize;
+    // Storage buffers bind under min(binding, max_buffer_size) — an adapter
+    // may report either one smaller, and the LET buffer is nvox*16.
+    let buffer_cap = binding_cap.min(limits.max_buffer_size as usize);
+    // With LET on, the LET buffer binds nvox*16 and readback stages
+    // nvox*20+80; off, the largest binding is tally at nvox*8 and staging is
+    // nvox*4+80. Both caps bind the run, and max_buffer_size can sit near
+    // the binding limit.
+    let score_let = launch.flags & 2 != 0;
+    let (bind_mul, stage_mul) = if score_let { (16, 20) } else { (8, 4) };
+    let staging = nvox.saturating_mul(stage_mul).saturating_add(80);
+    if nvox > buffer_cap / bind_mul || staging > limits.max_buffer_size as usize {
+        return Err(ComputeError::Message(format!(
+            "voxel grid {nx}x{ny}x{nz} is too large for this GPU"
+        )));
+    }
+    // spots/beams bind whole — oversized ones hit create_bind_group
+    // validation as a panic, same class as the nvox guard above.
+    if launch.spots.len().saturating_mul(4) > buffer_cap
+        || launch.beams.len().saturating_mul(4) > buffer_cap
+    {
+        return Err(ComputeError::Message(
+            "job buffers exceed the GPU binding limit".into(),
+        ));
+    }
     let device = gpu.device.clone();
     let queue = gpu.queue.clone();
     let transport_layout = gpu.transport_layout.clone();
     let fold_layout = gpu.fold_layout.clone();
     let transport_pipe = gpu.transport_pipe.clone();
     let fold_pipe = gpu.fold_pipe.clone();
+    let stats_peak_pipe = gpu.stats_peak_pipe.clone();
+    let stats_rel_pipe = gpu.stats_rel_pipe.clone();
     let tables = mc_tables();
     let histories = batch_count(launch.histories);
     let per_batch = (histories / 10).clamp(1, 100_000);
-    let histories = histories / per_batch * per_batch;
+    // Round up, not down: satisfied must reach the requested target when the
+    // run finishes — a floored count leaves paint_progress Pending forever.
+    let histories = histories.div_ceil(per_batch).saturating_mul(per_batch);
     let volume_cm3 = f64::from(launch.spacing_cm[0])
         * f64::from(launch.spacing_cm[1])
         * f64::from(launch.spacing_cm[2]);
     let scale = (QUANTUM_MEV * launch.protons * MEV_TO_J / (volume_cm3 * 1e-3)) as f32;
+    if !scale.is_finite() {
+        // A non-finite scale poisons every tally — the fold's u32 casts and
+        // peak stats are indeterminate on NaN, and the readback reports
+        // uncertainty 0.0 on a garbage cube.
+        return Err(ComputeError::Message("dose scale is not finite".into()));
+    }
 
-    let spots = storage_init(&device, &f32_bytes(&launch.spots));
-    let floats = storage_init(&device, &f32_bytes(&tables.floats));
-    let ints = storage_init(&device, &i32_bytes(&tables.ints));
+    let spots = storage_init(&device, &f32_bytes(&launch.spots))?;
+    let floats = storage_init(&device, &f32_bytes(&tables.floats))?;
+    let ints = storage_init(&device, &i32_bytes(&tables.ints))?;
     let tally = storage_zero(&device, (nvox * 8) as u64);
     let ledger = storage_zero(&device, 64);
     let params = uniform_buf(&device, 80);
-    let material = storage_init(&device, &u32_bytes(&launch.material));
-    let density = storage_init(&device, &f32_bytes(&launch.density));
-    let score_let = launch.flags & 2 != 0;
+    let material = storage_init(&device, &u32_bytes(&launch.material))?;
+    let density = storage_init(&device, &f32_bytes(&launch.density))?;
     let let_buf = storage_zero(&device, if score_let { (nvox * 16) as u64 } else { 4 });
-    let beams = storage_init(&device, &f32_bytes(&launch.beams));
+    let beams = storage_init(&device, &f32_bytes(&launch.beams))?;
     let sum = storage_zero(&device, (nvox * 4) as u64);
     let sq = storage_zero(&device, (nvox * 4) as u64);
     let out = storage_zero(&device, (nvox * 4) as u64);
     let fold_params = uniform_buf(&device, 16);
+    let stats = storage_zero(&device, 32);
 
     let transport_group = bind(
         &device,
@@ -505,7 +937,7 @@ async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
     let fold_group = bind(
         &device,
         &fold_layout,
-        &[&tally, &sum, &sq, &out, &fold_params],
+        &[&tally, &sum, &sq, &out, &fold_params, &stats],
     );
 
     let mut base = [0u8; 80];
@@ -522,14 +954,17 @@ async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
         transport_pipe,
         transport_group,
         fold_pipe,
+        stats_peak_pipe,
+        stats_rel_pipe,
         fold_group,
         params,
         ledger,
         fold_params,
         out,
-        sum,
-        sq,
-        kept: vec![spots, floats, ints, tally, material, density, beams],
+        stats,
+        kept: vec![
+            spots, floats, ints, tally, material, density, beams, sum, sq,
+        ],
         base,
         next: 0,
         histories,
@@ -539,14 +974,17 @@ async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
         cap,
         nvox,
         scale,
-        shape: [nx, ny, nz],
+        gpu,
+        shape,
         origin: launch.origin_mm,
-        voxel: launch.voxel_mm,
-        inflight: false,
+        spacing: launch.spacing_cm.map(|cm| cm * 10.0),
+        inflight: VecDeque::<(wgpu::SubmissionIndex, u32)>::new(),
+        pending_read: None,
         finished: false,
         previews: 0,
         last_preview: Instant::now(),
         cached: None,
+        cached_uncertainty: 0.0,
         score_let,
         let_buf,
     })
@@ -554,11 +992,18 @@ async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
 
 impl Live {
     fn report(&self, preview: bool) -> Report {
-        let uncertainty = self
-            .cached
-            .as_ref()
-            .map(|result| result.uncertainty)
-            .unwrap_or(0.0);
+        let uncertainty = self.cached_uncertainty;
+        // `next` counts submitted histories — the bar used to run up to
+        // MAX_INFLIGHT chunks ahead of GPU truth.
+        // Entries retire chunk-by-chunk, not per_batch-by-per_batch —
+        // subtracting len()*per_batch over-counts by up to the full window.
+        let queued = self
+            .inflight
+            .iter()
+            .map(|&(_, count)| u64::from(count))
+            .sum::<u64>()
+            .min(u64::from(u32::MAX)) as u32;
+        let done = self.next.saturating_sub(queued);
         Report {
             task: 0,
             generation: 0,
@@ -567,17 +1012,44 @@ impl Live {
             } else {
                 Phase::Compute
             },
-            done: u64::from(self.next),
+            done: u64::from(done),
             total: u64::from(self.histories),
-            note: history_note(self.next, self.histories, uncertainty),
+            note: history_note(done, self.histories, uncertainty),
         }
     }
 
     /// The original one-shot loop: every history, then the store fold.
-    fn drain(&mut self) -> Result<McResult, ComputeError> {
+    fn drain(&mut self, cancel: &Cancel) -> Result<McResult, ComputeError> {
         let _kept = self.kept.len();
-        self.submit_until(self.histories, None);
-        self.finish()
+        // Pace like step() does: queueing every history at once puts the
+        // finish read behind the whole run, and collect_read's bound then
+        // fails healthy drains on slower GPUs.
+        while self.next < self.histories {
+            while self.inflight.len() >= MAX_INFLIGHT {
+                self.wait_fence(cancel)?;
+                if cancel.is_cancelled() {
+                    self.inflight.clear();
+                    return Err(ComputeError::Message("cancelled".into()));
+                }
+            }
+            self.submit_until(
+                self.next
+                    .saturating_add(self.chunk.max(1))
+                    .min(self.histories),
+                Some(cancel),
+            );
+            // submit_until early-returns on cancel without advancing next —
+            // without this check the loop spins at 100% CPU forever.
+            if cancel.is_cancelled() {
+                self.inflight.clear();
+                return Err(ComputeError::Message("cancelled".into()));
+            }
+        }
+        // finish()'s staged copy sits behind every queued chunk — its map
+        // landing certifies all transport retired; stale indices would only
+        // pollute report() and extend() bookkeeping.
+        self.inflight.clear();
+        self.finish(cancel)
     }
 
     fn step(&mut self, budget: Duration, cancel: &Cancel) -> Result<Slice, ComputeError> {
@@ -588,42 +1060,108 @@ impl Live {
             })?));
         }
         let mut published = None;
-        if self.inflight {
-            if cancel.is_cancelled() {
-                self.inflight = false;
-                return Ok(Slice::Cancelled);
-            }
-            let blocked = self.wait_fence(cancel)?;
-            self.inflight = false;
-            if cancel.is_cancelled() {
-                return Ok(Slice::Cancelled);
-            }
-            self.chunk = adapt_chunk(self.chunk, self.floor, self.cap, blocked, budget);
-            // The first chunk is the rough cube. Later copies are a few times a
-            // second, so the view can sharpen while the next chunk is in flight.
-            let fresh =
-                self.next > 0 && (self.previews == 0 || self.last_preview.elapsed() >= PREVIEW_GAP);
-            if fresh {
-                self.cached = Some(self.preview()?);
-                self.last_preview = Instant::now();
-                self.previews += 1;
-                published = self.cached.clone();
-            }
-            if self.next >= self.histories {
-                let result = self.finish()?;
-                self.finished = true;
-                return Ok(Slice::Ready(result));
+        // A parked preview copy publishes whenever its map has landed. The
+        // step never waits on it — sibling runs on the shared queue keep
+        // submitting while the readback is in flight.
+        if self.pending_read.is_some() {
+            self.device.poll(wgpu::PollType::Poll).map_err(|err| {
+                // Same eviction as wait_fence/collect_read — a dead device
+                // must not hand out on the next shared_gpu open.
+                gpu_lost(&self.gpu);
+                ComputeError::Message(err.to_string())
+            })?;
+            match self
+                .pending_read
+                .as_ref()
+                .expect("parked read")
+                .receiver
+                .try_recv()
+            {
+                Ok(Ok(())) => {
+                    // Take before unpacking so an unpack error cannot leave a
+                    // consumed ticket parked and previews disabled for the run.
+                    let ticket = self.pending_read.take().expect("parked read");
+                    let result = self.unpack_read(&ticket)?;
+                    self.cached_uncertainty = result.uncertainty;
+                    self.last_preview = Instant::now();
+                    self.previews += 1;
+                    published = Some(result);
+                }
+                Ok(Err(err)) => {
+                    // A failed map is not proof of device loss — the queue
+                    // waits diagnose that; evicting here drops a healthy
+                    // device for a recoverable error class.
+                    self.pending_read = None;
+                    return Err(ComputeError::Message(err.to_string()));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(err) => {
+                    self.pending_read = None;
+                    return Err(ComputeError::Message(err.to_string()));
+                }
             }
         }
         if cancel.is_cancelled() {
+            self.inflight.clear();
+            self.pending_read = None;
+            return Ok(Slice::Cancelled);
+        }
+        if self.next >= self.histories {
+            // finish()'s staged copy sits behind every queued chunk — its map
+            // landing certifies all transport retired.
+            self.inflight.clear();
+            self.pending_read = None;
+            let result = match self.finish(cancel) {
+                // A cancel landing mid-read is still a cancel, not a failed
+                // run — the task's cancel flag is the truth.
+                Err(err) if cancel.is_cancelled() && err.to_string() == "cancelled" => {
+                    return Ok(Slice::Cancelled);
+                }
+                other => other?,
+            };
+            self.finished = true;
+            return Ok(Slice::Ready(result));
+        }
+        // Pace the queue: wait on the oldest submission only once the window
+        // is full. Younger chunks stay in flight so a sibling run's poll
+        // always finds GPU work queued.
+        let mut blocked = Duration::ZERO;
+        while self.inflight.len() >= MAX_INFLIGHT {
+            blocked += self.wait_fence(cancel)?;
+            if cancel.is_cancelled() {
+                self.inflight.clear();
+                self.pending_read = None;
+                return Ok(Slice::Cancelled);
+            }
+        }
+        self.chunk = adapt_chunk(self.chunk, self.floor, self.cap, blocked, budget);
+        // The first chunk is the rough cube. Later copies are a few times a
+        // second, so the view can sharpen while the next chunk is in flight.
+        let fresh = self.next > 0
+            && self.pending_read.is_none()
+            && (self.previews == 0 || self.last_preview.elapsed() >= PREVIEW_GAP);
+        if fresh {
+            // The copies land before the next chunk's submission, so the map
+            // resolves while the GPU is already back on transport. The
+            // ticket parks — a later step collects it without waiting.
+            self.pending_read = Some(self.begin_read(
+                2,
+                1.0 / (self.next.max(1) as f32),
+                self.next / self.per_batch.max(1),
+                self.next.max(1),
+            )?);
+        }
+        if cancel.is_cancelled() {
+            self.pending_read = None;
             return Ok(Slice::Cancelled);
         }
         let end = self.next.saturating_add(self.chunk).min(self.histories);
         self.submit_until(end, Some(cancel));
         if cancel.is_cancelled() {
+            self.inflight.clear();
+            self.pending_read = None;
             return Ok(Slice::Cancelled);
         }
-        self.inflight = true;
         // A stale picture is not copied again. The view paints the last copy
         // while the next chunk keeps running.
         Ok(Slice::Pending(published))
@@ -642,123 +1180,308 @@ impl Live {
             self.queue.write_buffer(&self.params, 0, &self.base);
             self.queue
                 .write_buffer(&self.ledger, 56, &0u32.to_le_bytes());
-            dispatch(
-                &self.device,
-                &self.queue,
-                &self.transport_pipe,
-                &self.transport_group,
-                count.div_ceil(64),
-                1,
-            );
-            self.next += count;
-            if self.next.is_multiple_of(self.per_batch) {
+            // The run's last submission folds even off a batch boundary —
+            // a u32::MAX target is no per_batch multiple, and its tail
+            // batch still counts toward dose_sq and the stats sample.
+            let fold = self
+                .next
+                .saturating_add(count)
+                .is_multiple_of(self.per_batch)
+                || self.next.saturating_add(count) >= self.histories;
+            if fold {
                 self.queue.write_buffer(
                     &self.fold_params,
                     0,
                     &fold_bytes(self.nvox as u32, 0, self.scale, 1.0),
                 );
-                let (x, y) = fold_groups(self.nvox);
-                dispatch(
-                    &self.device,
-                    &self.queue,
-                    &self.fold_pipe,
-                    &self.fold_group,
-                    x,
-                    y,
-                );
             }
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.transport_pipe);
+                pass.set_bind_group(0, &self.transport_group, &[]);
+                pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+                if fold {
+                    pass.set_pipeline(&self.fold_pipe);
+                    pass.set_bind_group(0, &self.fold_group, &[]);
+                    let (x, y) = fold_groups(self.nvox);
+                    pass.dispatch_workgroups(x, y, 1);
+                }
+            }
+            let index = self.queue.submit(Some(encoder.finish()));
+            record_submit(&self.gpu, &index);
+            self.inflight.push_back((index, count));
+            self.next += count;
         }
     }
 
-    fn wait_fence(&self, cancel: &Cancel) -> Result<Duration, ComputeError> {
-        let started = Instant::now();
+    /// Wait on the oldest in-flight submission and pop it. Callers bound the
+    /// window before calling, so the queue keeps the rest of the chunks.
+    fn wait_fence(&mut self, cancel: &Cancel) -> Result<Duration, ComputeError> {
+        let Some((index, _)) = self.inflight.pop_front() else {
+            return Ok(Duration::ZERO);
+        };
+        let mut started = Instant::now();
         loop {
             if cancel.is_cancelled() {
                 return Ok(started.elapsed());
             }
+            if started.elapsed() > Duration::from_secs(30) && head_stuck(&self.device, &self.gpu) {
+                // This run's submission retires only after every earlier
+                // submission on the shared queue — the flat bound alone
+                // can't tell sibling backlog (cancelled runs leave their
+                // chunks queued) from a wedged device, so probe the queue's
+                // oldest submission before striking.
+                if self
+                    .gpu
+                    .timeouts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= 2
+                {
+                    gpu_lost(&self.gpu);
+                }
+                return Err(ComputeError::Message(
+                    "GPU submission did not retire".into(),
+                ));
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                // Queue alive, just backlogged — restart the window.
+                started = Instant::now();
+            }
             // A short wait so a new voxel size can abandon this chunk instead of
-            // sitting behind the rest of the histories already queued.
+            // sitting behind the rest of the histories already queued. Only
+            // this run's submission is awaited — a sibling run's queued chunk
+            // must not stall this step.
             match self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(index.clone()),
                 timeout: Some(Duration::from_millis(50)),
             }) {
-                Ok(_) => return Ok(started.elapsed()),
+                Ok(_) => {
+                    self.gpu
+                        .timeouts
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(started.elapsed());
+                }
                 Err(wgpu::PollError::Timeout) => continue,
-                Err(err) => return Err(ComputeError::Message(err.to_string())),
+                Err(err) => {
+                    gpu_lost(&self.gpu);
+                    return Err(ComputeError::Message(err.to_string()));
+                }
             }
         }
     }
 
-    fn preview(&self) -> Result<McResult, ComputeError> {
-        let gain = 1.0 / (self.next.max(1) as f32);
+    /// Fold + stats + one staged copy of everything a result needs, submitted
+    /// as a single command buffer. The returned ticket's map completes once
+    /// that submission retires — later submissions may still be running.
+    fn begin_read(
+        &self,
+        mode: i32,
+        gain: f32,
+        batches: u32,
+        histories: u32,
+    ) -> Result<ReadTicket, ComputeError> {
         self.queue.write_buffer(
             &self.fold_params,
             0,
-            &fold_bytes(self.nvox as u32, 2, self.scale, gain),
+            &fold_bytes(self.nvox as u32, mode, self.scale, gain),
         );
-        let (x, y) = fold_groups(self.nvox);
-        dispatch(
-            &self.device,
-            &self.queue,
-            &self.fold_pipe,
-            &self.fold_group,
-            x,
-            y,
-        );
-        self.read_result(self.next.max(1))
+        let mut stat_words = [0u8; 20];
+        stat_words[16..20].copy_from_slice(&batches.to_le_bytes());
+        self.queue.write_buffer(&self.stats, 0, &stat_words);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (self.nvox * 4 + 80 + if self.score_let { self.nvox * 16 } else { 0 }) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            let (x, y) = fold_groups(self.nvox);
+            pass.set_pipeline(&self.fold_pipe);
+            pass.set_bind_group(0, &self.fold_group, &[]);
+            pass.dispatch_workgroups(x, y, 1);
+            pass.set_pipeline(&self.stats_peak_pipe);
+            pass.dispatch_workgroups(x, y, 1);
+            pass.set_pipeline(&self.stats_rel_pipe);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        let nvox4 = (self.nvox * 4) as u64;
+        encoder.copy_buffer_to_buffer(&self.out, 0, &staging, 0, nvox4);
+        encoder.copy_buffer_to_buffer(&self.stats, 0, &staging, nvox4, 16);
+        encoder.copy_buffer_to_buffer(&self.ledger, 0, &staging, nvox4 + 16, 64);
+        if self.score_let {
+            encoder.copy_buffer_to_buffer(
+                &self.let_buf,
+                0,
+                &staging,
+                nvox4 + 80,
+                (self.nvox * 16) as u64,
+            );
+        }
+        let index = self.queue.submit(Some(encoder.finish()));
+        record_submit(&self.gpu, &index);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        Ok(ReadTicket {
+            index,
+            staging,
+            receiver,
+            histories,
+        })
     }
 
-    fn finish(&mut self) -> Result<McResult, ComputeError> {
-        let gain = 1.0 / (self.histories.max(1) as f32);
-        self.queue.write_buffer(
-            &self.fold_params,
-            0,
-            &fold_bytes(self.nvox as u32, 1, self.scale, gain),
-        );
-        let (x, y) = fold_groups(self.nvox);
-        dispatch(
-            &self.device,
-            &self.queue,
-            &self.fold_pipe,
-            &self.fold_group,
-            x,
-            y,
-        );
-        let result = self.read_result(self.histories.max(1))?;
-        self.cached = Some(result.clone());
-        self.finished = true;
-        Ok(result)
+    fn collect_read(&self, ticket: &ReadTicket, cancel: &Cancel) -> Result<McResult, ComputeError> {
+        // Only the copy submission is awaited: a transport chunk submitted
+        // after it keeps the GPU busy while the dose is on its way back.
+        let mut started = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ComputeError::Message("cancelled".into()));
+            }
+            if started.elapsed() > Duration::from_secs(30) && head_stuck(&self.device, &self.gpu) {
+                // This run's submission retires only after every earlier
+                // submission on the shared queue — the flat bound alone
+                // can't tell sibling backlog from a wedged device, so probe
+                // the queue's oldest submission before striking.
+                if self
+                    .gpu
+                    .timeouts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= 2
+                {
+                    gpu_lost(&self.gpu);
+                }
+                return Err(ComputeError::Message(
+                    "GPU submission did not retire".into(),
+                ));
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                started = Instant::now();
+            }
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(ticket.index.clone()),
+                timeout: Some(Duration::from_millis(50)),
+            }) {
+                Ok(_) => {}
+                Err(wgpu::PollError::Timeout) => {}
+                Err(err) => {
+                    gpu_lost(&self.gpu);
+                    return Err(ComputeError::Message(err.to_string()));
+                }
+            }
+            match ticket.receiver.try_recv() {
+                Ok(result) => {
+                    if let Err(err) = result {
+                        // A failed map is not proof of device loss — same
+                        // policy the preview path uses; the wait probes
+                        // diagnose a real wedge instead.
+                        return Err(ComputeError::Message(err.to_string()));
+                    }
+                    self.gpu
+                        .timeouts
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                // The retired index makes Wait return instantly — the map
+                // callback can lag a poll behind it, so pace the retry or an
+                // instant-Ok/Empty loop spins a core until the 30 s bound.
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(err) => {
+                    gpu_lost(&self.gpu);
+                    return Err(ComputeError::Message(err.to_string()));
+                }
+            }
+        }
+        self.unpack_read(ticket)
     }
 
-    fn read_result(&self, histories: u32) -> Result<McResult, ComputeError> {
-        let dose = read_f32(&self.device, &self.queue, &self.out, self.nvox)?;
-        let dose_sum = read_f32(&self.device, &self.queue, &self.sum, self.nvox)?;
-        let dose_sq = read_f32(&self.device, &self.queue, &self.sq, self.nvox)?;
-        let raw = read_u32(&self.device, &self.queue, &self.ledger, 16)?;
-        let histories = histories.max(1);
+    /// The mapped staging buffer becomes the result: dose cube, uncertainty,
+    /// ledger, LET — then unmapped. Only called after the map has landed.
+    fn unpack_read(&self, ticket: &ReadTicket) -> Result<McResult, ComputeError> {
+        let mapped = ticket.staging.slice(..).get_mapped_range().map_err(|err| {
+            gpu_lost(&self.gpu);
+            ComputeError::Message(err.to_string())
+        })?;
+        let nvox4 = self.nvox * 4;
+        let dose: Vec<f32> = mapped[..nvox4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        let stat = &mapped[nvox4..nvox4 + 16];
+        let rel_sum =
+            (u64::from(u32_le(stat, 1)) | (u64::from(u32_le(stat, 2)) << 32)) as f64 / 1e6;
+        let rel_count = u64::from(u32_le(stat, 3));
+        let raw = &mapped[nvox4 + 16..nvox4 + 80];
         let mut ledger_mev = [0.0f32; 6];
         for i in 0..6 {
-            let lo = u64::from(raw[i * 2]);
-            let hi = u64::from(raw[i * 2 + 1]);
-            let quanta = ((hi << 32) | lo) as i64;
-            ledger_mev[i] = (quanta as f64 * QUANTUM_MEV / f64::from(histories)) as f32;
+            let quanta = pack_i64(u32_le(raw, i * 2), u32_le(raw, i * 2 + 1));
+            ledger_mev[i] = (quanta as f64 * QUANTUM_MEV / f64::from(ticket.histories)) as f32;
         }
         let let_d = if self.score_let {
-            read_let(&self.device, &self.queue, &self.let_buf, self.nvox)?
+            let region = &mapped[nvox4 + 80..nvox4 + 80 + self.nvox * 16];
+            let mut out = vec![0.0f32; self.nvox];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let words = &region[i * 16..i * 16 + 16];
+                let den = pack_i64(u32_le(words, 2), u32_le(words, 3));
+                if den > 0 {
+                    let num = pack_i64(u32_le(words, 0), u32_le(words, 1));
+                    *slot = (num as f64 / den as f64) as f32;
+                }
+            }
+            out
         } else {
             Vec::new()
         };
+        drop(mapped);
+        ticket.staging.unmap();
         Ok(McResult {
             volume: Volume {
                 origin: self.origin,
                 shape: self.shape,
-                voxel: self.voxel,
+                spacing: self.spacing,
                 values: dose,
             },
-            uncertainty: uncertainty(&dose_sum, &dose_sq, histories / self.per_batch.max(1)),
+            histories: ticket.histories,
+            uncertainty: if rel_count == 0 {
+                0.0
+            } else {
+                (rel_sum / rel_count as f64) as f32
+            },
             ledger: ledger_mev,
             let_d,
         })
+    }
+
+    fn finish(&mut self, cancel: &Cancel) -> Result<McResult, ComputeError> {
+        // A preview parked by an earlier step() is stale the moment the
+        // final fold starts — an extend() after drain() must not publish it.
+        self.pending_read = None;
+        let ticket = self.begin_read(
+            1,
+            1.0 / (self.histories.max(1) as f32),
+            self.histories.max(1).div_ceil(self.per_batch.max(1)),
+            self.histories.max(1),
+        )?;
+        let result = self.collect_read(&ticket, cancel)?;
+        self.cached_uncertainty = result.uncertainty;
+        self.cached = Some(result.clone());
+        self.finished = true;
+        Ok(result)
     }
 }
 
@@ -778,28 +1501,6 @@ fn batch_count(histories: u32) -> u32 {
     histories.max(10)
 }
 
-fn uncertainty(sum: &[f32], sq: &[f32], batches: u32) -> f32 {
-    let peak = sum.iter().copied().fold(0.0f32, f32::max);
-    if peak <= 0.0 || batches == 0 {
-        return 0.0;
-    }
-    let n = batches as f32;
-    let mut total = 0.0f64;
-    let mut count = 0u32;
-    for (dose, square) in sum.iter().zip(sq) {
-        if *dose > 0.5 * peak {
-            let rel = (n * (square * n / (dose * dose) - 1.0)).max(0.0).sqrt() / n;
-            total += f64::from(rel);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        0.0
-    } else {
-        (total / f64::from(count)) as f32
-    }
-}
-
 fn write_params(bytes: &mut [u8], launch: &Launch, nspots: usize) {
     write_i32(bytes, 0, launch.mode);
     write_u32(bytes, 1, launch.flags);
@@ -809,9 +1510,15 @@ fn write_params(bytes: &mut [u8], launch: &Launch, nspots: usize) {
     write_f32(bytes, 5, launch.spacing_cm[0]);
     write_f32(bytes, 6, launch.spacing_cm[1]);
     write_f32(bytes, 7, launch.spacing_cm[2]);
-    write_i32(bytes, 8, launch.shape[0] as i32);
-    write_i32(bytes, 9, launch.shape[1] as i32);
-    write_i32(bytes, 10, launch.shape[2] as i32);
+    // The shader sees the same clamped dims the buffers were sized with —
+    // a zero dim here makes every voxel_index() call return -1.
+    write_i32(bytes, 8, launch.shape[0].clamp(1, i32::MAX as usize) as i32);
+    write_i32(bytes, 9, launch.shape[1].clamp(1, i32::MAX as usize) as i32);
+    write_i32(
+        bytes,
+        10,
+        launch.shape[2].clamp(1, i32::MAX as usize) as i32,
+    );
     write_f32(bytes, 11, launch.depth_cm);
     write_f32(bytes, 12, launch.wet_cm);
     write_i32(bytes, 13, launch.medium);
@@ -913,23 +1620,24 @@ fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     module: &wgpu::ShaderModule,
+    entry: &str,
 ) -> wgpu::ComputePipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
     });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
         layout: Some(&pipeline_layout),
         module,
-        entry_point: Some("main"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     })
 }
 
-fn storage_init(device: &wgpu::Device, bytes: &[u8]) -> wgpu::Buffer {
+fn storage_init(device: &wgpu::Device, bytes: &[u8]) -> Result<wgpu::Buffer, ComputeError> {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: bytes.len().max(4) as u64,
@@ -939,11 +1647,13 @@ fn storage_init(device: &wgpu::Device, bytes: &[u8]) -> wgpu::Buffer {
         mapped_at_creation: true,
     });
     {
-        let mut mapped = buffer.slice(..).get_mapped_range_mut();
-        mapped[..bytes.len()].copy_from_slice(bytes);
+        let mut mapped = buffer.slice(..).get_mapped_range_mut().map_err(|_| {
+            ComputeError::Message("the GPU device was lost mapping a buffer".into())
+        })?;
+        mapped.slice(..bytes.len()).copy_from_slice(bytes);
     }
     buffer.unmap();
-    buffer
+    Ok(buffer)
 }
 
 fn storage_zero(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -988,37 +1698,12 @@ fn bind(
     })
 }
 
-fn dispatch(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    group: &wgpu::BindGroup,
-    x: u32,
-    y: u32,
-) {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
-        pass.dispatch_workgroups(x.max(1), y.max(1), 1);
-    }
-    queue.submit(Some(encoder.finish()));
-}
-
-fn read_f32(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<f32>, ComputeError> {
-    let bytes = read_bytes(device, queue, buffer, count * 4)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect())
+fn u32_le(bytes: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[index * 4..index * 4 + 4]
+            .try_into()
+            .expect("u32 word"),
+    )
 }
 
 fn pack_i64(lo: u32, hi: u32) -> i64 {
@@ -1028,106 +1713,38 @@ fn pack_i64(lo: u32, hi: u32) -> i64 {
     i64::from_le_bytes(bytes)
 }
 
-/// Dose-weighted LET, keV/µm. Each voxel is two little-endian i64 quanta: E×LET, then E.
-fn read_let(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    nvox: usize,
-) -> Result<Vec<f32>, ComputeError> {
-    let raw = read_u32(device, queue, buffer, nvox * 4)?;
-    let mut out = vec![0.0f32; nvox];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let den = pack_i64(raw[i * 4 + 2], raw[i * 4 + 3]);
-        if den > 0 {
-            let num = pack_i64(raw[i * 4], raw[i * 4 + 1]);
-            *slot = (num as f64 / den as f64) as f32;
-        }
-    }
-    Ok(out)
-}
-
-fn read_u32(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<u32>, ComputeError> {
-    let bytes = read_bytes(device, queue, buffer, count * 4)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
-}
-
-fn read_bytes(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    size: usize,
-) -> Result<Vec<u8>, ComputeError> {
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: size as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size as u64);
-    queue.submit(Some(encoder.finish()));
-    let (sender, receiver) = std::sync::mpsc::channel();
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-    // Short waits, same as a running chunk. An indefinite poll holds the shared
-    // device, so a new voxel size cannot cancel until that read finishes.
-    loop {
-        match device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_millis(50)),
-        }) {
-            Ok(_) => break,
-            Err(wgpu::PollError::Timeout) => continue,
-            Err(err) => return Err(ComputeError::Message(err.to_string())),
-        }
-    }
-    receiver
-        .recv()
-        .map_err(|err| ComputeError::Message(err.to_string()))?
-        .map_err(|err| ComputeError::Message(err.to_string()))?;
-    let mapped = staging.slice(..).get_mapped_range();
-    let out = mapped.to_vec();
-    drop(mapped);
-    staging.unmap();
-    Ok(out)
-}
-
-async fn mc_device() -> Result<(wgpu::Device, wgpu::Queue), ComputeError> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .await
-        .map_err(|err| match err {
-            wgpu::RequestAdapterError::NotFound { .. } => ComputeError::NoAdapter,
-            other => ComputeError::Message(other.to_string()),
-        })?;
+async fn mc_device() -> Result<(wgpu::Device, wgpu::Queue, String), ComputeError> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    // The only GPU waits with no deadline — a wedged driver would park the
+    // worker thread forever, past cancel and join.
+    let adapter = tokio::time::timeout(
+        Duration::from_secs(30),
+        instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+    )
+    .await
+    .map_err(|_| ComputeError::Message("the GPU adapter request timed out".into()))?
+    .map_err(|err| match err {
+        wgpu::RequestAdapterError::NotFound { .. } => ComputeError::NoAdapter,
+        other => ComputeError::Message(other.to_string()),
+    })?;
     let limits = adapter.limits();
     if limits.max_storage_buffers_per_shader_stage < 9 {
         return Err(ComputeError::Message(
             "this GPU allows fewer than 9 storage buffers".into(),
         ));
     }
-    adapter
-        .request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = tokio::time::timeout(
+        Duration::from_secs(30),
+        adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: limits,
             ..Default::default()
-        })
-        .await
-        .map_err(|err| ComputeError::Message(err.to_string()))
+        }),
+    )
+    .await
+    .map_err(|_| ComputeError::Message("the GPU device request timed out".into()))?
+    .map_err(|err| ComputeError::Message(err.to_string()))?;
+    let info = adapter.get_info();
+    Ok((device, queue, format!("{} / {:?}", info.name, info.backend)))
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -1140,6 +1757,102 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn probe_leo_transport_timing() {
+        use std::time::Instant;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        let study_path = base.join("LEO-32");
+        if !study_path.is_dir() {
+            return;
+        }
+        let t0 = Instant::now();
+        let options =
+            serde_json::json!({ "study": study_path.to_string_lossy(), "histories": "1000000" });
+        let inputs =
+            scan_kit_io::patient_view::patient_inputs(&study_path, &[], &options).expect("inputs");
+        eprintln!("inputs: {:?}", t0.elapsed());
+        let request = scan_kit_io::patient_view::patient_request(&inputs).expect("request");
+        eprintln!("request: {:?}", t0.elapsed());
+        let job = scan_kit_core::McJob::Patient(request);
+        let mut run = crate::mc::McRun::open(&job).expect("open");
+        eprintln!("open: {:?}", t0.elapsed());
+        let cancel = scan_kit_core::Cancel::new();
+        for round in 0..40 {
+            match run.poll(std::time::Duration::from_secs(5), &cancel) {
+                crate::mc::Poll::Ready(result) => {
+                    eprintln!(
+                        "ready after round {round}: {:?} uncertainty={}",
+                        t0.elapsed(),
+                        result.uncertainty
+                    );
+                    let t2 = Instant::now();
+                    let run = scan_kit_io::patient_view::dose_from_result(&inputs, Some(result));
+                    eprintln!("dose_from_result: {:?}", t2.elapsed());
+                    let t3 = Instant::now();
+                    let metrics =
+                        scan_kit_io::patient_view::metrics(&inputs, &run, &serde_json::json!({}));
+                    eprintln!(
+                        "metrics: {:?} gamma={:?}",
+                        t3.elapsed(),
+                        metrics.gamma.as_ref().map(|g| g.rate)
+                    );
+                    return;
+                }
+                crate::mc::Poll::Failed(message) => {
+                    eprintln!("FAILED round {round}: {message} at {:?}", t0.elapsed());
+                    return;
+                }
+                crate::mc::Poll::Cancelled => {
+                    eprintln!("cancelled round {round}");
+                    return;
+                }
+                crate::mc::Poll::Pending { .. } => {
+                    if round % 4 == 0 {
+                        eprintln!("round {round} pending: {:?}", t0.elapsed());
+                    }
+                }
+            }
+        }
+        eprintln!("never finished in 40 rounds: {:?}", t0.elapsed());
+    }
+
+    /// Real-world upright validation: LEO cases are seated-position RayStation
+    /// exports. The MC recalculation is gamma'd against the TPS dose in the
+    /// same frame — a wrong SITTING support matrix scatters the dose away
+    /// from the reference and gamma collapses. Ignored: needs a GPU and the
+    /// local test_data folder.
+    #[test]
+    #[ignore]
+    fn upright_real_world_gamma() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        for case in ["LEO-32", "LEO-42"] {
+            let study_path = base.join(case);
+            if !study_path.is_dir() {
+                continue;
+            }
+            let options = serde_json::json!({ "study": study_path.to_string_lossy(), "histories": "1000000" });
+            let inputs = scan_kit_io::patient_view::patient_inputs(&study_path, &[], &options)
+                .expect("inputs");
+            let run = scan_kit_io::patient_view::transport(
+                &inputs,
+                Some(&|job| crate::mc::run_mc(job).map_err(|err| err.to_string())),
+            )
+            .expect("transport");
+            let metrics = scan_kit_io::patient_view::metrics(&inputs, &run, &serde_json::json!({}));
+            let gamma = metrics.gamma.expect("production gamma");
+            eprintln!(
+                "{case}: production gamma {}/{}mm = {:.2}% ({}/{})",
+                gamma.dose_pct, gamma.dta_mm, gamma.rate, gamma.passed, gamma.scored
+            );
+            assert!(
+                gamma.rate > 90.0,
+                "{case} gamma {:.2}% — orientation wrong?",
+                gamma.rate
+            );
+        }
+    }
+
     use super::*;
 
     fn validate(source: &str) {
@@ -1178,7 +1891,9 @@ mod tests {
             shape: [24, 24, 55],
         };
         match run_mc(&McJob::Slab(request)) {
-            Err(ComputeError::NoAdapter) => {}
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+            }
             Err(err) => panic!("{err}"),
             Ok(result) => {
                 let volume = &result.volume;
@@ -1193,7 +1908,7 @@ mod tests {
                         peak_z = z;
                     }
                 }
-                let depth = -volume.origin[2] - (peak_z as f32 + 0.5) * volume.voxel;
+                let depth = -volume.origin[2] - (peak_z as f32 + 0.5) * volume.axis(2);
                 assert!(peak > 0.0, "no dose");
                 assert!(
                     (30.0..50.0).contains(&depth),
@@ -1223,7 +1938,7 @@ mod tests {
         let nvox = shape[0] * shape[1] * shape[2];
         let request = PatientRequest {
             spots: spot.to_vec(),
-            protons: vec![scan_kit_io::protons_per_mu(100.0)],
+            protons: vec![scan_kit_io::protons_per_mu(100.0).expect("protons")],
             beams: beam.to_vec(),
             material: vec![0; nvox],
             density: vec![1.0; nvox],
@@ -1237,7 +1952,9 @@ mod tests {
             let_water: false,
         };
         match run_mc(&McJob::Patient(request)) {
-            Err(ComputeError::NoAdapter) => {}
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+            }
             Err(err) => panic!("{err}"),
             Ok(result) => {
                 let [nx, ny, nz] = result.volume.shape;
@@ -1256,7 +1973,7 @@ mod tests {
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .unwrap();
                 let from_iso =
-                    result.volume.origin[1] + (peak_y as f32 + 0.5) * result.volume.voxel;
+                    result.volume.origin[1] + (peak_y as f32 + 0.5) * result.volume.axis(1);
                 assert!(peak > 0.0, "no dose");
                 assert!(
                     (40.0..110.0).contains(&from_iso),
@@ -1284,6 +2001,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_zero_axis_still_bounds_the_empty_path() {
+        // The empty-path cap used to read the unclamped shape — a zero dim
+        // hid a usize::MAX allocation behind it.
+        let mut request = slab(0);
+        request.protons = Vec::new();
+        request.shape = [0, usize::MAX, usize::MAX];
+        assert!(McRun::open(&McJob::Slab(request)).is_err());
+        let mut request = slab(0);
+        request.protons = Vec::new();
+        request.shape = [0, 50_000, 50_000];
+        assert!(McRun::open(&McJob::Slab(request)).is_err());
+    }
+
+    #[test]
+    fn a_zero_source_sigma_beam_is_rejected() {
+        let spot = scan_kit_io::spot_record(100.0, 0.0, 0.0, 0.0, 0.0, f32::NAN).expect("spot");
+        let mut beam = scan_kit_io::beam_record(0.0, 0.0, "HFS", [0.0, 0.0, 0.0]).expect("beam");
+        // smx is a divisor in the shader — a non-positive value makes a NaN
+        // or a mirrored-frame particle that still deposits.
+        beam[13] = 0.0;
+        let shape = [2usize, 2, 2];
+        let nvox = 8;
+        let request = PatientRequest {
+            spots: spot.to_vec(),
+            protons: vec![scan_kit_io::protons_per_mu(100.0).expect("protons")],
+            beams: beam.to_vec(),
+            material: vec![0; nvox],
+            density: vec![1.0; nvox],
+            spacing_mm: [2.0; 3],
+            origin_mm: [-2.0; 3],
+            shape,
+            histories: 4_000,
+            seed: 1,
+            dose_to_water: true,
+            score_let: false,
+            let_water: false,
+        };
+        assert!(McRun::open(&McJob::Patient(request.clone())).is_err());
+        // A negative sigma is finite — and produces a mirrored beam frame
+        // whose deposits are finite and silently wrong.
+        let mut request = request;
+        request.beams[13] = -1.0;
+        assert!(McRun::open(&McJob::Patient(request)).is_err());
     }
 
     fn slab(histories: u32) -> SlabRequest {
@@ -1323,7 +2086,10 @@ mod tests {
         let _gpu = super::hold_gpu();
         let job = McJob::Slab(slab(60_000));
         let one = match run_mc(&job) {
-            Err(ComputeError::NoAdapter) => return,
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+                return;
+            }
             Err(err) => panic!("{err}"),
             Ok(result) => result,
         };
@@ -1354,13 +2120,22 @@ mod tests {
         assert!(quiet > 0, "every poll republished the cube");
         assert_eq!(ready.volume.values, one.volume.values);
         assert_eq!(ready.ledger, one.ledger);
+        assert_eq!(ready.uncertainty, one.uncertainty);
+        assert!(
+            (0.0..0.5).contains(&one.uncertainty),
+            "uncertainty {} out of range",
+            one.uncertainty
+        );
     }
 
     #[test]
     fn raised_target_resumes_a_finished_run() {
         let _gpu = super::hold_gpu();
         let mut run = match McRun::open(&McJob::Slab(slab(30_000))) {
-            Err(ComputeError::NoAdapter) => return,
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+                return;
+            }
             Err(err) => panic!("{err}"),
             Ok(run) => run,
         };
@@ -1397,7 +2172,10 @@ mod tests {
     fn cancel_after_a_preview_publishes_nothing_further() {
         let _gpu = super::hold_gpu();
         let mut run = match McRun::open(&McJob::Slab(slab(8_000))) {
-            Err(ComputeError::NoAdapter) => return,
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+                return;
+            }
             Err(err) => panic!("{err}"),
             Ok(run) => run,
         };
@@ -1421,5 +2199,169 @@ mod tests {
             run.poll(Duration::from_micros(100), &cancel),
             Poll::Cancelled
         ));
+    }
+
+    #[test]
+    fn an_empty_result_matches_its_volume_shape() {
+        // A zero axis is clamped per-dimension — values must follow the
+        // clamped shape, not the raw product (was 16 voxels with len 1).
+        let result = empty_result(&Launch {
+            spots: Vec::new(),
+            protons: 0.0,
+            mode: 0,
+            flags: 0,
+            origin_cm: [0.0; 3],
+            spacing_cm: [1.0; 3],
+            shape: [4, 0, 4],
+            depth_cm: 0.0,
+            wet_cm: 0.0,
+            medium: 0,
+            histories: 0,
+            seed: 0,
+            material: Vec::new(),
+            density: Vec::new(),
+            beams: Vec::new(),
+            origin_mm: [0.0; 3],
+        });
+        let [nx, ny, nz] = result.volume.shape;
+        assert_eq!(result.volume.values.len(), nx * ny * nz);
+    }
+
+    #[test]
+    fn patient_launch_rejects_bad_payloads() {
+        fn request() -> PatientRequest {
+            // spots[2] is the energy — it must be inside the table range
+            // (0, 400] for later checks to be reached.
+            let mut spots = vec![0.0; 40];
+            spots[2] = 100.0;
+            PatientRequest {
+                spots,
+                protons: vec![1.0],
+                // A real record — an all-zero one is itself invalid (smx/smy
+                // are shader divisors and a zero produces a NaN particle).
+                beams: scan_kit_io::beam_record(0.0, 0.0, "HFS", [0.0, 0.0, 0.0])
+                    .unwrap()
+                    .to_vec(),
+                material: vec![0; 8],
+                density: vec![1.0; 8],
+                spacing_mm: [1.0, 1.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                shape: [2, 2, 2],
+                histories: 1,
+                seed: 1,
+                dose_to_water: false,
+                score_let: false,
+                let_water: false,
+            }
+        }
+        // Sub-clamp CT spacing is measured geometry — the launch must
+        // preserve it exactly rather than stretching the tissue volume.
+        let mut fine = request();
+        fine.spacing_mm = [0.1, 0.1, 0.1];
+        let launch = patient_launch(&fine).expect("launch");
+        assert_eq!(launch.spacing_cm, [0.01, 0.01, 0.01]);
+        // An axis past 2^23 rounds in the shader's f32 boundary compare —
+        // slab mode already rejects it, patient mode must too.
+        let mut huge = request();
+        huge.shape = [(1 << 23) + 1, 1, 1];
+        huge.material = vec![0; (1 << 23) + 1];
+        huge.density = vec![1.0; (1 << 23) + 1];
+        assert!(patient_launch(&huge).is_err());
+        let mut bad = request();
+        bad.material[0] = 250;
+        assert!(patient_launch(&bad).is_err());
+        let mut bad = request();
+        bad.density[0] = -1.0;
+        assert!(patient_launch(&bad).is_err());
+        let mut bad = request();
+        bad.density[0] = f32::NAN;
+        assert!(patient_launch(&bad).is_err());
+        let mut bad = request();
+        bad.spots[6] = 2.0;
+        assert!(patient_launch(&bad).is_err());
+        // A NaN beam record would poison the GPU-side rotation silently.
+        let mut bad = request();
+        bad.beams[0] = f32::NAN;
+        assert!(patient_launch(&bad).is_err());
+        // Empty beams is legal input — this case errors because spot 0's
+        // beam index references a beam that is not there.
+        let mut bad = request();
+        bad.beams = Vec::new();
+        assert_eq!(
+            patient_launch(&bad).err().unwrap().to_string(),
+            "spot beam index out of range"
+        );
+        let mut bad = request();
+        bad.beams = vec![0.0; 8];
+        assert!(patient_launch(&bad).is_err());
+        // A non-finite field anywhere in the 40-float record fails, not just
+        // the beam index — the shader consumes energy/phase-space fields too.
+        let mut bad = request();
+        bad.spots[20] = f32::INFINITY;
+        assert!(patient_launch(&bad).is_err());
+        // A range-shifter material index past the media table fails.
+        let mut bad = request();
+        bad.spots[32] = 1.0;
+        bad.spots[34] = 99.0;
+        assert!(patient_launch(&bad).is_err());
+        // +inf survives .max() floors and NaN passes untouched — the grid
+        // scalars must be finite or the shader deposits indeterminate voxels.
+        let mut bad = request();
+        bad.spacing_mm[0] = f32::INFINITY;
+        assert!(patient_launch(&bad).is_err());
+        let mut bad = request();
+        bad.origin_mm[1] = f32::NAN;
+        assert!(patient_launch(&bad).is_err());
+        // beams[12] is the nozzle distance — <= 0 is finite, wrong geometry.
+        let mut bad = request();
+        bad.beams[12] = -1.0;
+        assert!(patient_launch(&bad).is_err());
+        // spots[4] is the Gaussian mixture share — outside [0,1] the shader
+        // silently samples one tail forever.
+        let mut bad = request();
+        bad.spots[4] = 2.0;
+        assert!(patient_launch(&bad).is_err());
+        assert!(patient_launch(&request()).is_ok());
+    }
+
+    #[test]
+    fn slab_launch_rejects_non_finite_scalars() {
+        // The .max() floors pass +inf through and origin goes unchecked.
+        for bad in [f32::INFINITY, f32::NAN] {
+            assert!(slab_launch(&SlabRequest {
+                spread_pct: bad,
+                ..slab(1)
+            })
+            .is_err());
+            assert!(slab_launch(&SlabRequest {
+                voxel_mm: bad,
+                ..slab(1)
+            })
+            .is_err());
+            assert!(slab_launch(&SlabRequest {
+                depth_mm: bad,
+                ..slab(1)
+            })
+            .is_err());
+            assert!(slab_launch(&SlabRequest {
+                wet_mm: bad,
+                ..slab(1)
+            })
+            .is_err());
+            assert!(slab_launch(&SlabRequest {
+                origin: [bad, 0.0, 0.0],
+                ..slab(1)
+            })
+            .is_err());
+        }
+        // A non-finite spot sigma drops the spot like a non-finite energy —
+        // with one spot the launch then has no protons, not an inf sigma.
+        let dropped = slab_launch(&SlabRequest {
+            sx: vec![f32::INFINITY],
+            ..slab(1)
+        })
+        .unwrap();
+        assert!(dropped.spots.is_empty());
+        assert!(slab_launch(&slab(1)).is_ok());
     }
 }

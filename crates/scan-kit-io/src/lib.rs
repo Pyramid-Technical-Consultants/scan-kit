@@ -21,6 +21,7 @@ mod phantom;
 mod remote;
 pub mod report;
 mod runner;
+pub use runner::DOWNLOAD_BUSY_ERR;
 mod session_capture;
 mod source;
 mod store;
@@ -31,7 +32,12 @@ mod workspace;
 
 pub use analysis::{analysis_scene, channel_catalog, load_timeslice_columns};
 pub use beam::{beam_record, protons_per_mu, spot_record, BeamModel};
+pub use discover::session_directory;
+pub use location::{file_uri_path, is_remote_location};
+pub use marks::normalize_options;
 pub use mc_tables::{csda_range_mm, mc_tables, medium_rho};
+pub use store::default_db_path;
+pub use store::strip_verbatim;
 pub use tables::{
     bind_slice, clear_slice, session_pieces, slice_tail_done, SessionPieces, SliceTake, SLICE_ROWS,
 };
@@ -39,19 +45,22 @@ pub use volumetric::volumetric;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use scan_kit_core::{
     merge_session_geom, parse_termination_summary_text, SessionMeta, ToolKind, ToolSpec,
 };
 use serde_json::{json, Value};
 
-use columns::map_geom_from_spots;
 use discover::Discovered;
 use store::{
-    backfill_blank_notes, data_dirs, default_db_path, delete_missing, delete_missing_exams,
-    exam_rows, forget_data_dir, last_main_tab, library_id, library_rows, prepare_library,
-    record_meta, remember_data_dir, set_last_main_tab, set_note, set_selected, sync_entry,
-    upsert_exam, window_geometry, with_store, Cache,
+    backfill_blank_notes, data_dirs, delete_missing, delete_missing_exams, ensure_library,
+    exam_rows, forget_data_dir, import_legacy, last_main_tab, library_id, library_rows,
+    remember_data_dir, set_last_main_tab, set_note, set_selected, upsert_exam, window_geometry,
+    with_store,
 };
 
 const TOOLS: &[ToolSpec] = &[
@@ -225,6 +234,16 @@ const TOOLS: &[ToolSpec] = &[
         summary: "List, register, or remove MCsquare CT-calibration scanner folders.",
         kind: ToolKind::Granular,
     },
+    ToolSpec {
+        name: "scan_kit_bdls",
+        summary: "List, register, or remove machine beam model (BDL) files.",
+        kind: ToolKind::Granular,
+    },
+    ToolSpec {
+        name: "scan_kit_associate",
+        summary: "Rank library sessions by how well their delivered spots explain a patient plan's beams.",
+        kind: ToolKind::Granular,
+    },
 ];
 
 pub fn tools() -> &'static [ToolSpec] {
@@ -257,7 +276,7 @@ pub fn tool_input_schema(name: &str) -> Value {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "session_ids": { "type": "array", "items": { "type": "string" } },
+                "session_ids": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
                 "db_path": { "type": "string" }
             },
             "required": ["path", "session_ids"],
@@ -303,7 +322,7 @@ pub fn tool_input_schema(name: &str) -> Value {
             "properties": {
                 "view": { "type": "string" },
                 "path": { "type": "string" },
-                "session_ids": { "type": "array", "items": { "type": "string" } },
+                "session_ids": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
                 "options": { "type": "object" }
             },
             "required": ["view", "path", "session_ids"],
@@ -320,17 +339,28 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "template": { "type": "string" },
                 "params": { "type": "object" },
                 "path": { "type": "string" },
-                "csv": { "type": "string" },
+                "csv": { "type": "string", "description": "Raw plan CSV starting with #NO,ENERGY(MeV)" },
                 "db_path": { "type": "string" }
             },
-            "required": ["template", "params"],
+            // The csv+path write mode needs neither template nor params —
+            // the handler errors per-branch ("template is required").
+            "required": [],
             "additionalProperties": false
         }),
-        "scan_kit_config_catalog" | "scan_kit_config_open" => json!({
+        "scan_kit_config_catalog" => json!({
+            "type": "object",
+            "properties": {
+                "db_path": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        "scan_kit_config_open" => json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "db_path": { "type": "string" }
+                "db_path": { "type": "string" },
+                "data_dir": { "type": "string" },
+                "session_id": { "type": "string" }
             },
             "additionalProperties": false
         }),
@@ -346,7 +376,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "xml": { "type": "string" },
                 "form": { "type": "object" }
             },
-            "required": ["xml", "form"],
+            "required": ["xml"],
             "additionalProperties": false
         }),
         "scan_kit_config_save" => json!({
@@ -354,7 +384,7 @@ pub fn tool_input_schema(name: &str) -> Value {
             "properties": {
                 "source": { "type": "string" },
                 "dest": { "type": "string" },
-                "files": { "type": "array" },
+                "files": { "type": "array", "items": { "type": "object", "properties": { "rel": { "type": "string" }, "xml": { "type": "string" } }, "required": ["rel", "xml"] } },
                 "hide_unused": { "type": "boolean" },
                 "db_path": { "type": "string" }
             },
@@ -369,8 +399,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "form": { "type": "object" },
                 "data_dir": { "type": "string" },
                 "session_ids": { "type": "array", "items": { "type": "string" } },
-                "params": { "type": "object" },
-                "db_path": { "type": "string" }
+                "params": { "type": "object" }
             },
             "required": ["workflow", "xml", "data_dir", "session_ids"],
             "additionalProperties": false
@@ -405,7 +434,6 @@ pub fn tool_input_schema(name: &str) -> Value {
         "scan_kit_phantom_preview" => json!({
             "type": "object",
             "properties": { "params": { "type": "object" } },
-            "required": ["params"],
             "additionalProperties": false
         }),
         "scan_kit_write_phantom" => json!({
@@ -436,8 +464,7 @@ pub fn tool_input_schema(name: &str) -> Value {
             "type": "object",
             "properties": {
                 "has_plan": { "type": "boolean" },
-                "dest": { "type": "string" },
-                "db_path": { "type": "string" }
+                "dest": { "type": "string" }
             },
             "additionalProperties": false
         }),
@@ -453,8 +480,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "scan_kit_runner_control" => json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string" },
-                "db_path": { "type": "string" }
+                "action": { "type": "string", "enum": ["start", "pause", "stop", "reset"] }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -462,7 +488,7 @@ pub fn tool_input_schema(name: &str) -> Value {
         "scan_kit_runner_download" => json!({
             "type": "object",
             "properties": {
-                "dest": { "type": "string" },
+                "dest": { "type": "string", "description": "A local .zip path" },
                 "db_path": { "type": "string" }
             },
             "required": ["dest"],
@@ -488,13 +514,37 @@ pub fn tool_input_schema(name: &str) -> Value {
         "scan_kit_scanners" => json!({
             "type": "object",
             "properties": {
-                "db": { "type": "string" },
+                "db_path": { "type": "string" },
                 "action": { "type": "string", "enum": ["list", "add", "remove"] },
                 "folder": { "type": "string" }
             },
             "required": ["action"],
             "additionalProperties": false
         }),
+        "scan_kit_bdls" => json!({
+            "type": "object",
+            "properties": {
+                "db_path": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "add", "remove"] },
+                "file": { "type": "string" }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+        "scan_kit_associate" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "study": { "type": "string" },
+                "session_ids": { "type": "array", "items": { "type": "string" } },
+                "db_path": { "type": "string" }
+            },
+            "required": ["path", "study", "session_ids"],
+            "additionalProperties": false
+        }),
+        // session_storage_paths/trash_session are dispatched but not in
+        // TOOLS — desktop-only via forward!, so the restrictive fallback
+        // schema (which forbids their required args) never validates them.
         _ => json!({ "type": "object", "additionalProperties": false }),
     }
 }
@@ -517,21 +567,28 @@ impl std::fmt::Display for InvokeError {
 impl std::error::Error for InvokeError {}
 
 pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
+    if !input.is_null() && !input.is_object() {
+        // A non-object args payload would silently default every arg —
+        // callers get success for input they never intended.
+        return Err(InvokeError::Message("args must be an object".into()));
+    }
     match name {
         "scan_kit_open_library" => {
             let path = required_str(input, "path")?;
             let db = database_path(input)?;
-            with_store(&db, |conn| open_library(conn, Path::new(path)))
-                .map_err(InvokeError::Message)
+            open_library(&db, Path::new(path)).map_err(InvokeError::Message)
         }
         "scan_kit_set_note" => {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
             let note = required_str(input, "note")?;
             let db = database_path(input)?;
+            let root = library_root(path).map_err(InvokeError::Message)?;
+            // Prefetch the legacy JSON before STORE_LOCK — a stalled share
+            // must not hold the process mutex.
+            let legacy = store::legacy_files(Path::new(&root));
             with_store(&db, |conn| {
-                let root = library_root(path)?;
-                set_note(conn, &root, session_id, note)
+                set_note(conn, &root, session_id, note, Some(&legacy))
             })
             .map_err(InvokeError::Message)?;
             Ok(json!({ "session_id": session_id, "note": note.trim() }))
@@ -548,24 +605,35 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
             let db = database_path(input)?;
-            with_store(&db, |conn| {
-                let root = library_root(path)?;
-                let paths = location::session_storage_paths(&root, session_id)?;
-                let errors = location::delete_storage(&root, &paths)?;
-                let lib_id = store::prepare_library(conn, &root)?;
-                store::delete_session(conn, lib_id, session_id)?;
-                Ok(json!({ "removed": paths.len() - errors.len(), "errors": errors }))
-            })
-            .map_err(InvokeError::Message)
+            // Remote storage IO runs outside STORE_LOCK — the lock covers
+            // only the row removal when the delete succeeds.
+            let root = library_root(path).map_err(InvokeError::Message)?;
+            let paths =
+                location::session_storage_paths(&root, session_id).map_err(InvokeError::Message)?;
+            let errors = location::delete_storage(&root, &paths).map_err(InvokeError::Message)?;
+            // A session whose files are still on disk keeps its row —
+            // note/selection/hidden survive the failed delete. Nothing
+            // found at all is not a successful delete either.
+            if errors.is_empty() && !paths.is_empty() {
+                let legacy = store::legacy_files(Path::new(&root));
+                with_store(&db, |conn| {
+                    let lib_id = store::prepare_library(conn, &root, Some(&legacy))?;
+                    store::delete_session(conn, lib_id, session_id)
+                })
+                .map_err(InvokeError::Message)?;
+            }
+            Ok(json!({ "removed": paths.len() - errors.len(), "errors": errors }))
+                .map_err(InvokeError::Message)
         }
         "scan_kit_select_sessions" => {
             let path = required_str(input, "path")?;
             let session_ids = required_strings(input, "session_ids")?;
             let db = database_path(input)?;
+            let root = library_root(path).map_err(InvokeError::Message)?;
+            let legacy = store::legacy_files(Path::new(&root));
             with_store(&db, |conn| {
-                let root = library_root(path)?;
-                set_selected(conn, &root, &session_ids)?;
-                Ok(json!({ "session_ids": session_ids }))
+                let stored = set_selected(conn, &root, &session_ids, Some(&legacy))?;
+                Ok(json!({ "session_ids": stored }))
             })
             .map_err(InvokeError::Message)
         }
@@ -582,13 +650,19 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         "scan_kit_forget_data_dir" => {
             let path = required_str(input, "path")?;
             let db = database_path(input)?;
-            with_store(&db, |conn| {
-                // canonical_root, not library_root: forgetting a dead path is the point.
-                let root = location::canonical_root(path)?;
+            // canonical_root, not library_root: forgetting a dead path is the point.
+            let root = location::canonical_root(path).map_err(InvokeError::Message)?;
+            let result = with_store(&db, |conn| {
                 forget_data_dir(conn, &root)?;
                 publish_catalog(conn)
             })
-            .map_err(InvokeError::Message)
+            .map_err(InvokeError::Message);
+            // The cache wipe waits on the remote COPY lock — keep it out of
+            // STORE_LOCK or every store call stalls for the copy budget.
+            if result.is_ok() {
+                location::drop_sessions(&root);
+            }
+            result
         }
         "scan_kit_load_columns" => {
             let storage = required_str(input, "storage_path")?;
@@ -600,18 +674,53 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         "scan_kit_load_timeslice" => {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
-            Ok(load_timeslice_columns(Path::new(path), session_id))
+            let storage = Path::new(path);
+            // Match load_columns - a bad path or session id is an error,
+            // not a successful empty answer.
+            if !storage.exists() {
+                return Err(InvokeError::Message(format!(
+                    "{} does not exist",
+                    storage.display()
+                )));
+            }
+            if !discover::session_directory(storage, session_id).exists() {
+                return Err(InvokeError::Message(format!(
+                    "no session {session_id} under {path}"
+                )));
+            }
+            Ok(load_timeslice_columns(storage, session_id))
         }
         "scan_kit_channel_catalog" => {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
-            Ok(json!({ "channels": channel_catalog(Path::new(path), session_id) }))
+            let storage = Path::new(path);
+            if !storage.exists() {
+                return Err(InvokeError::Message(format!(
+                    "{} does not exist",
+                    storage.display()
+                )));
+            }
+            if !discover::session_directory(storage, session_id).exists() {
+                return Err(InvokeError::Message(format!(
+                    "no session {session_id} under {path}"
+                )));
+            }
+            Ok(json!({ "channels": channel_catalog(storage, session_id) }))
         }
         "scan_kit_analysis_scene" => {
             let view = required_str(input, "view")?;
             let path = required_str(input, "path")?;
             let session_ids = required_strings(input, "session_ids")?;
-            let options = input.get("options").cloned().unwrap_or_else(|| json!({}));
+            let mut options = match input.get("options") {
+                // null means "defaults" to JSON callers; a scalar does not.
+                Some(value) if value.is_null() => json!({}),
+                Some(value) if !value.is_object() => {
+                    return Err(InvokeError::Message("options must be an object".into()));
+                }
+                Some(value) => value.clone(),
+                None => json!({}),
+            };
+            normalize_options(&mut options);
             let scene = analysis_scene(view, Path::new(path), &session_ids, &options)
                 .map_err(InvokeError::Message)?;
             serde_json::to_value(scene).map_err(|err| InvokeError::Message(err.to_string()))
@@ -630,9 +739,9 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         }
         "scan_kit_config_open" => {
             let db = database_path(input)?;
-            let path = input.get("path").and_then(Value::as_str);
-            let data_dir = input.get("data_dir").and_then(Value::as_str);
-            let session_id = input.get("session_id").and_then(Value::as_str);
+            let path = optional_str(input, "path")?;
+            let data_dir = optional_str(input, "data_dir")?;
+            let session_id = optional_str(input, "session_id")?;
             config::open_folder(&db, path, data_dir, session_id).map_err(InvokeError::Message)
         }
         "scan_kit_config_form" => {
@@ -641,22 +750,28 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         }
         "scan_kit_config_apply" => {
             let xml = required_str(input, "xml")?;
-            let form = input.get("form").cloned().unwrap_or_else(|| json!({}));
+            let form = object_arg(input, "form")?;
             config::apply(xml, &form).map_err(InvokeError::Message)
         }
         "scan_kit_config_save" => {
             let db = database_path(input)?;
             let source = required_str(input, "source")?;
             let dest = required_str(input, "dest")?;
-            let files = input.get("files").cloned().unwrap_or_else(|| json!([]));
-            let hide = input.get("hide_unused").and_then(Value::as_bool);
+            let files = input
+                .get("files")
+                .cloned()
+                .ok_or_else(|| InvokeError::Message("files is required".into()))?;
+            let hide =
+                match input.get("hide_unused") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_bool().ok_or_else(|| {
+                        InvokeError::Message("hide_unused must be a bool".into())
+                    })?),
+                };
             config::save_folder(&db, Path::new(source), Path::new(dest), &files, hide)
                 .map_err(InvokeError::Message)
         }
-        "scan_kit_config_tune" => {
-            let db = database_path(input)?;
-            config::tune(input, &db).map_err(InvokeError::Message)
-        }
+        "scan_kit_config_tune" => config::tune(input).map_err(InvokeError::Message),
         "scan_kit_config_diff" => config::diff(input).map_err(InvokeError::Message),
         "scan_kit_config_integrity" => {
             let path = required_str(input, "path")?;
@@ -664,10 +779,14 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         }
         "scan_kit_config_hide" => {
             let db = database_path(input)?;
-            let hide = input
-                .get("hide_unused")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| InvokeError::Message("hide_unused is required".into()))?;
+            let hide = match input.get("hide_unused") {
+                None | Some(Value::Null) => {
+                    return Err(InvokeError::Message("hide_unused is required".into()));
+                }
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| InvokeError::Message("hide_unused must be a bool".into()))?,
+            };
             config::set_hide_unused(&db, hide).map_err(InvokeError::Message)
         }
         "scan_kit_phantom_catalog" => {
@@ -675,13 +794,20 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             Ok(phantom::catalog(&db))
         }
         "scan_kit_phantom_preview" => {
-            let params = input.get("params").cloned().unwrap_or_else(|| json!({}));
+            let params = object_arg(input, "params")?;
             phantom::preview(&params).map_err(InvokeError::Message)
         }
         "scan_kit_write_phantom" => {
             let db = database_path(input)?;
             let parent = required_str(input, "parent")?;
-            let params = input.get("params").cloned().unwrap_or_else(|| json!({}));
+            // Schema marks params required — a missing object must not
+            // mint a full default study.
+            let params = match input.get("params") {
+                Some(value) if value.is_object() => value.clone(),
+                _ => {
+                    return Err(InvokeError::Message("params must be an object".into()));
+                }
+            };
             phantom::write(Path::new(parent), &params, &db).map_err(InvokeError::Message)
         }
         "scan_kit_runner_catalog" => {
@@ -699,11 +825,12 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             Ok(runner::catalog(&db))
         }
         "scan_kit_runner_status" => {
-            let has_plan = input
-                .get("has_plan")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let dest = input.get("dest").and_then(Value::as_str).unwrap_or("");
+            let has_plan = match input.get("has_plan") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err(InvokeError::Message("has_plan must be a boolean".into())),
+            };
+            let dest = optional_str(input, "dest")?.unwrap_or("");
             runner::read_status(has_plan, dest).map_err(InvokeError::Message)
         }
         "scan_kit_runner_upload" => {
@@ -732,8 +859,33 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
         "scan_kit_scanners" => {
             let db = database_path(input)?;
             let action = required_str(input, "action")?;
-            scanners(&db, action, input.get("folder").and_then(Value::as_str))
-                .map_err(InvokeError::Message)
+            scanners(&db, action, optional_str(input, "folder")?).map_err(InvokeError::Message)
+        }
+        "scan_kit_bdls" => {
+            let db = database_path(input)?;
+            let action = required_str(input, "action")?;
+            bdls(&db, action, optional_str(input, "file")?).map_err(InvokeError::Message)
+        }
+        "scan_kit_associate" => {
+            let path = required_str(input, "path")?;
+            let study_path = required_str(input, "study")?;
+            let session_ids = required_strings(input, "session_ids")?;
+            let root = library_root(path).map_err(InvokeError::Message)?;
+            let study =
+                scan_kit_dicom::load_study(Path::new(study_path)).map_err(InvokeError::Message)?;
+            let rows = patient_view::associate(Path::new(&root), &study, &session_ids);
+            Ok(json!({
+                "suggestions": rows
+                    .iter()
+                    .map(|row| json!({
+                        "session_id": row.session_id,
+                        "beam": row.beam + 1,
+                        "explained": row.explained,
+                        "spots": row.spots,
+                        "position_rms": row.position_rms,
+                    }))
+                    .collect::<Vec<_>>()
+            }))
         }
         _ => Err(InvokeError::UnknownTool {
             name: name.to_owned(),
@@ -742,37 +894,173 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
 }
 
 fn scanners(db: &Path, action: &str, folder: Option<&str>) -> Result<Value, String> {
-    store::with_store(db, |conn| {
-        match action {
-            "add" => {
-                let folder = folder.ok_or("scanner folder required")?;
-                let calibration = calibration::CtCalibration::resolve(folder)?;
-                let mut list = store::scanners(conn)?;
-                if !list.iter().any(|(_, existing)| existing == folder) {
-                    list.push((calibration.name.clone(), folder.to_owned()));
+    let stored: Vec<(String, String)> = match action {
+        "add" => {
+            let folder = folder.ok_or("scanner folder required")?;
+            // "" would resolve against the process CWD and register it.
+            if folder.trim().is_empty() {
+                return Err("scanner folder required".into());
+            }
+            // File IO outside STORE_LOCK — resolve before taking it.
+            let calibration = calibration::CtCalibration::resolve(folder)?;
+            store::with_store(db, |conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|err| err.to_string())?;
+                let result = (|| {
+                    let mut list = store::scanners(conn)?;
+                    let key = folder.trim_end_matches(['/', '\\']);
+                    if !list
+                        .iter()
+                        .any(|(_, existing)| existing.trim_end_matches(['/', '\\']) == key)
+                    {
+                        list.push((calibration.name.clone(), folder.to_owned()));
+                        store::set_scanners(conn, &list)?;
+                    }
+                    Ok::<_, String>(list)
+                })();
+                match result {
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                    Ok(list) => {
+                        conn.execute_batch("COMMIT")
+                            .map_err(|err| err.to_string())?;
+                        Ok(list)
+                    }
                 }
-                store::set_scanners(conn, &list)?;
-            }
-            "remove" => {
-                let folder = folder.ok_or("scanner folder required")?;
-                let list: Vec<(String, String)> = store::scanners(conn)?
-                    .into_iter()
-                    .filter(|(_, existing)| existing != folder)
-                    .collect();
-                store::set_scanners(conn, &list)?;
-            }
-            "list" => {}
-            other => return Err(format!("unknown scanners action {other}")),
+            })?
         }
-        let mut entries = Vec::new();
-        for (label, folder) in store::scanners(conn)? {
-            let digest = calibration::CtCalibration::resolve(&folder)
-                .map(|calibration| calibration.digest())
-                .unwrap_or_default();
-            entries.push(json!({ "label": label, "folder": folder, "digest": digest }));
+        "remove" => {
+            let folder = folder.ok_or("scanner folder required")?;
+            if folder.trim().is_empty() {
+                return Err("scanner folder required".into());
+            }
+            store::with_store(db, |conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|err| err.to_string())?;
+                let result = (|| {
+                    let key = folder.trim_end_matches(['/', '\\']);
+                    let list: Vec<(String, String)> = store::scanners(conn)?
+                        .into_iter()
+                        .filter(|(_, existing)| existing.trim_end_matches(['/', '\\']) != key)
+                        .collect();
+                    store::set_scanners(conn, &list)?;
+                    Ok::<_, String>(list)
+                })();
+                match result {
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                    Ok(list) => {
+                        conn.execute_batch("COMMIT")
+                            .map_err(|err| err.to_string())?;
+                        Ok(list)
+                    }
+                }
+            })?
         }
-        Ok(json!({ "scanners": entries }))
-    })
+        "list" => store::with_store(db, |conn| store::scanners(conn))?,
+        other => return Err(format!("unknown scanners action {other}")),
+    };
+    let mut entries = Vec::new();
+    for (label, folder) in stored {
+        // Digest reads files — outside the lock.
+        // An unresolvable folder must not masquerade as a real digest —
+        // the empty string is indistinguishable from one downstream.
+        let digest = calibration::CtCalibration::resolve(&folder)
+            .map(|calibration| Value::String(calibration.digest()))
+            .unwrap_or(Value::Null);
+        entries.push(json!({ "label": label, "folder": folder, "digest": digest }));
+    }
+    Ok(json!({ "scanners": entries }))
+}
+
+fn bdls(db: &Path, action: &str, file: Option<&str>) -> Result<Value, String> {
+    let stored: Vec<(String, String)> = match action {
+        "add" => {
+            let file = file.ok_or("beam model file required")?;
+            if file.trim().is_empty() {
+                return Err("beam model file required".into());
+            }
+            // Validation reads the file outside STORE_LOCK — an unparseable
+            // or physics-empty BDL never reaches the list.
+            let model = beam::BeamModel::read(Path::new(file))?;
+            let _ = model;
+            let label = Path::new(file)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .filter(|stem| !stem.is_empty())
+                .ok_or("beam model file required")?;
+            store::with_store(db, |conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|err| err.to_string())?;
+                let result = (|| {
+                    let mut list = store::bdls(conn)?;
+                    if !list.iter().any(|(_, existing)| existing == file) {
+                        list.push((label, file.to_owned()));
+                        store::set_bdls(conn, &list)?;
+                    }
+                    Ok::<_, String>(list)
+                })();
+                match result {
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                    Ok(list) => {
+                        conn.execute_batch("COMMIT")
+                            .map_err(|err| err.to_string())?;
+                        Ok(list)
+                    }
+                }
+            })?
+        }
+        "remove" => {
+            let file = file.ok_or("beam model file required")?;
+            if file.trim().is_empty() {
+                return Err("beam model file required".into());
+            }
+            store::with_store(db, |conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|err| err.to_string())?;
+                let result = (|| {
+                    let list: Vec<(String, String)> = store::bdls(conn)?
+                        .into_iter()
+                        .filter(|(_, existing)| existing != file)
+                        .collect();
+                    store::set_bdls(conn, &list)?;
+                    Ok::<_, String>(list)
+                })();
+                match result {
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                    Ok(list) => {
+                        conn.execute_batch("COMMIT")
+                            .map_err(|err| err.to_string())?;
+                        Ok(list)
+                    }
+                }
+            })?
+        }
+        "list" => store::with_store(db, |conn| store::bdls(conn))?,
+        other => return Err(format!("unknown bdls action {other}")),
+    };
+    let mut entries = Vec::new();
+    for (label, file) in stored {
+        // A file that no longer parses reads as a null digest rather than
+        // masquerading as valid downstream.
+        let digest = std::fs::read_to_string(&file)
+            .ok()
+            .filter(|text| beam::BeamModel::parse(text).is_ok())
+            .map(|text| Value::String(patient_view::digest16(text.as_bytes())))
+            .unwrap_or(Value::Null);
+        entries.push(json!({ "label": label, "file": file, "digest": digest }));
+    }
+    Ok(json!({ "bdls": entries }))
 }
 
 /// Copy the connected session into `dest`, calling `keep` after each file.
@@ -783,10 +1071,6 @@ pub fn copy_runner(dest: &str, keep: &mut dyn FnMut(u64, u64) -> bool) -> Result
 /// Where the desktop shell appends panics, beside the store.
 pub fn crash_log_path() -> PathBuf {
     default_db_path().with_file_name("crash.log")
-}
-
-pub fn read_last_data_dir() -> Result<Option<String>, String> {
-    with_store(&default_db_path(), |conn| store::last_data_dir(conn))
 }
 
 pub fn read_window_geometry() -> Result<Value, String> {
@@ -807,34 +1091,71 @@ pub fn write_last_main_tab(tab: &str) -> Result<(), String> {
     with_store(&default_db_path(), |conn| set_last_main_tab(conn, tab))
 }
 
+/// `invoke` with a cooperative cancel flag — only `scan_kit_open_library`
+/// polls it today (it feeds index_library's `keep`); other tools pass
+/// straight through. Used by the MCP server to honour client cancels.
+pub fn invoke_flag(
+    name: &str,
+    input: &Value,
+    flag: &std::sync::atomic::AtomicBool,
+) -> Result<Value, InvokeError> {
+    if name == "scan_kit_open_library" {
+        let path = required_str(input, "path")?;
+        let db = database_path(input)?;
+        return index_library(&db, Path::new(path), &mut |_, _, _| {
+            !flag.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .map_err(InvokeError::Message);
+    }
+    invoke(name, input)
+}
+
 /// Workflow `scan_kit_open_library`. Discovers, syncs the index, and returns rows.
-pub fn open_library(conn: &mut rusqlite::Connection, data_dir: &Path) -> Result<Value, String> {
-    open_library_keep(conn, data_dir, &mut |_, _, _| true)
+pub fn open_library(db: &Path, data_dir: &Path) -> Result<Value, String> {
+    index_library(db, data_dir, &mut |_, _, _| true)
 }
 
 /// Same index as [`open_library`], publishing `done`, `total`, and the rows so far.
 ///
 /// `keep` returns false to roll the index back. The final value is still the committed rows.
 pub fn index_library(
+    db: &Path,
     data_dir: &Path,
     keep: &mut dyn FnMut(u64, u64, Option<&Value>) -> bool,
 ) -> Result<Value, String> {
-    with_store(&default_db_path(), |conn| {
-        open_library_keep(conn, data_dir, keep)
-    })
-}
-
-fn open_library_keep(
-    conn: &mut rusqlite::Connection,
-    data_dir: &Path,
-    keep: &mut dyn FnMut(u64, u64, Option<&Value>) -> bool,
-) -> Result<Value, String> {
+    // File and network IO run outside STORE_LOCK — a remote library can take
+    // minutes and must not stall every other store call behind it. The lock
+    // covers the short DB sections only.
     let spec = data_dir.to_string_lossy();
     let (root, opened) = location::open_root(&spec)?;
+    let conn = &mut store::open_connection(db)?;
+    // A forget_data_dir that lands during the walk must not be resurrected
+    // by this index's commit — remember whether the root was registered
+    // before the scan started; first-time adds are absent at both reads.
+    let (was_member, zip_cache) = store::locked(|| {
+        let member = data_dirs(conn)?.iter().any(|dir| dir == &root);
+        let zips = if matches!(opened, location::Opened::Local(_)) {
+            store::cached_zips(conn, &root)?
+        } else {
+            Default::default()
+        };
+        Ok((member, zips))
+    })?;
     let found = match &opened {
-        location::Opened::Local(path) => discover::discover(path)?,
-        location::Opened::Remote(url) => location::discover_remote(url)?,
+        location::Opened::Local(path) => {
+            discover::discover_with_cache(path, &zip_cache, &mut |done, total| {
+                keep(done, total, None)
+            })?
+        }
+        location::Opened::Remote(url) => {
+            location::discover_remote(url, &mut |done, total| keep(done, total, None))?
+        }
     };
+    // Remote fingerprints stat each session over a fresh connection —
+    // compute them before STORE_LOCK so the write tx below stays short.
+    let total = found.entries.len() as u64;
+    let is_local = matches!(opened, location::Opened::Local(_));
+    let fingerprints = compute_fingerprints(&found.entries, is_local, total, keep)?;
     let places = found
         .entries
         .iter()
@@ -847,48 +1168,277 @@ fn open_library_keep(
         .collect::<Vec<_>>();
     let exams = found.exams;
     let skipped = found.skipped;
-    let tx = conn.transaction().map_err(|err| err.to_string())?;
-    let lib_id = prepare_library(&tx, &root)?;
-    let ids = places
-        .iter()
-        .map(|(session_id, _)| session_id.clone())
-        .collect::<HashSet<_>>();
-    delete_missing(&tx, lib_id, &ids)?;
-    let total = found.entries.len() as u64;
+    let walk_failed = found.walk_failed;
+    let (lib_id, pending) = store::locked(|| {
+        // Two phases: the write transaction covers the row-sync decisions only.
+        // hydrate does file/network IO — inside the transaction a remote
+        // library could hold the write lock for minutes and every other
+        // process's write (a note, window geometry) would hit busy_timeout.
+        // record_meta afterwards commits in batches, and a checked=0 row
+        // left by a cancel rehydrates on the next sync.
+        // Immediate like the scanner paths — a future SELECT-first edit must
+        // not reopen the read-modify-write window this transaction closes.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        // ensure_library only — import_legacy/backfill read legacy JSON off
+        // disk and must not hold the write lock while a share stalls.
+        let lib_id = ensure_library(&tx, &root)?;
+        // A forget_data_dir that landed during the walk must not be
+        // re-registered by this commit — roll the whole sync back.
+        if was_member && !data_dirs(&tx)?.iter().any(|dir| dir == &root) {
+            return Err("cancelled".into());
+        }
+        let ids = places
+            .iter()
+            .map(|(session_id, _)| session_id.clone())
+            .collect::<HashSet<_>>();
+        if !walk_failed {
+            // A partial listing must not look like every session was deleted.
+            delete_missing(&tx, lib_id, &ids)?;
+        }
+        let exam_ids = exams
+            .iter()
+            .map(|exam| exam.study_uid.clone())
+            .collect::<HashSet<_>>();
+        if !walk_failed {
+            delete_missing_exams(&tx, lib_id, &exam_ids)?;
+        }
+        for exam in &exams {
+            upsert_exam(&tx, lib_id, exam)?;
+        }
+        remember_data_dir(&tx, &root)?;
+        let pending = store::sync_entries(&tx, lib_id, &found.entries, &fingerprints)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok((lib_id, pending))
+    })?;
+    // Refresh the recorded bindings now, not only after the hydrate loop -
+    // a cancel or error below used to leave new storage_paths committed
+    // while the in-memory maps still resolved the old locations.
+    // Binding replace + catalog publish inside one locked section so a
+    // forget_data_dir on a peer connection cannot interleave between the
+    // drop and the publish.
+    store::locked(|| {
+        // Same race, second window: a forget between the commit and this
+        // publish must not repopulate bindings nothing will clear again.
+        if was_member && !data_dirs(conn)?.iter().any(|dir| dir == &root) {
+            return Err("cancelled".into());
+        }
+        location::replace_sessions(&root, &places, !walk_failed);
+        refresh_catalog_bindings(conn)
+    })?;
+    // Both read legacy JSON off disk — autocommit after commit so a
+    // stalled share can't sit inside the write lock. Fill-blanks only and
+    // replayed on every scan, so a corrupt legacy file must not fail the
+    // committed scan or skip the publish above: demote to retry-next-scan.
+    // Prefetch the legacy JSON before the locked apply — same stalled-
+    // share rule as the invoke arms.
+    if is_local {
+        let legacy = store::legacy_files(Path::new(&root));
+        store::locked(|| {
+            let _ = import_legacy(conn, lib_id, Path::new(&root), Some(&legacy));
+            let _ = backfill_blank_notes(conn, lib_id, legacy.notes());
+            Ok(())
+        })?;
+    }
     if !keep(0, total, None) {
         return Err("cancelled".into());
     }
-    for (index, entry) in found.entries.into_iter().enumerate() {
-        if let Cache::Hydrate = sync_entry(&tx, lib_id, &entry)? {
-            let meta = hydrate(&entry);
-            record_meta(&tx, lib_id, &entry, meta.as_ref())?;
+    if pending.is_empty() {
+        if total > 0 && !keep(total, total, None) {
+            return Err("cancelled".into());
         }
-        let done = (index as u64) + 1;
-        let preview = json!({
-            "root": root,
-            "rows": library_rows(&tx, lib_id)?,
-            "selected": [],
-        });
-        if !keep(done, total, Some(&preview)) {
+    } else if is_local {
+        let mut last_preview = Instant::now();
+        let mut hydrated = 0u64;
+        let cached_count = total.saturating_sub(pending.len() as u64);
+        for chunk in pending.chunks(64) {
+            let results = hydrate_local_chunk(&found.entries, &fingerprints, chunk);
+            store::locked(|| {
+                let batch: Vec<(&Discovered, Option<SessionMeta>, bool, Option<(i64, i64)>)> =
+                    chunk
+                        .iter()
+                        .zip(results)
+                        .map(|(&idx, (meta, readable))| {
+                            (&found.entries[idx], meta, readable, fingerprints[idx])
+                        })
+                        .collect();
+                store::record_meta_batch(conn, lib_id, &batch)
+            })?;
+            hydrated += chunk.len() as u64;
+            let done = (cached_count + hydrated).min(total);
+            let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
+                last_preview = Instant::now();
+                Some(store::locked(|| {
+                    Ok(json!({
+                        "root": root,
+                        "rows": library_rows(conn, lib_id)?,
+                        "selected": [],
+                    }))
+                })?)
+            } else {
+                None
+            };
+            if !keep(done, total, preview.as_ref()) {
+                return Err("cancelled".into());
+            }
+        }
+    } else {
+        let mut last_preview = Instant::now();
+        let mut hydrated = 0u64;
+        let cached_count = total.saturating_sub(pending.len() as u64);
+        for chunk in pending.chunks(16) {
+            let mut batch = Vec::with_capacity(chunk.len());
+            for &idx in chunk {
+                let entry = &found.entries[idx];
+                let (meta, readable) = hydrate_remote(entry, fingerprints[idx]);
+                batch.push((entry, meta, readable, fingerprints[idx]));
+                hydrated += 1;
+                let done = (cached_count + hydrated).min(total);
+                if !keep(done, total, None) {
+                    // Flush what we hydrated so far before cancelling.
+                    let _ = store::locked(|| store::record_meta_batch(conn, lib_id, &batch));
+                    return Err("cancelled".into());
+                }
+            }
+            store::locked(|| store::record_meta_batch(conn, lib_id, &batch))?;
+            let done = (cached_count + hydrated).min(total);
+            let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
+                last_preview = Instant::now();
+                Some(store::locked(|| {
+                    Ok(json!({
+                        "root": root,
+                        "rows": library_rows(conn, lib_id)?,
+                        "selected": [],
+                    }))
+                })?)
+            } else {
+                None
+            };
+            if !keep(done, total, preview.as_ref()) {
+                return Err("cancelled".into());
+            }
+        }
+    }
+    let (rows, selected) = store::locked(|| {
+        Ok((
+            library_rows(conn, lib_id)?,
+            store::selected_session_ids(conn, lib_id)?,
+        ))
+    })?;
+    // Selection echoes only ids that actually resolved - a ghost id must
+    // not read back as if the session still exists.
+    let present: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("session_id").and_then(Value::as_str))
+        .collect();
+    let selected: Vec<&String> = selected
+        .iter()
+        .filter(|id| present.contains(id.as_str()))
+        .collect();
+    Ok(
+        json!({ "root": root, "rows": rows, "selected": selected, "skipped": skipped, "walk_failed": walk_failed }),
+    )
+}
+
+fn compute_fingerprints(
+    entries: &[Discovered],
+    is_local: bool,
+    total: u64,
+    keep: &mut dyn FnMut(u64, u64, Option<&Value>) -> bool,
+) -> Result<Vec<Option<(i64, i64)>>, String> {
+    let mut fingerprints = Vec::with_capacity(entries.len());
+    if is_local && entries.len() >= 16 {
+        for chunk in entries.chunks(128) {
+            let workers = discover::io_workers(chunk.len());
+            let cursor = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<(i64, i64)>>> =
+                (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = chunk.get(idx) else { break };
+                        let fp = discover::entry_fingerprint(entry);
+                        *slots[idx].lock().unwrap_or_else(|err| err.into_inner()) = fp;
+                    });
+                }
+            });
+            for slot in slots {
+                fingerprints.push(slot.into_inner().unwrap_or_else(|err| err.into_inner()));
+            }
+            if !keep(fingerprints.len() as u64, total, None) {
+                return Err("cancelled".into());
+            }
+        }
+        return Ok(fingerprints);
+    }
+    for entry in entries {
+        let fp = if is_local {
+            discover::entry_fingerprint(entry)
+        } else {
+            discover::storage_fingerprint(&entry.storage_path, &entry.session_id)
+        };
+        fingerprints.push(fp);
+        // A remote fingerprint opens a connection per session - cancel must
+        // land between them, not only after the whole phase.
+        if !keep(fingerprints.len() as u64, total, None) {
             return Err("cancelled".into());
         }
     }
-    let exam_ids = exams
-        .iter()
-        .map(|exam| exam.study_uid.clone())
-        .collect::<HashSet<_>>();
-    delete_missing_exams(&tx, lib_id, &exam_ids)?;
-    for exam in &exams {
-        upsert_exam(&tx, lib_id, exam)?;
+    Ok(fingerprints)
+}
+
+fn hydrate_local_chunk(
+    entries: &[Discovered],
+    fingerprints: &[Option<(i64, i64)>],
+    chunk: &[usize],
+) -> Vec<(Option<SessionMeta>, bool)> {
+    if chunk.len() < 4 {
+        return chunk
+            .iter()
+            .map(|&idx| hydrate_local(&entries[idx], fingerprints[idx]))
+            .collect();
     }
-    remember_data_dir(&tx, &root)?;
-    backfill_blank_notes(&tx, lib_id, Path::new(&root))?;
-    let rows = library_rows(&tx, lib_id)?;
-    let selected = store::selected_session_ids(&tx, lib_id)?;
-    tx.commit().map_err(|err| err.to_string())?;
-    location::replace_sessions(&root, &places);
-    publish_catalog(conn)?;
-    Ok(json!({ "root": root, "rows": rows, "selected": selected, "skipped": skipped }))
+    let workers = discover::io_workers(chunk.len());
+    let cursor = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<(Option<SessionMeta>, bool)>>> =
+        (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&idx) = chunk.get(pos) else { break };
+                let result = hydrate_local(&entries[idx], fingerprints[idx]);
+                *slots[pos].lock().unwrap_or_else(|err| err.into_inner()) = Some(result);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|err| err.into_inner())
+                .unwrap_or((None, false))
+        })
+        .collect()
+}
+
+fn refresh_catalog_bindings(conn: &rusqlite::Connection) -> Result<(), String> {
+    let locations = data_dirs(conn)?;
+    let mut used_sessions = HashSet::new();
+    let mut places = Vec::new();
+    for root in &locations {
+        let Some(lib_id) = library_id(conn, root)? else {
+            continue;
+        };
+        for (folder_id, place) in store::session_bindings(conn, lib_id)? {
+            let key = catalog_key(&folder_id, &place, &mut used_sessions);
+            places.push((key, root.clone(), place, folder_id));
+        }
+    }
+    location::replace_catalog(&places);
+    Ok(())
 }
 
 fn publish_catalog(conn: &rusqlite::Connection) -> Result<Value, String> {
@@ -958,7 +1508,7 @@ fn catalog_key(name: &str, storage: &str, used: &mut HashSet<String>) -> String 
     key
 }
 
-fn parent_folder(storage: &str) -> String {
+pub(crate) fn parent_folder(storage: &str) -> String {
     let trimmed = storage.trim_end_matches(['/', '\\']);
     trimmed
         .rsplit(['/', '\\'])
@@ -982,21 +1532,80 @@ pub fn remember_password(spec: &str, password: &str) {
     location::remember_password(spec, password);
 }
 
-fn hydrate(entry: &Discovered) -> Option<SessionMeta> {
-    let mut meta = discover::read_session_file(
+fn hydrate_local(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMeta>, bool) {
+    // Tri-state reads: a transient failure is not absence — sealing NULL or
+    // partial metadata under the fingerprint would never heal, because a
+    // permissions fix does not move the probed mtimes.
+    let (meta, reads_failed) = discover::with_local_session_files(entry, |read| {
+        let summary = read("termination_summary.txt");
+        let mut reads_failed = summary.is_err();
+        let mut meta = summary.ok().flatten().map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            parse_termination_summary_text(&text)
+        });
+        if geom_incomplete(meta.as_ref()) {
+            let mut extent = None;
+            let mut layers = None;
+            for name in ["input_map.csv", "spot_data.csv"] {
+                if extent.is_some() && layers.is_some() {
+                    break;
+                }
+                let bytes = match read(name) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        reads_failed = true;
+                        continue;
+                    }
+                };
+                let (file_extent, file_layers) = columns::geom_from_csv(&bytes);
+                if extent.is_none() {
+                    extent = file_extent;
+                }
+                if layers.is_none() {
+                    layers = file_layers;
+                }
+            }
+            meta = merge_session_geom(meta, extent, layers);
+        }
+        (meta, reads_failed)
+    });
+    // A None meta is ambiguous: a reachable storage path without a summary is
+    // a legitimate absence, but an unreachable one is a transient failure —
+    // the fingerprint stat is the same probe sync_entry already pays for.
+    let fresh = discover::entry_fingerprint(entry);
+    // Meta hydrated after the fingerprint stat can describe newer bytes than
+    // the row certifies — a moved file stays retryable instead of sealing
+    // stale meta under the old fingerprint.
+    // A NULL-stamped row sealing on another failed stat (None == None)
+    // certifies no bytes at all — only a real fingerprint may seal.
+    // Stat-ok is not read-ok (locked zip, remote auth flap): any transient
+    // read failure keeps the row retryable instead of sealing partial or
+    // NULL meta. Files definitively absent need no proof — their later
+    // appearance moves the fingerprint's probes and reopens the row.
+    let readable = stamped.is_some() && fresh == stamped && !reads_failed;
+    (meta, readable)
+}
+
+fn hydrate_remote(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMeta>, bool) {
+    let summary = discover::try_read_session_file(
         &entry.storage_path,
         &entry.session_id,
         "termination_summary.txt",
-    )
-    .map(|bytes| {
+    );
+    let mut reads_failed = summary.is_err();
+    let mut meta = summary.ok().flatten().map(|bytes| {
         let text = String::from_utf8_lossy(&bytes);
         parse_termination_summary_text(&text)
     });
     if geom_incomplete(meta.as_ref()) {
-        let (extent, layers) = map_geom_from_spots(entry);
+        let (extent, layers, geom_failed) = columns::map_geom_from_spots(entry);
+        reads_failed |= geom_failed;
         meta = merge_session_geom(meta, extent, layers);
     }
-    meta
+    let fresh = discover::storage_fingerprint(&entry.storage_path, &entry.session_id);
+    let readable = stamped.is_some() && fresh == stamped && !reads_failed;
+    (meta, readable)
 }
 
 fn geom_incomplete(meta: Option<&SessionMeta>) -> bool {
@@ -1010,32 +1619,66 @@ fn library_root(path: &str) -> Result<String, String> {
     if location::is_remote_location(path) {
         return location::canonical_root(path);
     }
-    let path = Path::new(path);
-    if !path.is_dir() {
-        return Err(format!("{} is not a directory", path.display()));
+    // canonical_root unwraps file:// URIs and ~ before the dir check —
+    // open_library accepts those specs, so the write arms must too.
+    let root = location::canonical_root(path)?;
+    if !Path::new(&root).is_dir() {
+        return Err(format!("{root} is not a directory"));
     }
-    location::canonical_root(&path.to_string_lossy())
+    Ok(root)
 }
 
 fn database_path(input: &Value) -> Result<PathBuf, InvokeError> {
-    match input.get("db_path").and_then(Value::as_str) {
-        Some(path) => Ok(PathBuf::from(path)),
-        None => Ok(default_db_path()),
+    match input.get("db_path") {
+        None | Some(Value::Null) => Ok(default_db_path()),
+        Some(Value::String(path)) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
+        // A blank string means "default store" — a pinned contract. Only a
+        // non-string db_path is a caller error.
+        Some(Value::String(_)) => Ok(default_db_path()),
+        Some(_) => Err(InvokeError::Message(
+            "db_path must be a non-empty string".to_owned(),
+        )),
     }
 }
 
 fn required_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, InvokeError> {
-    input
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| InvokeError::Message(format!("{key} is required")))
+    match input.get(key) {
+        None => Err(InvokeError::Message(format!("{key} is required"))),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| InvokeError::Message(format!("{key} must be a string"))),
+    }
+}
+
+/// A present-but-non-string optional arg is a caller error, not "absent" —
+/// as_str() tolerance would silently fall back to defaults elsewhere.
+fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, InvokeError> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| InvokeError::Message(format!("{key} must be a string"))),
+    }
+}
+
+/// params/options objects: absent or null defaults, anything else must be
+/// an object or the parse defaults a real write silently.
+fn object_arg(input: &Value, key: &str) -> Result<Value, InvokeError> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(value) if value.is_object() => Ok(value.clone()),
+        Some(_) => Err(InvokeError::Message(format!("{key} must be an object"))),
+    }
 }
 
 fn required_strings(input: &Value, key: &str) -> Result<Vec<String>, InvokeError> {
-    let items = input
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| InvokeError::Message(format!("{key} is required")))?;
+    let items = match input.get(key) {
+        None => return Err(InvokeError::Message(format!("{key} is required"))),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| InvokeError::Message(format!("{key} must be an array")))?,
+    };
     items
         .iter()
         .map(|item| {
@@ -1085,6 +1728,58 @@ Spot extent width: 118.75 mm
 Spot extent height: 110.592 mm
 Layer delivery: 27/27
 ";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transiently_unreadable_summary_never_seals_and_heals() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = workspace("unreadable");
+        let db = root.join("test.sqlite");
+        write_session(
+            &root,
+            "kept",
+            KEPT_SUMMARY,
+            "energy,X_POSITION,Y_POSITION
+1,0,0
+",
+        );
+        let summary = root.join("kept").join("termination_summary.txt");
+        std::fs::set_permissions(&summary, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let root_arg = root.to_string_lossy().into_owned();
+        let db_arg = db.to_string_lossy().into_owned();
+        let opened = invoke(
+            "scan_kit_open_library",
+            &json!({ "path": &root_arg, "db_path": &db_arg }),
+        )
+        .unwrap();
+        let row = opened["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == "kept")
+            .unwrap()
+            .clone();
+        // The read failure must not seal — no certifying metadata yet.
+        assert_eq!(row["date"], "?");
+
+        // Fixing permissions does not move the probed mtimes — only the
+        // retryable seal lets the rescan heal.
+        std::fs::set_permissions(&summary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reopened = invoke(
+            "scan_kit_open_library",
+            &json!({ "path": &root_arg, "db_path": &db_arg }),
+        )
+        .unwrap();
+        let row = reopened["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == "kept")
+            .unwrap()
+            .clone();
+        assert_eq!(row["date"], "09/10/26");
+    }
 
     #[test]
     fn sk_req_004_open_library_reuses_fingerprint() {
@@ -1349,6 +2044,9 @@ Layer delivery: 27/27
         let root = workspace("columns");
         let session = root.join("sess");
         fs::create_dir_all(&session).unwrap();
+        // input_map.csv is the marker that proves this dir is session
+        // "sess"; keep its columns disjoint so timeslice routing wins.
+        fs::write(session.join("input_map.csv"), "spot_no\n1\n").unwrap();
         fs::write(
             session.join("timeslice_data_device_units.csv"),
             "Energy,r_ic1_current_dose,note\n\"70.5\",\"1.5e-9\",\"a,b\"\n\"80.0\",\"2.5e-9\",\"c\"\n",
@@ -1571,9 +2269,9 @@ Layer delivery: 27/27
         );
         let exam = site_a.join("study");
         fs::create_dir_all(&exam).unwrap();
-        let mut stub = vec![0u8; 132];
-        stub[128..132].copy_from_slice(b"DICM");
-        fs::write(exam.join("1.2.3"), &stub).unwrap();
+        // A real StudyInstanceUID: a bare DICM preamble is correctly skipped
+        // by the exam probe now.
+        scan_kit_dicom::write_header(&exam.join("1.2.3"), "1.2", "CT", "1.2.3", "1.2.4").unwrap();
         let notes = site_a.join("notes").join("deep");
         fs::create_dir_all(&notes).unwrap();
         fs::write(notes.join("readme.txt"), b"not dicom").unwrap();
@@ -1722,6 +2420,35 @@ Layer delivery: 27/27
     }
 
     #[test]
+    #[ignore]
+    fn probe_spot_table_cost() {
+        use std::time::Instant;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/logs");
+        if !root.is_dir() {
+            return;
+        }
+        let mut total = std::time::Duration::ZERO;
+        let mut count = 0;
+        for entry in std::fs::read_dir(&root).unwrap().take(20) {
+            let entry = entry.unwrap();
+            if !entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            let t = Instant::now();
+            let table = crate::tables::spot_table(&root, &id);
+            let elapsed = t.elapsed();
+            total += elapsed;
+            count += 1;
+            let energy = table.get("energy").map(|c| c.len()).unwrap_or(0);
+            eprintln!("{id}: {elapsed:?} spots={energy}");
+        }
+        if count > 0 {
+            eprintln!("avg: {:?} over {count}", total / count);
+        }
+    }
+
+    #[test]
     fn a_local_session_moves_to_the_trash() {
         let root = workspace("trash");
         let db = root.join("test.sqlite");
@@ -1746,6 +2473,84 @@ Layer delivery: 27/27
         assert_eq!(result["errors"].as_array().unwrap().len(), 0);
         assert!(!root.join("sess").exists());
         assert!(!root.join("sess.zip").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn analysis_scene_rejects_a_non_object_options_value() {
+        // A scalar options bag used to be silently replaced with defaults —
+        // a typo'd caller could not tell its settings never applied.
+        let error = invoke(
+            "scan_kit_analysis_scene",
+            &json!({
+                "view": "distribution",
+                "path": "/tmp",
+                "session_ids": ["sess"],
+                "options": "wide",
+            }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("options"), "{error}");
+        // An explicit null still means "defaults", not an error.
+        assert!(invoke(
+            "scan_kit_analysis_scene",
+            &json!({
+                "view": "distribution",
+                "path": "/tmp",
+                "session_ids": ["sess"],
+                "options": null,
+            }),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn config_save_requires_a_files_list() {
+        // Missing `files` defaulted to [] — a dest-pruning save that writes
+        // nothing, with no signal the argument was dropped.
+        let error = invoke(
+            "scan_kit_config_save",
+            &json!({
+                "db_path": "/tmp/db.sqlite",
+                "source": "/tmp/a",
+                "dest": "/tmp/b",
+            }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("files"), "{error}");
+    }
+
+    #[test]
+    fn a_session_with_no_files_keeps_its_row_and_note() {
+        // Trashing a session whose files are already gone must not erase the
+        // index row — the note/selection would vanish with it.
+        let root = workspace("trash-missing");
+        let db = root.join("test.sqlite");
+        let root_str = root.to_string_lossy().into_owned();
+        store::with_store(&db, |conn| {
+            store::set_note(conn, &root_str, "sess", "keep me", None)
+        })
+        .unwrap();
+        let result = invoke(
+            "scan_kit_trash_session",
+            &json!({
+                "path": &root_str,
+                "session_id": "sess",
+                "db_path": db.to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["errors"].as_array().unwrap().len(), 0);
+        let remaining = store::with_store(&db, |conn| {
+            conn.query_row(
+                "SELECT note FROM sessions WHERE session_id = 'sess'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| err.to_string())
+        })
+        .unwrap();
+        assert_eq!(remaining, "keep me");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1799,5 +2604,169 @@ Layer delivery: 27/27
         assert!(fs.stat(&format!("{base}/keep.txt")).unwrap().is_some());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(location::cache_directory(&canonical));
+    }
+
+    #[test]
+    fn a_blank_db_path_means_the_default_store() {
+        let path = database_path(&json!({"db_path": ""})).unwrap();
+        assert_eq!(path, default_db_path());
+        let path = database_path(&json!({"db_path": "  "})).unwrap();
+        assert_eq!(path, default_db_path());
+    }
+
+    #[test]
+    fn a_non_string_db_path_errors_instead_of_defaulting() {
+        // Silently storing to the default db hides the caller's mistake.
+        assert!(database_path(&json!({"db_path": 42})).is_err());
+        assert!(database_path(&json!({"db_path": {"x": 1}})).is_err());
+        assert!(database_path(&json!({"db_path": null})).is_ok());
+    }
+
+    #[test]
+    fn a_missing_library_path_is_an_error_not_an_empty_answer() {
+        for tool in ["scan_kit_load_timeslice", "scan_kit_channel_catalog"] {
+            let result = invoke(
+                tool,
+                &json!({"path": "C:/definitely/not/here", "session_id": "x"}),
+            );
+            assert!(result.is_err(), "{tool} reported success on a bad path");
+        }
+    }
+
+    #[test]
+    fn a_wrong_session_id_is_an_error_not_an_empty_answer() {
+        let root = std::env::temp_dir().join(format!("scan-kit-sess-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for tool in ["scan_kit_load_timeslice", "scan_kit_channel_catalog"] {
+            let result = invoke(
+                tool,
+                &json!({"path": root.display().to_string(), "session_id": "ghost"}),
+            );
+            assert!(result.is_err(), "{tool} reported success on a bad session");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_library_index_hydrates_dirs_and_zips_and_reuses_cache() {
+        let root = workspace("parallel-index");
+        let lib = root.join("lib");
+        let db = root.join("test.sqlite");
+        fs::create_dir_all(&lib).unwrap();
+        let map = b"#NO,ENERGY(MeV),X_POSITION(mm),Y_POSITION(mm),LAYER_ID\n0,100,-10,5,0\n1,120,15,-5,1\n";
+        let summary = b"Configuration name: ParallelCfg\nRoom number: 3\n";
+        for i in 0..20 {
+            let sid = format!("dir_{i:02}");
+            let dir = lib.join(&sid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("input_map.csv"), map).unwrap();
+            fs::write(dir.join("termination_summary.txt"), summary).unwrap();
+        }
+        for i in 0..6 {
+            let inner = format!("zip_inner_{i:02}");
+            let zip_path = lib.join(format!("archive_{i:02}.zip"));
+            discover::write_zip(
+                &zip_path,
+                &[
+                    (&format!("{inner}/input_map.csv"), map),
+                    (&format!("{inner}/termination_summary.txt"), summary),
+                    (
+                        &format!("{inner}/layer-0/run-0/timeslice_data_device_units.csv"),
+                        b"t,x\n0,1\n",
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        let cold = open_library(&db, &lib).unwrap();
+        let cold_rows = cold["rows"].as_array().unwrap();
+        assert_eq!(cold_rows.len(), 26);
+        let zip_row = cold_rows
+            .iter()
+            .find(|r| r["session_id"] == "zip_inner_03")
+            .unwrap();
+        assert_eq!(zip_row["config"], "ParallelCfg");
+        assert_eq!(zip_row["layers_value"], 2);
+        assert_eq!(zip_row["extent_value"], 25.0);
+
+        let warm = open_library(&db, &lib).unwrap();
+        assert_eq!(warm["rows"], cold["rows"]);
+
+        // Rewriting a zip with a different inner session id invalidates the zip cache.
+        let rewritten = lib.join("archive_00.zip");
+        discover::write_zip(
+            &rewritten,
+            &[
+                ("renamed_inner/input_map.csv", map),
+                (
+                    "renamed_inner/termination_summary.txt",
+                    b"Configuration name: UpdatedCfg\n",
+                ),
+            ],
+        )
+        .unwrap();
+        let after = open_library(&db, &lib).unwrap();
+        let after_rows = after["rows"].as_array().unwrap();
+        assert_eq!(after_rows.len(), 26);
+        let updated = after_rows
+            .iter()
+            .find(|r| r["session_id"] == "renamed_inner")
+            .unwrap();
+        assert_eq!(updated["config"], "UpdatedCfg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bdls_register_list_remove_roundtrip() {
+        let root = workspace("bdls");
+        let db = root.join("store.db");
+        // A copy of the bundled model is a valid registration; garbage is not.
+        let valid = root.join("machine_a.txt");
+        fs::write(
+            &valid,
+            include_str!("../../../assets/mcsquare/BDL/BDL_default_UN_RangeShifter.txt"),
+        )
+        .unwrap();
+        let garbage = root.join("not_a_bdl.txt");
+        fs::write(&garbage, "certainly not a beam model").unwrap();
+
+        let added = bdls(&db, "add", Some(valid.to_str().unwrap())).unwrap();
+        let entries = added.get("bdls").and_then(Value::as_array).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].get("label").unwrap(), "machine_a");
+        assert!(entries[0].get("digest").unwrap().is_string());
+
+        // Adding the same file twice does not duplicate.
+        let again = bdls(&db, "add", Some(valid.to_str().unwrap())).unwrap();
+        assert_eq!(
+            again.get("bdls").and_then(Value::as_array).unwrap().len(),
+            1
+        );
+
+        // Garbage never reaches the list.
+        assert!(bdls(&db, "add", Some(garbage.to_str().unwrap())).is_err());
+        let list = bdls(&db, "list", None).unwrap();
+        assert_eq!(list.get("bdls").and_then(Value::as_array).unwrap().len(), 1);
+
+        let removed = bdls(&db, "remove", Some(valid.to_str().unwrap())).unwrap();
+        assert!(removed
+            .get("bdls")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
+
+        // A registered file deleted from disk reads as a null digest, not a
+        // valid one.
+        let added = bdls(&db, "add", Some(valid.to_str().unwrap())).unwrap();
+        assert_eq!(
+            added.get("bdls").and_then(Value::as_array).unwrap().len(),
+            1
+        );
+        fs::remove_file(&valid).unwrap();
+        let list = bdls(&db, "list", None).unwrap();
+        assert!(list.get("bdls").unwrap()[0]
+            .get("digest")
+            .unwrap()
+            .is_null());
     }
 }

@@ -1,6 +1,7 @@
-//! Explicit little-endian DICOM: a study index, and CT, structure, ion-plan, and dose reads.
+//! Little-endian DICOM — explicit and implicit VR: a study index, and CT,
+//! structure, ion-plan, and dose reads.
 //!
-//! ponytail: implicit VR and undefined-length sequences are rejected. Compressed
+//! ponytail: undefined-length sequences are rejected. Compressed
 //! pixel data is not decoded.
 
 mod patient;
@@ -8,8 +9,8 @@ mod phantom;
 
 pub use patient::{
     gantry_to_patient, hu_density, hu_label, inside_structure, load_study, read_ion_plan,
-    scanner_density, scanner_label, write_rtdose, write_water_study, Beam, CtVolume, IonPlan,
-    IonPlanSpot, PatientStudy, Spot, Structure,
+    scanner_density, scanner_label, structure_mask, write_rtdose, write_water_study, Beam,
+    CtVolume, IonPlan, IonPlanSpot, Mask, PatientStudy, Spot, Structure,
 };
 pub use phantom::{phantom_summary, write_phantom_study};
 
@@ -17,7 +18,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use scan_kit_core::{dvh, ToolKind, ToolSpec};
+use scan_kit_core::{ToolKind, ToolSpec};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -86,14 +87,12 @@ pub fn index_study(path: &Path) -> Result<Vec<DicomEntry>, String> {
         return Err(format!("{} is not a directory", path.display()));
     }
     let mut entries = Vec::new();
-    for item in fs::read_dir(path).map_err(|err| err.to_string())? {
-        let item = item.map_err(|err| err.to_string())?;
-        let file = item.path();
+    for file in dicom_files(path)? {
         if file
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dcm"))
-            || fs::read(&file).ok().as_deref().is_some_and(is_dicom)
+            || file_is_dicom(&file)
         {
             if let Some(entry) = read_entry(&file) {
                 entries.push(entry);
@@ -105,14 +104,11 @@ pub fn index_study(path: &Path) -> Result<Vec<DicomEntry>, String> {
 }
 
 pub fn clinical_goal(dose: &[f32], goal: f32, min_volume: f32) -> GoalResult {
-    let mask = vec![true; dose.len()];
-    let (_edges, curve) = dvh(dose, &mask, 20);
     let fraction = dose
         .iter()
         .filter(|value| value.is_finite() && **value >= goal)
         .count() as f32
         / (dose.len().max(1) as f32);
-    let _ = curve;
     GoalResult {
         dose: goal,
         volume_fraction: fraction,
@@ -154,11 +150,24 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, String> {
         }
         "scan_kit_clinical_goal" => {
             let dose = f32s(input, "dose")?;
-            let goal = input.get("goal").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            let min_volume = input
-                .get("min_volume")
+            let goal = input
+                .get("goal")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.95) as f32;
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .ok_or("goal must be a finite number")?;
+            // Optional — but a mistyped value must not silently default.
+            let min_volume = match input.get("min_volume") {
+                None | Some(Value::Null) => 0.95,
+                Some(value) => value
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite())
+                    .ok_or("min_volume must be a finite number")?,
+            };
+            if !(0.0..=1.0).contains(&min_volume) {
+                return Err("min_volume must be from 0 to 1".into());
+            }
             let result = clinical_goal(&dose, goal, min_volume);
             Ok(json!(result))
         }
@@ -176,7 +185,8 @@ fn f32s(input: &Value, key: &str) -> Result<Vec<f32>, String> {
             value
                 .as_f64()
                 .map(|n| n as f32)
-                .ok_or_else(|| "dose values must be numbers".to_owned())
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "dose values must be finite numbers".to_owned())
         })
         .collect()
 }
@@ -192,7 +202,136 @@ fn class_name(sop: &str) -> &'static str {
 }
 
 fn is_dicom(bytes: &[u8]) -> bool {
-    bytes.len() > 132 && &bytes[128..132] == b"DICM"
+    bytes.len() >= 132 && &bytes[128..132] == b"DICM"
+}
+
+/// Implicit VR Little Endian transfer syntax (no VR codes in the dataset).
+pub(crate) const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
+
+/// Transfer syntaxes that change the *dataset* encoding, not just the pixel
+/// data — deflated explicit LE and big-endian explicit. Encapsulated
+/// (JPEG/RLE) syntaxes keep an explicit-LE dataset and parse normally; only
+/// their pixel element is unreadable, which fails on its own.
+const UNREADABLE_DATASET: [&str; 2] = ["1.2.840.10008.1.2.1.99", "1.2.840.10008.1.2.2"];
+
+/// Where the post-meta dataset starts, and whether it is implicit VR.
+///
+/// The group-0002 file meta is always explicit VR LE; its (0002,0010)
+/// Transfer Syntax UID names the encoding that follows. A file whose first
+/// tag is not group 0002 is sniffed instead: two ASCII uppercase letters in
+/// the VR slot mean explicit, anything else reads as an implicit length.
+pub(crate) fn dataset_offset(bytes: &[u8]) -> (usize, Result<bool, String>) {
+    let mut cursor = 132usize;
+    let mut syntax_seen = false;
+    let mut syntax = String::new();
+    let mut implicit = false;
+    while cursor + 8 <= bytes.len() {
+        let group = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+        if group != 0x0002 {
+            break;
+        }
+        let element = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+        let vr = &bytes[cursor + 4..cursor + 6];
+        let Some((length, header)) = value_length(vr, &bytes[cursor + 6..]) else {
+            break;
+        };
+        let start = cursor + 6 + header;
+        let Some(end) = start.checked_add(length) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        if element == 0x0010 {
+            syntax_seen = true;
+            syntax = dicom_text(&bytes[start..end]);
+            implicit = syntax == IMPLICIT_VR_LE;
+        }
+        cursor = end;
+    }
+    if !syntax_seen && cursor + 8 <= bytes.len() {
+        // Explicit iff bytes 4-5 are a real VR code AND the element's
+        // declared length fits the file — an implicit u32 length whose low
+        // bytes happen to spell a VR ("SQ" = 0x5351) no longer fakes it,
+        // because the element end then blows past the buffer.
+        implicit = !looks_like_explicit_element(&bytes[cursor..]);
+    }
+    // A syntax that re-encodes the dataset itself (deflate, big-endian) must
+    // not be parsed as explicit LE garbage. Encapsulated-pixel syntaxes keep
+    // an explicit-LE dataset — RTPLAN/RTSTRUCT with no pixels read fine, and
+    // a pixel element fails on its own undefined-length items.
+    if UNREADABLE_DATASET.contains(&syntax.as_str()) {
+        return (
+            cursor.min(bytes.len()),
+            Err(format!("unsupported transfer syntax {syntax}")),
+        );
+    }
+    (cursor.min(bytes.len()), Ok(implicit))
+}
+
+/// Media Storage SOP Class UID from the always-explicit group-0002 meta, when
+/// the file carries one. Lets `load_study` skip object classes it never reads
+/// (treatment records, presentation states) without parsing their datasets.
+pub(crate) fn meta_sop_class(bytes: &[u8]) -> Option<String> {
+    let mut cursor = 132usize;
+    while cursor + 8 <= bytes.len() {
+        let group = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+        if group != 0x0002 {
+            return None;
+        }
+        let element = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+        let vr = &bytes[cursor + 4..cursor + 6];
+        let (length, header) = value_length(vr, &bytes[cursor + 6..])?;
+        let start = cursor + 6 + header;
+        let end = start.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if element == 0x0002 {
+            return Some(dicom_text(&bytes[start..end]));
+        }
+        cursor = end;
+    }
+    None
+}
+
+/// `.dcm` and `DICM` files under `root`, walking the Study/Series nesting
+/// PACS and machine exports use. Symlinks are not followed, and the list is
+/// sorted so "last plan read wins" is deterministic.
+pub(crate) fn dicom_files(root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    const MAX_DEPTH: usize = 6;
+    fn visit(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+        // An unreadable directory entry must not silently drop slices from a
+        // volume — load_study makes per-file read errors loud for the same
+        // reason.
+        let items = fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        for item in items {
+            let item = item.map_err(|err| format!("{}: {err}", dir.display()))?;
+            let path = item.path();
+            let kind = item
+                .file_type()
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                // A series nested past the cap must not lose tail slices
+                // silently - a geometrically consistent partial volume is
+                // worse than a loud error.
+                if depth == 0 {
+                    return Err(format!("{} is nested too deep to scan", path.display()));
+                }
+                visit(&path, depth - 1, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(root, MAX_DEPTH, &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 const PEEK_CAP: usize = 4 * 1024 * 1024;
@@ -220,22 +359,28 @@ pub fn peek_study(bytes: &[u8]) -> StudyPeek {
         return out;
     }
     let limit = bytes.len().min(PEEK_CAP);
-    let mut cursor = 132usize;
+    let (mut cursor, implicit) = dataset_offset(&bytes[..limit]);
+    let Ok(implicit) = implicit else {
+        return out;
+    };
     while cursor + 8 <= limit {
         let group = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
         let element = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
         if group == 0x7FE0 && element == 0x0010 {
             break;
         }
-        let vr = &bytes[cursor + 4..cursor + 6];
-        let Some((length, header)) = value_length(vr, &bytes[cursor + 6..]) else {
-            break;
-        };
-        let Some(start) = cursor.checked_add(6 + header) else {
-            break;
-        };
-        let Some(end) = start.checked_add(length) else {
-            break;
+        let (start, end) = match element_span(bytes, cursor, implicit) {
+            Span::Defined(start, end) => (start, end),
+            // Only a genuinely undefined-length element may be skipped —
+            // a truncated header ends the walk instead of misaligning it.
+            Span::Undefined => match skip_undefined(bytes, cursor, implicit) {
+                Some(next) => {
+                    cursor = next;
+                    continue;
+                }
+                None => break,
+            },
+            Span::Truncated => break,
         };
         if end > limit {
             break;
@@ -255,15 +400,14 @@ pub fn peek_study(bytes: &[u8]) -> StudyPeek {
 }
 
 pub fn peek_file(path: &Path) -> StudyPeek {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(_) => return StudyPeek::default(),
     };
-    let mut bytes = vec![0u8; PEEK_CAP];
-    let Ok(read) = file.read(&mut bytes) else {
+    let mut bytes = Vec::new();
+    if file.take(PEEK_CAP as u64).read_to_end(&mut bytes).is_err() {
         return StudyPeek::default();
-    };
-    bytes.truncate(read);
+    }
     peek_study(&bytes)
 }
 
@@ -285,17 +429,34 @@ pub fn file_is_dicom(path: &Path) -> bool {
 }
 
 fn dicom_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
+    // Interior control bytes (charset escapes, CSI, newlines) must not
+    // reach reports or JSON verbatim — same strip as patient::text_of.
+    let bytes: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|byte| *byte >= 0x20 && *byte != 0x7F)
+        .collect();
+    String::from_utf8_lossy(&bytes)
         .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
         .to_owned()
 }
 
 fn read_entry(path: &Path) -> Option<DicomEntry> {
-    let bytes = fs::read(path).ok()?;
+    // The index only scans header elements (stops at pixel data) — a
+    // whole-file read would let one huge/crafted file OOM the process.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(PEEK_CAP as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if !is_dicom(&bytes) {
         return None;
     }
-    let mut cursor = 132usize;
+    let (mut cursor, implicit) = dataset_offset(&bytes);
+    let Ok(implicit) = implicit else {
+        return None;
+    };
     let mut sop_class = String::new();
     let mut modality = String::new();
     let mut study_uid = String::new();
@@ -306,16 +467,21 @@ fn read_entry(path: &Path) -> Option<DicomEntry> {
         if group == 0x7FE0 && element == 0x0010 {
             break;
         }
-        let vr = &bytes[cursor + 4..cursor + 6];
-        let (length, header) = value_length(vr, &bytes[cursor + 6..])?;
-        let start = cursor + 6 + header;
-        let end = start + length;
+        let (start, end) = match element_span(&bytes, cursor, implicit) {
+            Span::Defined(start, end) => (start, end),
+            Span::Undefined => match skip_undefined(&bytes, cursor, implicit) {
+                Some(next) => {
+                    cursor = next;
+                    continue;
+                }
+                None => break,
+            },
+            Span::Truncated => break,
+        };
         if end > bytes.len() {
             break;
         }
-        let text = String::from_utf8_lossy(&bytes[start..end])
-            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-            .to_owned();
+        let text = dicom_text(&bytes[start..end]);
         match (group, element) {
             (0x0008, 0x0016) => sop_class = text,
             (0x0008, 0x0060) => modality = text,
@@ -335,6 +501,173 @@ fn read_entry(path: &Path) -> Option<DicomEntry> {
         study_uid,
         series_uid,
     })
+}
+
+/// Value span of the element at `cursor`, in the file's VR mode. `None` on a
+/// truncated header or an undefined length (not read).
+enum Span {
+    Defined(usize, usize),
+    Undefined,
+    // A truncated header or overflowing length — NOT an undefined-length
+    // element. Skipping it as one misaligns the walk onto garbage.
+    Truncated,
+}
+
+fn element_span(bytes: &[u8], cursor: usize, implicit: bool) -> Span {
+    if implicit {
+        if cursor + 8 > bytes.len() {
+            return Span::Truncated;
+        }
+        let length = u32::from_le_bytes([
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
+        ]) as usize;
+        if length == u32::MAX as usize {
+            return Span::Undefined;
+        }
+        let start = cursor + 8;
+        return match start.checked_add(length) {
+            Some(end) => Span::Defined(start, end),
+            None => Span::Truncated,
+        };
+    }
+    let Some(vr) = bytes.get(cursor + 4..cursor + 6) else {
+        return Span::Truncated;
+    };
+    let Some((length, header)) = bytes
+        .get(cursor + 6..)
+        .and_then(|rest| value_length(vr, rest))
+    else {
+        return Span::Truncated;
+    };
+    if length == u32::MAX as usize {
+        return Span::Undefined;
+    }
+    let start = cursor + 6 + header;
+    match start.checked_add(length) {
+        Some(end) => Span::Defined(start, end),
+        None => Span::Truncated,
+    }
+}
+
+/// Skip an element whose declared length is undefined (0xFFFFFFFF) — the
+/// normal SQ encoding in both VR modes. Tracks item/sequence delimiters by
+/// depth so a sequence sitting ahead of the study UID doesn't end the peek
+/// walk. Returns the cursor past the delimitation, or None on truncation.
+fn skip_undefined(bytes: &[u8], mut cursor: usize, implicit: bool) -> Option<usize> {
+    // Header size of the undefined-length element itself.
+    cursor += if implicit { 8 } else { 12 };
+    let mut depth = 1usize;
+    while cursor + 8 <= bytes.len() {
+        let group = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+        let element = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+        if group == 0xFFFE {
+            let length =
+                u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().ok()?) as usize;
+            match element {
+                0xE00D | 0xE0DD => {
+                    depth -= 1;
+                    cursor += 8;
+                    if depth == 0 {
+                        return Some(cursor);
+                    }
+                }
+                0xE000 => {
+                    if length == u32::MAX as usize {
+                        depth += 1;
+                        cursor += 8;
+                    } else {
+                        // A defined-length item's delimiters stay inside it.
+                        cursor = cursor.checked_add(8 + length)?;
+                    }
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        // A dataset element inside an item: defined length skips, undefined
+        // length nests another delimiter level.
+        if implicit {
+            let length =
+                u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().ok()?) as usize;
+            if length == u32::MAX as usize {
+                depth += 1;
+                cursor += 8;
+            } else {
+                cursor = cursor.checked_add(8 + length)?;
+            }
+            continue;
+        }
+        let vr = bytes.get(cursor + 4..cursor + 6)?;
+        let (length, header) = value_length(vr, bytes.get(cursor + 6..)?)?;
+        if length == u32::MAX as usize {
+            depth += 1;
+            cursor += 6 + header;
+        } else {
+            cursor = cursor.checked_add(6 + header + length)?;
+        }
+    }
+    None
+}
+
+/// Whether the element at `bytes[0]` reads as explicit VR: a known VR code
+/// whose declared length stays inside the buffer. An implicit u32 length
+/// whose low bytes spell a VR code ("SQ" = 0x5351) fails the bounds check —
+/// the bytes it would read as length are the value's own head.
+fn looks_like_explicit_element(bytes: &[u8]) -> bool {
+    const LONG_VR: &[&[u8]] = &[
+        b"OB", b"OW", b"OF", b"SQ", b"UT", b"UN", b"OD", b"OL", b"OV", b"UC", b"UR",
+    ];
+    const SHORT_VR: &[&[u8]] = &[
+        b"AE", b"AS", b"AT", b"CS", b"DA", b"DS", b"DT", b"FD", b"FL", b"IS", b"LO", b"LT", b"PN",
+        b"SH", b"SL", b"SS", b"ST", b"SV", b"TM", b"UI", b"UL", b"US", b"UV",
+    ];
+    let mut bytes = bytes;
+    loop {
+        if bytes.len() < 8 {
+            return false;
+        }
+        let vr = &bytes[4..6];
+        if !LONG_VR.contains(&vr) && !SHORT_VR.contains(&vr) {
+            return false;
+        }
+        if LONG_VR.contains(&vr) && bytes[6..8] != [0, 0] {
+            return false; // explicit long VRs reserve two zero bytes
+        }
+        let Some((length, header)) = value_length(vr, &bytes[6..]) else {
+            return false;
+        };
+        if length == u32::MAX as usize {
+            // Legal explicit (SQ/items) — but also reachable from an implicit
+            // element whose length spells a VR and whose value head is all
+            // 0xFF. An undefined-length explicit value must open with an
+            // item or the sequence delimitation tag.
+            let Some(item) = bytes.get(6 + header..6 + header + 8) else {
+                return true;
+            };
+            let g = u16::from_le_bytes([item[0], item[1]]);
+            let e = u16::from_le_bytes([item[2], item[3]]);
+            return g == 0xFFFE && (e == 0xE000 || e == 0xE0DD);
+        }
+        let Some(end) = 6usize
+            .checked_add(header)
+            .and_then(|need| need.checked_add(length))
+        else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        // A colliding implicit length (low bytes spelling a VR, high word
+        // becoming the "declared" short length) fits trivially - the element
+        // after it lands mid-value, so verify the next header too.
+        if end + 8 > bytes.len() {
+            return true;
+        }
+        bytes = &bytes[end..];
+    }
 }
 
 fn value_length(vr: &[u8], rest: &[u8]) -> Option<(usize, usize)> {
@@ -367,31 +700,58 @@ pub fn write_header(
 ) -> Result<(), String> {
     let mut bytes = vec![0u8; 128];
     bytes.extend_from_slice(b"DICM");
-    push_ui(&mut bytes, 0x0008, 0x0016, sop_class);
-    push_ui(&mut bytes, 0x0008, 0x0060, modality);
-    push_ui(&mut bytes, 0x0020, 0x000D, study);
-    push_ui(&mut bytes, 0x0020, 0x000E, series);
+    push_ui(&mut bytes, 0x0008, 0x0016, sop_class)?;
+    push_vr(&mut bytes, 0x0008, 0x0060, b"CS", modality)?;
+    push_ui(&mut bytes, 0x0020, 0x000D, study)?;
+    push_ui(&mut bytes, 0x0020, 0x000E, series)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    fs::write(path, bytes).map_err(|err| err.to_string())
+    scan_kit_core::atomic_write(path, &bytes)
 }
 
-fn push_ui(bytes: &mut Vec<u8>, group: u16, element: u16, text: &str) {
+fn push_ui(bytes: &mut Vec<u8>, group: u16, element: u16, text: &str) -> Result<(), String> {
+    push_vr(bytes, group, element, b"UI", text)
+}
+
+fn push_vr(
+    bytes: &mut Vec<u8>,
+    group: u16,
+    element: u16,
+    vr: &[u8; 2],
+    text: &str,
+) -> Result<(), String> {
     let mut value = text.as_bytes().to_vec();
     if value.len() % 2 == 1 {
-        value.push(0);
+        // UI pads with NUL; text VRs pad with a space.
+        value.push(if vr == b"UI" { 0 } else { b' ' });
     }
     bytes.extend_from_slice(&group.to_le_bytes());
     bytes.extend_from_slice(&element.to_le_bytes());
-    bytes.extend_from_slice(b"UI");
-    bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(vr);
+    bytes.extend_from_slice(
+        &u16::try_from(value.len())
+            .map_err(|_| "value exceeds the 16-bit length field".to_owned())?
+            .to_le_bytes(),
+    );
     bytes.extend(value);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_study_past_the_scan_depth_errors_instead_of_truncating() {
+        let root = std::env::temp_dir().join(format!("scan-kit-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep = root.join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("ct.dcm"), [0u8; 4]).unwrap();
+        assert!(dicom_files(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn sk_req_032_study_index_goal_and_report() {
@@ -424,6 +784,23 @@ mod tests {
     }
 
     #[test]
+    fn a_clinical_goal_requires_goal_and_typed_min_volume() {
+        // A missing goal silently evaluated every dose against 0% — a
+        // guaranteed pass. Missing must error; so must a mistyped override.
+        assert!(invoke("scan_kit_clinical_goal", &json!({"dose": [1.0]})).is_err());
+        assert!(invoke(
+            "scan_kit_clinical_goal",
+            &json!({"dose": [1.0], "goal": 50.0, "min_volume": "high"})
+        )
+        .is_err());
+        assert!(invoke(
+            "scan_kit_clinical_goal",
+            &json!({"dose": [1.0], "goal": 50.0})
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn peek_stops_at_pixel_data_and_reads_the_study_header() {
         let mut bytes = vec![0u8; 128];
         bytes.extend_from_slice(b"DICM");
@@ -445,6 +822,108 @@ mod tests {
         assert_eq!(peek.study_uid, "1.2.3");
         assert!(looks_like_dicom(&bytes));
         assert!(!looks_like_dicom(b"nope"));
+    }
+
+    #[test]
+    fn an_unsupported_transfer_syntax_is_not_sniffed_as_data() {
+        // Group-0002 meta declaring deflated explicit VR LE — the dataset is
+        // re-encoded, so parsing it as explicit LE produces garbage tags.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        push_tag(&mut bytes, 0x0002, 0x0010, b"UI", "1.2.840.10008.1.2.1.99");
+        push_tag(
+            &mut bytes,
+            0x0008,
+            0x0016,
+            b"UI",
+            "1.2.840.10008.5.1.4.1.1.2",
+        );
+        let (_, implicit) = dataset_offset(&bytes);
+        assert!(implicit.unwrap_err().contains("unsupported"));
+    }
+
+    #[test]
+    fn an_implicit_length_that_spells_a_vr_is_not_explicit() {
+        // No file meta — the first dataset element is implicit VR with a u32
+        // length whose low bytes read "SQ". The value head then "declares" a
+        // length that runs past the file, so explicit fails the bounds check.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0018u16.to_le_bytes());
+        bytes.extend_from_slice(&0x5153u32.to_le_bytes()); // length; low u16 is "SQ"
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // the value's head
+        bytes.extend_from_slice(&[0u8; 20]);
+        let (offset, implicit) = dataset_offset(&bytes);
+        assert_eq!(offset, 132);
+        assert!(implicit.unwrap());
+    }
+
+    #[test]
+    fn a_short_implicit_length_spelling_a_vr_is_not_explicit() {
+        // Implicit length 0x0000_4955: low word "UI", high word 0 — the
+        // declared short-VR length reads 0 and fits trivially, but the
+        // element after it lands mid-value.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+        bytes.extend_from_slice(&0x1140u16.to_le_bytes());
+        bytes.extend_from_slice(&0x4955u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 64]);
+        let (_, implicit) = dataset_offset(&bytes);
+        assert!(implicit.unwrap());
+    }
+
+    #[test]
+    fn an_undefined_length_sequence_is_explicit() {
+        // First dataset element is an explicit SQ with undefined length —
+        // legal explicit encoding that must not read as implicit.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+        bytes.extend_from_slice(&0x1111u16.to_le_bytes());
+        bytes.extend_from_slice(b"SQ");
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let (_, implicit) = dataset_offset(&bytes);
+        assert!(!implicit.unwrap());
+    }
+
+    #[test]
+    fn peek_walks_past_an_undefined_length_sequence() {
+        // A Referenced Study Sequence ahead of the study UID used to end the
+        // walk — the exam silently lost its UID and vanished from discovery.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+        bytes.extend_from_slice(&0x1111u16.to_le_bytes());
+        bytes.extend_from_slice(b"SQ");
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        push_tag(&mut bytes, 0x0020, 0x000D, b"UI", "1.2.3");
+        let peek = peek_study(&bytes);
+        assert_eq!(peek.study_uid, "1.2.3");
+    }
+
+    #[test]
+    fn the_header_writes_modality_as_cs_not_ui() {
+        let dir = std::env::temp_dir().join(format!("scan-kit-hdr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ct.dcm");
+        write_header(&path, "1.2.840", "CT", "1.2.3", "1.2.3.1").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let pos = bytes
+            .windows(4)
+            .position(|w| w == [0x08, 0x00, 0x60, 0x00])
+            .unwrap();
+        assert_eq!(&bytes[pos + 4..pos + 6], b"CS");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn push_tag(bytes: &mut Vec<u8>, group: u16, element: u16, vr: &[u8], text: &str) {

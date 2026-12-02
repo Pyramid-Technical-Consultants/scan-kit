@@ -53,14 +53,17 @@ pub fn scatter_cloud(
 pub fn cloud_series(xs: &[f32], ys: &[f32], times: &[f32], draw: CloudDraw) -> Vec<Series> {
     match draw {
         CloudDraw::Scatter { color, radius } => {
-            let times = if times.len() == xs.len() {
-                times.to_vec()
+            // A ragged ys would reach the payload as a mismatched pair — the
+            // encoders truncate anyway, so do it here and keep times aligned.
+            let n = xs.len().min(ys.len());
+            let times = if times.len() >= n {
+                times[..n].to_vec()
             } else {
                 Vec::new()
             };
             vec![scatter_cloud(
-                xs.to_vec(),
-                ys.to_vec(),
+                xs[..n].to_vec(),
+                ys[..n].to_vec(),
                 times,
                 color,
                 radius,
@@ -74,7 +77,7 @@ pub fn cloud_series(xs: &[f32], ys: &[f32], times: &[f32], draw: CloudDraw) -> V
             y0,
             y1,
         } => {
-            let values = count_grid(xs, ys, x0, x1, y0, y1, CLOUD_BINS);
+            let values = count_grid(xs, ys, x0, x1, y0, y1, CLOUD_BINS, CLOUD_BINS);
             let mut drawn = vec![Series::Heatmap {
                 values,
                 cols: CLOUD_BINS as u32,
@@ -146,9 +149,9 @@ pub fn contour_in_frame(
     if inside < 20 {
         return Vec::new();
     }
-    let counts = count_grid(xs, ys, x0, x1, y0, y1, CLOUD_BINS);
-    let dx = (x1 - x0) / CLOUD_BINS as f32;
-    let dy = (y1 - y0) / CLOUD_BINS as f32;
+    let counts = count_grid(xs, ys, x0, x1, y0, y1, CLOUD_BINS, CLOUD_BINS);
+    let dx = ((f64::from(x1) - f64::from(x0)) / CLOUD_BINS as f64) as f32;
+    let dy = ((f64::from(y1) - f64::from(y0)) / CLOUD_BINS as f64) as f32;
     contour_marks(&counts, CLOUD_BINS, cutoff_pct, x0, y0, dx, dy)
 }
 
@@ -160,25 +163,33 @@ pub fn count_grid(
     x1: f32,
     y0: f32,
     y1: f32,
-    bins: usize,
+    cols: usize,
+    rows: usize,
 ) -> Vec<f32> {
-    let mut counts = vec![0.0f32; bins.saturating_mul(bins)];
-    if bins == 0 {
-        return counts;
+    // usize counters — f32 accumulation freezes at 2^24, which dense
+    // cloud cells cross, pinning them all at the same wrong value.
+    let mut counts = vec![0usize; cols.checked_mul(rows).unwrap_or(0)];
+    if counts.is_empty() {
+        return Vec::new();
     }
-    let dx = x1 - x0;
-    let dy = y1 - y0;
+    // f64 spans: a frame wider than f32::MAX (legitimately produced by
+    // density_range on extreme finite data) must still grid, not zero out.
+    let dx = f64::from(x1) - f64::from(x0);
+    let dy = f64::from(y1) - f64::from(y0);
+    if !dx.is_finite() || !dy.is_finite() {
+        return counts.into_iter().map(|count| count as f32).collect();
+    }
     let dx = if dx > 0.0 { dx } else { 1e-6 };
     let dy = if dy > 0.0 { dy } else { 1e-6 };
     for (x, y) in xs.iter().zip(ys) {
         if !x.is_finite() || !y.is_finite() || *x < x0 || *x > x1 || *y < y0 || *y > y1 {
             continue;
         }
-        let ix = (((x - x0) / dx) * bins as f32) as usize;
-        let iy = (((y - y0) / dy) * bins as f32) as usize;
-        counts[ix.min(bins - 1) + bins * iy.min(bins - 1)] += 1.0;
+        let ix = ((f64::from(*x) - f64::from(x0)) / dx * cols as f64) as usize;
+        let iy = ((f64::from(*y) - f64::from(y0)) / dy * rows as f64) as usize;
+        counts[ix.min(cols - 1) + cols * iy.min(rows - 1)] += 1;
     }
-    counts
+    counts.into_iter().map(|count| count as f32).collect()
 }
 
 fn timed_source(
@@ -192,7 +203,7 @@ fn timed_source(
     style: CloudStyle,
     cutoff: f32,
 ) -> Option<Series> {
-    if times.len() != xs.len() || times.is_empty() {
+    if times.len() != xs.len() || times.is_empty() || ys.len() != xs.len() {
         return None;
     }
     let (xs, ys, times) = sorted_cloud(xs, ys, times);
@@ -270,12 +281,16 @@ fn density_range(values: &[f32]) -> (f32, f32) {
         lo = lo.min(*value);
         hi = hi.max(*value);
     }
+    if !(hi - lo).is_finite() {
+        return (0.0, 0.0);
+    }
     if hi <= lo {
         (lo - 0.5, hi + 0.5)
     } else {
-        let mid = (lo + hi) / 2.0;
-        let half = (hi - lo) / 2.0;
-        (mid - half, mid + half)
+        // (mid - half, mid + half) reconstructs (lo, hi) exactly in real
+        // arithmetic — the detour can only overflow lo + hi for finite
+        // same-sign extremes and collapse the frame to (inf, inf).
+        (lo, hi)
     }
 }
 
@@ -297,14 +312,10 @@ fn contour_marks(
     if z_max <= 0.0 {
         return Vec::new();
     }
-    let lo = cutoff_pct.clamp(0.0, 90.0).min(97.0);
-    let levels: Vec<f32> = if lo >= 97.0 {
-        vec![97.0]
-    } else {
-        (0..6)
-            .map(|step| lo + (97.0 - lo) * step as f32 / 5.0)
-            .collect()
-    };
+    let lo = cutoff_pct.clamp(0.0, 90.0);
+    let levels: Vec<f32> = (0..6)
+        .map(|step| lo + (97.0 - lo) * step as f32 / 5.0)
+        .collect();
     let mut levels: Vec<f32> = levels
         .into_iter()
         .map(|level| {
@@ -505,6 +516,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_wider_than_f32_still_grids() {
+        let counts = count_grid(
+            &[-3.0e38, 0.0, 3.0e38],
+            &[-3.0e38, 0.0, 3.0e38],
+            -3.0e38,
+            3.0e38,
+            -3.0e38,
+            3.0e38,
+            4,
+            4,
+        );
+        assert_eq!(counts.iter().sum::<f32>(), 3.0, "{counts:?}");
+    }
+
+    #[test]
+    fn density_range_keeps_finite_same_sign_extremes() {
+        // lo + hi overflows for finite extremes — the midpoint detour
+        // collapsed the frame to (inf, inf) and no contour emitted at all.
+        let max = f32::from_bits(0x7f7f_ffff);
+        let below = f32::from_bits(0x7f7f_fffe);
+        let mut values = vec![max; 2001];
+        values[0] = below;
+        let (lo, hi) = density_range(&values);
+        assert!(lo.is_finite() && hi.is_finite(), "{lo} {hi}");
+        assert!(hi >= lo);
+    }
+
+    #[test]
     fn contour_counts_every_sample() {
         let n = 16_001;
         let mut xs = vec![0.0f32; n];
@@ -514,7 +553,21 @@ mod tests {
             xs[index] = (turn * 0.01).sin();
             ys[index] = (turn * 0.013).cos();
         }
-        assert!(!contour_bands(&xs, &ys, 5.0).is_empty());
+        // A third of the mass lives in the tail, off in its own blob — a
+        // truncated input cannot produce an isoline around it.
+        for index in n - 6_000..n {
+            xs[index] = 5.0 + (index % 7) as f32 * 0.001;
+            ys[index] = 5.0;
+        }
+        let bands = contour_bands(&xs, &ys, 5.0);
+        assert!(!bands.is_empty());
+        let reaches_tail = bands.iter().any(|band| match band {
+            Series::Polyline { xs, .. } | Series::Triangles { xs, .. } => {
+                xs.iter().any(|x| *x > 4.0)
+            }
+            _ => false,
+        });
+        assert!(reaches_tail, "the contour never reached the tail samples");
     }
 
     #[test]
@@ -577,8 +630,12 @@ mod tests {
             xs.push(index as f32);
             ys.push((index % 5) as f32);
         }
-        let grid = count_grid(&xs, &ys, 0.0, 40.0, 0.0, 5.0, 8);
+        let grid = count_grid(&xs, &ys, 0.0, 40.0, 0.0, 5.0, 8, 8);
         assert_eq!(grid.iter().sum::<f32>(), 40.0);
+        // A non-square frame keeps its dimensions — one index per (col, row).
+        let wide = count_grid(&xs, &ys, 0.0, 40.0, 0.0, 5.0, 8, 4);
+        assert_eq!(wide.len(), 32);
+        assert_eq!(wide.iter().sum::<f32>(), 40.0);
         let Series::Heatmap { values, cols, .. } = &cloud_series(
             &xs,
             &ys,
@@ -596,5 +653,36 @@ mod tests {
         };
         assert_eq!(*cols, CLOUD_BINS as u32);
         assert_eq!(values.iter().sum::<f32>(), 40.0);
+    }
+
+    #[test]
+    fn a_ragged_ys_does_not_panic() {
+        let series = cloud_series(
+            &[1.0, 2.0, 3.0],
+            &[1.0],
+            &[0.0, 1.0, 2.0],
+            CloudDraw::Scatter {
+                color: [1.0; 4],
+                radius: 1.0,
+            },
+        );
+        let Series::Points { xs, ys, .. } = &series[0] else {
+            panic!("scatter is points");
+        };
+        assert_eq!(xs.len(), ys.len());
+    }
+
+    #[test]
+    fn non_finite_bounds_count_nothing() {
+        let xs = vec![0.0f32, 1.0, 2.0];
+        let ys = vec![0.0f32, 1.0, 2.0];
+        let counts = count_grid(&xs, &ys, f32::NEG_INFINITY, f32::INFINITY, 0.0, 1.0, 4, 4);
+        assert!(counts.iter().all(|count| *count == 0.0));
+    }
+
+    #[test]
+    fn a_huge_grid_returns_empty_counts() {
+        // cols * rows is caller-chosen — overflow must not allocate or index.
+        assert!(count_grid(&[0.5], &[0.5], 0.0, 1.0, 0.0, 1.0, usize::MAX, 2).is_empty());
     }
 }

@@ -66,7 +66,11 @@ pub fn load_timeslice_columns(root: &Path, session_id: &str) -> Value {
     json!({
         "session_id": session_id,
         "columns": listed,
-        "energy_layers": energy.len(),
+        // The energy column has one row per spot - layers are the distinct
+        // energies, not the row count.
+        // NaN to_bits is a distinct pattern — a corrupt cell must not
+        // count as an energy layer.
+        "energy_layers": energy.iter().filter(|e| e.is_finite()).map(|e| e.to_bits()).collect::<std::collections::BTreeSet<_>>().len(),
     })
 }
 
@@ -86,15 +90,28 @@ fn scene(title: &str, panels: Vec<Panel>, controls: Vec<Control>) -> PlotScene {
 }
 
 fn panel(title: String, xmin: f32, xmax: f32, ymin: f32, ymax: f32, series: Vec<Series>) -> Panel {
-    let xmax = if (xmax - xmin).abs() < 1e-3 {
-        xmin + 1.0
+    // Only a truly degenerate axis needs a pad - and it belongs centered on
+    // the data midpoint, not glued to the panel edge (an inverted or NaN
+    // span pads around its midpoint too).
+    let (xmin, xmax) = if xmax <= xmin || xmin.is_nan() || xmax.is_nan() {
+        let mid = (xmin + xmax) / 2.0;
+        if mid.is_finite() {
+            (mid - 0.5, mid + 0.5)
+        } else {
+            (0.0, 1.0)
+        }
     } else {
-        xmax
+        (xmin, xmax)
     };
-    let ymax = if (ymax - ymin).abs() < 1e-3 {
-        ymin + 1.0
+    let (ymin, ymax) = if ymax <= ymin || ymin.is_nan() || ymax.is_nan() {
+        let mid = (ymin + ymax) / 2.0;
+        if mid.is_finite() {
+            (mid - 0.5, mid + 0.5)
+        } else {
+            (0.0, 1.0)
+        }
     } else {
-        ymax
+        (ymin, ymax)
     };
     Panel {
         title,
@@ -107,6 +124,21 @@ fn panel(title: String, xmin: f32, xmax: f32, ymin: f32, ymax: f32, series: Vec<
         series,
         x_labels: Vec::new(),
         equal: false,
+    }
+}
+
+/// Whether the series takes the next palette slot — alpha>0 marks and
+/// session-ramp heatmaps do; alpha-0 linked marks, guides, and raw clouds
+/// do not (apply_palette's rule).
+fn consumes_slot(series: &Series) -> bool {
+    match series {
+        Series::Polyline { color, .. }
+        | Series::Points { color, .. }
+        | Series::Bars { color, .. }
+        | Series::Rects { color, .. }
+        | Series::Triangles { color, .. } => color[3] > 0.0,
+        Series::Heatmap { ramp, .. } => scan_kit_core::is_session(*ramp),
+        _ => false,
     }
 }
 
@@ -147,8 +179,13 @@ fn span(values: &[f32]) -> (f32, f32) {
     let Some((lo, hi)) = finite_minmax(values) else {
         return (0.0, 1.0);
     };
-    if (hi - lo).abs() < 1e-4 {
-        (lo - 0.5, hi + 0.5)
+    // Near-constant data needs a window sized to the data - an absolute
+    // 1e-4 would collapse a real narrow column (µs clocks, ratios) into a
+    // point on a ~1-unit axis, and ±0.5 overflows away at huge magnitudes.
+    let scale = lo.abs().max(hi.abs());
+    if hi - lo < 1e-4 * scale.max(1e-30) {
+        let pad = (0.5 * scale).max(0.5);
+        (lo - pad, hi + pad)
     } else {
         (lo, hi)
     }
@@ -196,7 +233,10 @@ fn session_channels(root: &Path, session: &str) -> super::tables::Table {
 }
 
 pub(super) fn channel_key(name: &str) -> bool {
-    !matches!(name, "energy" | "beam_on" | "beam_on_time" | "spot_time")
+    !matches!(
+        name,
+        "energy" | "beam_on" | "beam_on_time" | "spot_time" | "time_s"
+    )
 }
 
 fn series_span(series: &[Series]) -> (f32, f32, f32, f32) {
@@ -231,7 +271,7 @@ mod tests {
     use scan_kit_core::{CloudStyle, Family, SESSION};
 
     use super::distribution::{distribution_limits, reference_ring};
-    use super::timeline::{robust_span, trace};
+    use super::timeline::drawn_trace;
     use super::*;
 
     fn write_session(root: &Path) {
@@ -244,7 +284,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             session.join("spot_data.csv"),
-            "ic1_total_dose,ic2_total_dose,position_x,position_y\n1.1,1.0,0,0\n1.8,2.1,5,1\n3.2,2.7,10,2\n",
+            "ic1_total_dose,ic2_total_dose,position_x,position_y,ic1_x_spot_position,ic1_y_spot_position,ic2_x_spot_position,ic2_y_spot_position\n1.1,1.0,0,0,0,0,0,0\n1.8,2.1,5,1,5,1,5,1\n3.2,2.7,10,2,10,2,10,2\n",
         )
         .unwrap();
         let mut timeslice = String::from(
@@ -289,8 +329,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         write_session(&root);
         let loaded = load_timeslice_columns(&root, "sess");
-        assert!(loaded["columns"].as_array().unwrap().len() >= 2);
-        assert!(!channel_catalog(&root, "sess").is_empty());
+        let names: Vec<&str> = loaded["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap())
+            .collect();
+        // len() >= 2 would pass on the wrong columns entirely.
+        for expected in [
+            "r_ic1_current_dose",
+            "ic1_peak_amplitude_x",
+            "position_error_x",
+            "field_x",
+            "c_x",
+        ] {
+            assert!(names.contains(&expected), "{names:?}");
+        }
+        let channels = channel_catalog(&root, "sess");
+        for expected in ["ic1_current", "ic1_x_peak", "amp_x"] {
+            assert!(channels.iter().any(|name| name == expected), "{channels:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1116,7 +1174,8 @@ mod tests {
     fn replay_axis_ignores_a_single_spike() {
         let mut samples = vec![1.0f32; 400];
         samples[3] = 10_000.0;
-        let (lo, hi) = robust_span(&samples).unwrap();
+        let (_, _, _, yspan) = drawn_trace(&samples, None, None, None);
+        let (lo, hi) = yspan.unwrap();
         assert!(hi < 10.0, "{hi}");
         assert!(lo < 2.0);
     }
@@ -1125,7 +1184,7 @@ mod tests {
     fn replay_trace_keeps_a_narrow_pulse() {
         let mut samples = vec![0.0f32; 8_001];
         samples[1] = 40.0;
-        let (xs, ys) = trace(&samples);
+        let (xs, ys, _, _) = drawn_trace(&samples, None, None, None);
         assert_eq!(ys.len(), samples.len());
         assert_eq!(ys[1], 40.0);
         assert!((xs[1] - 0.001).abs() < 1e-6);
@@ -1274,10 +1333,11 @@ mod tests {
                     volume: scan_kit_core::Volume {
                         origin: request.origin_mm,
                         shape: request.shape,
-                        voxel: request.spacing_mm[0],
+                        spacing: request.spacing_mm,
                         values: vec![1.0; request.material.len()],
                     },
                     uncertainty: 0.0,
+                    histories: 0,
                     ledger: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
                     let_d: Vec::new(),
                 })
@@ -1411,7 +1471,10 @@ mod tests {
             .get("ic1_sig_x")
             .and_then(|values| values.first())
             .copied();
-        assert!(x.is_some_and(|value| value.abs() < 1e-2), "position {x:?}");
+        assert!(
+            x.is_some_and(|value| (value + 4.0).abs() < 1e-2),
+            "position {x:?}"
+        );
         assert!(
             sigma.is_some_and(|value| (value - 8.0).abs() < 1e-2),
             "sigma {sigma:?}"
@@ -1420,6 +1483,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "diagnostic: needs test_data/logs, which is not committed"]
     fn modern_sessions_draw_a_millimetre_distribution() {
         let root =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_data/logs");
@@ -1499,5 +1563,15 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn a_narrow_real_span_keeps_its_data_window() {
+        // The old absolute 1e-4 collapsed a real sub-100um spread into a
+        // ~1-unit window - the column became an invisible point.
+        let (lo, hi) = span(&[1.0e-5, 2.0e-5]);
+        assert!((lo, hi) == (1.0e-5, 2.0e-5), "{lo} {hi}");
+        // A true constant still gets a proportional window.
+        let (lo, hi) = span(&[70.0, 70.0]);
+        assert!(lo < 70.0 && hi > 70.0, "{lo} {hi}");
     }
 }

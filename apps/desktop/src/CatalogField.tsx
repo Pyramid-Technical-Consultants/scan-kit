@@ -83,11 +83,9 @@ function ChoiceControl({
   const text = typeof value === "string" ? value : "";
   const segment = forceSegment || shortChoices(choices);
   if (segment && choices.length > 0) {
-    const current = beside
-      ? choices.some((choice) => choice.value === text)
-        ? text
-        : (choices[0]?.value ?? "")
-      : text;
+    // Beside mode must show the real value too — coercing an unmatched value
+    // to the first choice highlights a selection the param does not have.
+    const current = text;
     const grid = choices.length >= 4;
     const stacked = !beside || grid || choices.some((choice) => choice.label.length > 8);
     const group = (
@@ -218,12 +216,9 @@ export function CatalogField({
         onChange={(event) => {
           const text = event.target.value;
           const number = Number(text);
-          if (finiteOnly) {
-            if (Number.isFinite(number)) {
-              onChange(number);
-            }
-            return;
-          }
+          // Pass partial text through for finiteOnly too — swallowing a
+          // keystroke in a controlled input reverts it, so "-", "1e", and
+          // clearing the field can never be typed.
           onChange(Number.isFinite(number) && text.trim() !== "" ? number : text);
         }}
       />

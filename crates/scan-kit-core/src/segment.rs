@@ -99,10 +99,34 @@ pub fn segments_from(options: &Value, defaults: &[Segment]) -> Vec<Segment> {
 }
 
 fn listed_segments(options: &Value, defaults: &[Segment]) -> Vec<Segment> {
+    if let Some(values) = options.get("segments").and_then(Value::as_array) {
+        // A present key is an explicit selection — an empty or
+        // all-malformed list means "no segments", not "the defaults".
+        let items: Vec<Segment> = values
+            .iter()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect();
+        return without_playhead(items);
+    }
     if let Some(text) = options.get("segments").and_then(Value::as_str) {
         if let Ok(items) = parse_segments(text) {
             return without_playhead(items);
         }
+        // One malformed item must not discard the whole list.
+        if let Ok(values) = serde_json::from_str::<Vec<Value>>(text) {
+            // Same contract as the array form: a parsed list is an explicit
+            // selection — all-malformed means "no segments", not defaults.
+            let items: Vec<Segment> = values
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect();
+            return without_playhead(items);
+        }
+    }
+    // A present key that is neither list nor string is still an explicit
+    // (malformed) selection — "no segments", not "the defaults".
+    if options.get("segments").is_some() {
+        return without_playhead(Vec::new());
     }
     let beam = options.get("beam").and_then(Value::as_str);
     let domain = options.get("domain").and_then(Value::as_str);
@@ -142,19 +166,29 @@ fn without_playhead(items: Vec<Segment>) -> Vec<Segment> {
 
 /// `(lo, hi)` of the playhead window, or nothing when the timeline is off.
 /// `before` starts at negative infinity. The one-second window starts one second earlier.
-pub fn scrub_limits(options: &Value) -> Option<(f32, f32)> {
+/// `at` is clamped to the same `[0, end]` the control advertises — a stale
+/// playhead past the end must not keep everything (before) or nothing.
+pub fn scrub_limits(options: &Value, end: f32) -> Option<(f32, f32)> {
     let value = scrub_value(options)?;
     if value.get("on").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let at = finite_f32(value.get("at")).unwrap_or(0.0);
+    // `on` without a usable playhead is off — fabricating at t=0 would
+    // filter nearly every row with no indication why.
+    // max() keeps +INF (the segment path has no end) while normalizing
+    // NaN and negatives to an empty [0, 0] window.
+    let end = end.max(0.0);
+    let at = finite_f32(value.get("at"))?.clamp(0.0, end);
     let before = value.get("window").and_then(Value::as_str) == Some("before");
     let lo = if before { f32::NEG_INFINITY } else { at - 1.0 };
     Some((lo, at))
 }
 
 fn scrub_range(options: &Value) -> Option<Segment> {
-    let (lo, hi) = scrub_limits(options)?;
+    // ponytail: the segment path has no `end` — the control already
+    // advertises `at` clamped to [0, end], so a direct caller past the end
+    // gets the literal window. The timeline path clamps via scrub_limits.
+    let (lo, hi) = scrub_limits(options, f32::INFINITY)?;
     Some(Segment::Range {
         column: "time_s".to_owned(),
         lo,
@@ -163,8 +197,13 @@ fn scrub_range(options: &Value) -> Option<Segment> {
 }
 
 fn scrub_value(options: &Value) -> Option<Value> {
-    let raw = options.get("scrub")?.as_str()?;
-    serde_json::from_str(raw).ok()
+    let raw = options.get("scrub")?;
+    match raw.as_str() {
+        Some(text) => serde_json::from_str(text).ok(),
+        // MCP callers pass the object itself — the frontend wraps it in a
+        // string. Accept both, like `options.scanners` already does.
+        None => Some(raw.clone()),
+    }
 }
 
 fn finite_f32(value: Option<&Value>) -> Option<f32> {
@@ -190,10 +229,12 @@ pub fn layer_edges(time: &[f32], layer: &[f32]) -> Vec<f32> {
     let mut marks = Vec::new();
     let mut previous: Option<i64> = None;
     for (at, id) in time.iter().zip(layer) {
-        if !at.is_finite() || !id.is_finite() {
+        if !at.is_finite() || !id.is_finite() || id.abs() >= 9e18 {
             continue;
         }
-        let id = *id as i64;
+        // Round like the sibling spot-id functions — a truncating cast reads
+        // fractional noise (2.7 vs 3.0) as a spurious layer edge.
+        let id = id.round() as i64;
         if previous.is_some_and(|seen| seen != id) && *at > 0.0 {
             marks.push(*at);
         }
@@ -234,7 +275,7 @@ fn beam_gate(raw: &str) -> BeamGate {
         "beam_on" | "Beam On" | "on" | "On" => BeamGate::On,
         "beam_off" | "Beam Off" | "off" | "Off" => BeamGate::Off,
         "beam_both" | "Both" | "both" => BeamGate::Both,
-        _ => BeamGate::On,
+        _ => BeamGate::Both,
     }
 }
 
@@ -256,6 +297,9 @@ pub fn scrub_control(options: &Value, end: f32, layers: &[f32]) -> Control {
         .and_then(|item| item.get("on"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Echo the same state the filter applies — on without a usable finite
+    // `at` is off (scrub_limits), not a live playhead at t=0.
+    let on = on && finite_f32(value.as_ref().and_then(|item| item.get("at"))).is_some();
     let at = finite_f32(value.as_ref().and_then(|item| item.get("at"))).unwrap_or(0.0);
     let speed = scrub_speed(
         value
@@ -348,10 +392,13 @@ pub fn row_mask(
 pub fn apply_mask(table: &mut BTreeMap<String, Vec<f32>>, items: &[Segment], rank_on: &[&str]) {
     let keep = row_mask(table, items, rank_on);
     for (key, values) in table.iter_mut() {
-        if matches!(
-            key.as_str(),
-            "beam_on" | "expected_sigma" | "session_avg_rate"
-        ) {
+        // Guide columns keep their values under the mask — expected_sigma
+        // is emitted per device as expected_sigma_{key} (tables.rs), so the
+        // exemption must be a prefix, not the exact name.
+        if key.as_str() == "beam_on"
+            || key.as_str() == "session_avg_rate"
+            || key.as_str().starts_with("expected_sigma")
+        {
             continue;
         }
         for (value, slot) in values.iter_mut().zip(&keep) {
@@ -366,8 +413,16 @@ fn beam_keep(gate: Option<&[f32]>, state: BeamGate, keep: &mut [bool]) {
     let Some(gate) = gate else {
         return;
     };
+    // Rows past the gate follow the same unknown-is-off rule as a
+    // non-finite reading: only the On state drops them; Off and Both keep.
+    if matches!(state, BeamGate::On) {
+        for slot in keep.iter_mut().skip(gate.len()) {
+            *slot = false;
+        }
+    }
     for (slot, value) in keep.iter_mut().zip(gate) {
-        let on = !value.is_finite() || *value > 0.5;
+        // Same gate as beam_on_mask / plateau_mean: unknown (non-finite) is off.
+        let on = value.is_finite() && *value > 0.5;
         let pass = match state {
             BeamGate::Off => !on,
             BeamGate::On => on,
@@ -435,6 +490,11 @@ fn range_keep(column: Option<&[f32]>, lo: f32, hi: f32, keep: &mut [bool]) {
     let Some(column) = column else {
         return;
     };
+    // The form does not force the lower box to stay below the upper one.
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    for slot in keep.iter_mut().skip(column.len()) {
+        *slot = false;
+    }
     for (slot, value) in keep.iter_mut().zip(column) {
         *slot = *slot && value.is_finite() && *value >= lo && *value <= hi;
     }
@@ -444,6 +504,9 @@ fn compare_keep(column: Option<&[f32]>, op: CompareOp, threshold: f32, keep: &mu
     let Some(column) = column else {
         return;
     };
+    for slot in keep.iter_mut().skip(column.len()) {
+        *slot = false;
+    }
     for (slot, value) in keep.iter_mut().zip(column) {
         let pass = value.is_finite()
             && match op {
@@ -480,15 +543,15 @@ fn modified_z(values: &[f32]) -> Vec<f32> {
     let med = median(&finite);
     let devs: Vec<f32> = finite.iter().map(|value| (value - med).abs()).collect();
     let mad = median(&devs);
-    let mean = finite.iter().sum::<f32>() / finite.len() as f32;
-    let mean_ad = devs.iter().sum::<f32>() / devs.len() as f32;
+    let mean = (finite.iter().map(|v| f64::from(*v)).sum::<f64>() / finite.len() as f64) as f32;
+    let mean_ad = (devs.iter().map(|v| f64::from(*v)).sum::<f64>() / devs.len() as f64) as f32;
     for (slot, value) in out.iter_mut().zip(values) {
         if !value.is_finite() {
             continue;
         }
-        *slot = if mad > 1e-12 {
+        *slot = if mad > 0.0 {
             0.6745 * (value - med) / mad
-        } else if mean_ad > 1e-12 {
+        } else if mean_ad > 0.0 {
             (value - mean) / (1.253314 * mean_ad)
         } else {
             0.0
@@ -500,6 +563,48 @@ fn modified_z(values: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_sub_epsilon_spread_still_scores_the_outlier() {
+        // Device columns live at ~1e-12 coulomb scale - an absolute 1e-12
+        // floor called this column flat and NaN'd the whole rank.
+        let mut column = vec![1e-13f32; 10];
+        column.push(5e-12);
+        let z = modified_z(&column);
+        assert!(z[10] > 3.5, "z={:?}", z[10]);
+    }
+
+    #[test]
+    fn an_explicit_empty_segments_list_is_not_the_defaults() {
+        // A present `segments` key is a selection — `[]` and all-malformed
+        // must agree with the string form `"[]"`: nothing, not defaults.
+        let defaults = [Segment::Beam {
+            state: BeamGate::On,
+        }];
+        assert!(segments_from(&json!({"segments": []}), &defaults).is_empty());
+        assert!(segments_from(&json!({"segments": [{"kind": "bogus"}]}), &defaults).is_empty());
+        assert!(segments_from(&json!({"segments": "[]"}), &defaults).is_empty());
+        // An all-malformed string list is the same explicit selection.
+        assert!(
+            segments_from(&json!({"segments": "[{\"kind\": \"bogus\"}]"}), &defaults).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_scrubbed_timeline_without_a_playhead_is_off() {
+        // `{"on":true}` used to fabricate at=0 — a [-1, 0] window that
+        // filters every row of a session starting after t=0.
+        assert_eq!(scrub_limits(&json!({"scrub": {"on": true}}), 60.0), None);
+        assert_eq!(
+            scrub_limits(&json!({"scrub": {"on": true, "at": "soon"}}), 60.0),
+            None
+        );
+        assert_eq!(
+            scrub_limits(&json!({"scrub": {"on": true, "at": 30.0}}), 60.0),
+            Some((29.0, 30.0))
+        );
+    }
 
     fn sample() -> BTreeMap<String, Vec<f32>> {
         let values: Vec<f32> = (0..20).map(|value| value as f32).chain([1000.0]).collect();
@@ -538,6 +643,30 @@ mod tests {
         );
         assert_eq!(finite(&off), vec![0.0]);
         assert!(off["beam_on"][0].abs() < 1e-6);
+    }
+
+    #[test]
+    fn expected_sigma_guides_survive_the_mask() {
+        // The guides are emitted as expected_sigma_{key} per device — an
+        // exact-name exemption misses them and NaNs the plotted band.
+        let mut table = sample();
+        table.insert("expected_sigma_10x10".to_owned(), vec![7.0; 21]);
+        apply_mask(
+            &mut table,
+            &[Segment::Beam {
+                state: BeamGate::Off,
+            }],
+            &["y"],
+        );
+        assert!(table["expected_sigma_10x10"].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_stale_playhead_past_the_end_clamps() {
+        // The control advertises at.clamp(0, end) — the filter must apply the
+        // same bound or a stale beyond-end playhead keeps an empty window.
+        let options = serde_json::json!({"scrub": {"on": true, "at": 50.0}});
+        assert_eq!(scrub_limits(&options, 10.0), Some((9.0, 10.0)));
 
         let mut on = sample();
         apply_mask(
@@ -613,6 +742,20 @@ mod tests {
         assert!(energy["energy"][0].is_nan());
         assert!((energy["energy"][1] - 90.0).abs() < 1e-6);
         assert!(energy["energy"][2].is_nan());
+
+        let mut swapped = BTreeMap::from([("energy".to_owned(), vec![70.0, 90.0, 110.0])]);
+        apply_mask(
+            &mut swapped,
+            &[Segment::Range {
+                column: "energy".to_owned(),
+                lo: 100.0,
+                hi: 80.0,
+            }],
+            &[],
+        );
+        assert!(swapped["energy"][0].is_nan());
+        assert!((swapped["energy"][1] - 90.0).abs() < 1e-6);
+        assert!(swapped["energy"][2].is_nan());
 
         let mut dose = BTreeMap::from([("dose_error".to_owned(), vec![0.2, -1.5, 0.4])]);
         apply_mask(
@@ -819,5 +962,56 @@ mod tests {
 
     fn table_time(index: i32) -> f32 {
         index as f32 * 0.001
+    }
+
+    #[test]
+    fn an_unknown_beam_gate_filters_nothing() {
+        assert!(matches!(beam_gate("nonsense"), BeamGate::Both));
+    }
+
+    #[test]
+    fn one_bad_segment_does_not_drop_the_rest() {
+        let options = serde_json::json!({
+            "segments": r#"[{"kind":"beam","state":"on"},{"kind":"nope"}]"#
+        });
+        let items = listed_segments(&options, &[]);
+        assert!(items.iter().any(|item| matches!(
+            item,
+            Segment::Beam {
+                state: BeamGate::On
+            }
+        )));
+    }
+
+    #[test]
+    fn a_negative_playhead_clamps_to_zero() {
+        let options = serde_json::json!({ "scrub": "{ \"on\": true, \"at\": -5.0 }" });
+        assert_eq!(scrub_limits(&options, 60.0), Some((-1.0, 0.0)));
+    }
+    #[test]
+    fn a_real_json_segments_array_is_accepted() {
+        let options = serde_json::json!({
+            "segments": [{"kind": "beam", "state": "on"}],
+        });
+        let items = listed_segments(&options, &[]);
+        assert!(matches!(items.as_slice(), [Segment::Beam { .. }]));
+    }
+
+    #[test]
+    fn a_real_json_scrub_object_is_accepted() {
+        let options = serde_json::json!({"scrub": {"on": true, "at": 1.5, "end": 2.0}});
+        let value = scrub_value(&options).expect("object scrub");
+        assert_eq!(value["on"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn a_malformed_non_list_segments_key_is_an_explicit_empty_selection() {
+        // `{"segments": 42}` is a present key — defaults are only for an
+        // absent key.
+        let defaults = [Segment::Beam {
+            state: BeamGate::On,
+        }];
+        assert!(segments_from(&json!({"segments": 42}), &defaults).is_empty());
+        assert!(segments_from(&json!({}), &defaults).len() == 1);
     }
 }

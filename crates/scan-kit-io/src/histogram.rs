@@ -39,7 +39,18 @@ pub(crate) fn count_choice(raw: &str) -> Option<usize> {
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("automatic") {
         None
     } else {
-        let parsed = raw.parse::<usize>().unwrap_or(32);
+        // JSON callers send 16.0 for 16 â€” parse as float too instead of
+        // silently snapping to 32.
+        let parsed = raw
+            .parse::<usize>()
+            .ok()
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map(|value| value.round() as usize)
+            })
+            .unwrap_or(32);
         Some(
             BIN_STEPS
                 .into_iter()
@@ -124,8 +135,12 @@ pub(crate) fn histogram_panel(
         } else {
             histogram(column, bins)
         };
-        lo = lo.min(edges.first().copied().unwrap_or(0.0));
-        hi = hi.max(edges.last().copied().unwrap_or(1.0));
+        // A placeholder column is all-zero counts — its edges must not
+        // stretch the axis to the 0..1 default.
+        if !column.is_empty() {
+            lo = lo.min(edges.first().copied().unwrap_or(0.0));
+            hi = hi.max(edges.last().copied().unwrap_or(1.0));
+        }
         let total = counts.iter().sum::<f32>().max(1.0);
         let percent: Vec<f32> = counts.iter().map(|count| count / total * 100.0).collect();
         peak = peak.max(percent.iter().copied().fold(0.0, f32::max));
@@ -164,13 +179,23 @@ pub(crate) fn histogram_panel(
 
 fn uniform_edges(lo: f32, hi: f32, bins: usize) -> Vec<f32> {
     let bins = bins.max(1);
-    let (lo, hi) = if !lo.is_finite() || !hi.is_finite() || (hi - lo).abs() < 1e-12 {
-        (lo - 0.5, (lo - 0.5) + 1.0)
+    // The span subtracts in f64 — a finite range wider than f32::MAX would
+    // otherwise overflow to +inf and NaN the first edge.
+    let span = f64::from(hi) - f64::from(lo);
+    // Relative flat test like scan_kit_core::histogram — an absolute 1e-12
+    // calls a real 1e-13-wide column flat and bins it onto a ±0.5 axis.
+    let scale = f64::from(hi.abs().max(lo.abs())).max(1e-30);
+    let (lo, hi) = if !lo.is_finite() || !hi.is_finite() || span.abs() <= 1e-12 * scale {
+        // A fixed 0.5 pad is unrepresentable above |lo| ~= 2^23 (ulp > 1) —
+        // scale the pad to the magnitude so the edges stay distinct.
+        let pad = (lo.abs() * f32::EPSILON).max(0.5);
+        ((lo - pad).max(-f32::MAX), (lo + pad).min(f32::MAX))
     } else {
         (lo, hi)
     };
+    let span = f64::from(hi) - f64::from(lo);
     (0..=bins)
-        .map(|step| lo + (hi - lo) * step as f32 / bins as f32)
+        .map(|step| (f64::from(lo) + span * step as f64 / bins as f64) as f32)
         .collect()
 }
 
@@ -182,16 +207,16 @@ fn count_bins(edges: &[f32], values: &[f32]) -> Vec<f32> {
     }
     let lo = edges[0];
     let hi = edges[bins];
-    let span = hi - lo;
+    let span = f64::from(hi) - f64::from(lo);
     if !span.is_finite() || span <= 0.0 {
         return counts;
     }
-    let scale = bins as f32 / span;
+    let scale = bins as f64 / span;
     for value in values {
         if !value.is_finite() || *value < lo || *value > hi {
             continue;
         }
-        let mut index = ((*value - lo) * scale) as usize;
+        let mut index = ((f64::from(*value) - f64::from(lo)) * scale) as usize;
         if index >= bins {
             index = bins - 1;
         }
@@ -228,6 +253,15 @@ fn bar_outline(edges: &[f32], counts: &[f32]) -> Series {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_wider_than_f32_still_bins() {
+        let edges = uniform_edges(-2.0e38, 2.0e38, 4);
+        assert!(edges.iter().all(|edge| edge.is_finite()), "{edges:?}");
+        assert!(edges.windows(2).all(|w| w[0] <= w[1]), "{edges:?}");
+        let counts = count_bins(&edges, &[-2.0e38, 0.0, 2.0e38]);
+        assert_eq!(counts.iter().sum::<f32>(), 3.0, "{counts:?}");
+    }
 
     #[test]
     fn outlined_histogram_strokes_each_session_on_shared_edges() {
@@ -278,5 +312,13 @@ mod tests {
         assert_eq!(bin_share("", true), BinShare::Plot);
         assert_eq!(bin_share("", false), BinShare::Own);
         assert_eq!(share_key(BinShare::Page), "page");
+    }
+
+    #[test]
+    fn a_json_float_count_still_snaps_to_the_nearest_step() {
+        // MCP callers send 16.0 for 16 — it must not fall back to 32.
+        assert_eq!(super::count_choice("16.0"), Some(16));
+        assert_eq!(super::count_choice("20.0"), Some(16));
+        assert_eq!(super::count_choice("64"), Some(64));
     }
 }

@@ -211,7 +211,7 @@ pub fn config_form(xml: &str) -> Result<Value, String> {
     let root = parse_xml(xml)?;
     Ok(json!({
         "root": root.name,
-        "nodes": build_element(&root, &[], &root.name, true),
+        "nodes": build_element(None, &root, &[], &root.name, true),
     }))
 }
 
@@ -236,8 +236,8 @@ fn apply_nodes(root: &mut Elem, nodes: &[Value]) -> Result<(), String> {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or("field id is required")?;
-                let value = field.get("value").and_then(Value::as_str).unwrap_or("");
-                write_field(root, id, value)?;
+                let value = field.get("value").map(cell_text).unwrap_or_default();
+                write_field(root, id, &value)?;
             }
         }
         if node.get("kind").and_then(Value::as_str) == Some("table") {
@@ -247,17 +247,44 @@ fn apply_nodes(root: &mut Elem, nodes: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+/// Stringify a form/table value the way `normalize_options` does — a JSON
+/// number or bool writes its text form, null writes empty. Coercing silently
+/// to "" would blank the attribute instead.
+fn cell_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 fn write_field(root: &mut Elem, id: &str, value: &str) -> Result<(), String> {
     let (path, which) = split_id(id)?;
     let elem = root
         .at_mut(&path)
         .ok_or_else(|| format!("missing XML node {id}"))?;
     if let Some(attr) = which.strip_prefix('@') {
+        if !valid_name(attr) {
+            return Err(format!("bad field id {id}"));
+        }
         elem.set_attr(attr, value);
-    } else {
+    } else if which == "#text" {
         elem.text = value.to_owned();
+    } else {
+        // A `#table` id addresses a table node, not a scalar field — writing
+        // element text here would silently corrupt the wrong node.
+        return Err(format!("bad field id {id}"));
     }
     Ok(())
+}
+
+/// XML names admit letters, digits, and `_:.-` — anything else would be
+/// written raw into the attribute position and corrupt the document.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
 }
 
 fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
@@ -290,6 +317,7 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
             value
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|name| valid_name(name))
                 .ok_or_else(|| "table column name is required".to_owned())
         })
         .collect::<Result<_, _>>()?;
@@ -300,6 +328,11 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
     if rows.len() != indices.len() {
         return Err("table row count does not match the XML".into());
     }
+    let row_tag = indices
+        .first()
+        .and_then(|index| parent.children.get(*index))
+        .map(|elem| elem.name.clone())
+        .ok_or_else(|| format!("missing table row in {id}"))?;
     for (index, row) in indices.iter().zip(rows) {
         let cells = row
             .as_array()
@@ -308,9 +341,17 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
             .children
             .get_mut(*index)
             .ok_or_else(|| format!("missing table row {index}"))?;
+        if child.name != row_tag {
+            return Err(format!(
+                "table row {index} is a <{}>, expected <{row_tag}> — refusing to write",
+                child.name
+            ));
+        }
         for (column, cell) in columns.iter().zip(cells) {
-            let text = cell.as_str().unwrap_or("");
-            child.set_attr(column, text);
+            if cell.is_null() {
+                continue;
+            }
+            child.set_attr(column, &cell_text(cell));
         }
     }
     Ok(())
@@ -346,9 +387,15 @@ fn path_id(path: &[usize]) -> String {
         .join(".")
 }
 
-fn build_element(elem: &Elem, path: &[usize], title: &str, is_root: bool) -> Vec<Value> {
+fn build_element(
+    parent: Option<&Elem>,
+    elem: &Elem,
+    path: &[usize],
+    title: &str,
+    is_root: bool,
+) -> Vec<Value> {
     if elem.children.is_empty() {
-        return vec![scalar_node(elem, path, title)];
+        return vec![scalar_node(parent, elem, path, title)];
     }
     let groups = child_groups(elem);
     let sole = sole_group(elem, &groups);
@@ -399,7 +446,7 @@ fn place_sole(
     if should_flatten(child) {
         return add_groups(child, &child_path, &child_groups(child));
     }
-    build_element(child, &child_path, title, false)
+    build_element(Some(elem), child, &child_path, title, false)
 }
 
 fn add_groups(elem: &Elem, path: &[usize], groups: &[(String, Vec<usize>)]) -> Vec<Value> {
@@ -449,6 +496,7 @@ fn add_groups(elem: &Elem, path: &[usize], groups: &[(String, Vec<usize>)]) -> V
         }
         if indexes.len() == 1 && elem.children[indexes[0]].children.is_empty() {
             nodes.push(scalar_node(
+                Some(elem),
                 &elem.children[indexes[0]],
                 &child_path(path, indexes[0]),
                 tag,
@@ -464,7 +512,7 @@ fn add_groups(elem: &Elem, path: &[usize], groups: &[(String, Vec<usize>)]) -> V
             if groups.len() == 1 && should_flatten(child) {
                 nodes.extend(add_groups(child, &child_path, &child_groups(child)));
             } else {
-                nodes.extend(build_element(child, &child_path, &title, false));
+                nodes.extend(build_element(Some(elem), child, &child_path, &title, false));
             }
             index += 1;
             continue;
@@ -473,6 +521,7 @@ fn add_groups(elem: &Elem, path: &[usize], groups: &[(String, Vec<usize>)]) -> V
             let child = &elem.children[*child_index];
             let title = sibling_title(child, tag, offset, indexes.len());
             nodes.extend(build_element(
+                Some(elem),
                 child,
                 &child_path(path, *child_index),
                 &title,
@@ -499,14 +548,14 @@ fn section(title: &str, nodes: &[Value]) -> Value {
     })
 }
 
-fn scalar_node(elem: &Elem, path: &[usize], title: &str) -> Value {
+fn scalar_node(parent: Option<&Elem>, elem: &Elem, path: &[usize], title: &str) -> Value {
     let fields = scalar_field(elem, path, title);
     if fields.len() > 1 || elem.attrs.len() >= INLINE_ATTRS {
         json!({
             "kind": "section",
             "title": humanize_xml_label(&inline_label(elem, &elem.name, 0)),
             "collapsible": false,
-            "dead": child_dead_flag(elem),
+            "dead": child_dead_flag(parent, elem),
             "nodes": [{ "kind": "fields", "fields": fields }],
         })
     } else {
@@ -518,7 +567,13 @@ fn scalar_field(elem: &Elem, path: &[usize], title: &str) -> Vec<Value> {
     if elem.attrs.is_empty() {
         return vec![text_field(elem, path, title)];
     }
-    attribute_list(elem, path)
+    // The text is still a value - emit it like attribute_fields does or a
+    // <zero_offset_mm units="mm">0.5</zero_offset_mm> leaf is invisible.
+    let mut fields = attribute_list(elem, path);
+    if !elem.text.trim().is_empty() {
+        fields.push(text_field(elem, path, "value"));
+    }
+    fields
 }
 
 fn text_field(elem: &Elem, path: &[usize], title: &str) -> Value {
@@ -571,12 +626,17 @@ fn table_node(elem: &Elem, path: &[usize], tag: &str, indexes: &[usize], title: 
             })
         })
         .collect();
-    let rows: Vec<Vec<String>> = indexes
+    let rows: Vec<Vec<Value>> = indexes
         .iter()
         .map(|index| {
             columns
                 .iter()
-                .map(|name| elem.children[*index].attr(name).unwrap_or("").to_owned())
+                .map(|name| match elem.children[*index].attr(name) {
+                    Some(value) => json!(value),
+                    // null = the row lacks the column; write_table must not
+                    // mint an empty attribute onto it.
+                    None => Value::Null,
+                })
                 .collect()
         })
         .collect();
@@ -703,8 +763,8 @@ fn child_path(path: &[usize], index: usize) -> Vec<usize> {
     next
 }
 
-fn child_dead_flag(elem: &Elem) -> bool {
-    child_is_dead(elem, &elem.name)
+fn child_dead_flag(parent: Option<&Elem>, elem: &Elem) -> bool {
+    parent.is_some_and(|parent| child_is_dead(parent, &elem.name))
 }
 
 fn value_kind(raw: &str) -> &'static str {
@@ -729,6 +789,47 @@ fn value_kind(raw: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_form_field_cannot_inject_xml_attribute_names() {
+        // The `@name` suffix lands raw in the emitted document — names
+        // outside the XML charset must be rejected.
+        let xml = "<r><a/></r>";
+        assert!(apply_form(
+            xml,
+            &json!({"nodes":[{"kind":"fields","fields":[
+                {"id": "0@x\" injected=\"y", "value": "1"}
+            ]}]})
+        )
+        .is_err());
+        assert!(apply_form(
+            xml,
+            &json!({"nodes":[{"kind":"fields","fields":[
+                {"id": "0@x", "value": "1"}
+            ]}]})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_table_write_refuses_a_row_index_that_is_not_a_row_element() {
+        // A drifted index would stamp row attributes onto a header element.
+        let xml = "<t><hdr/><row a=\"1\"/><row a=\"2\"/></t>";
+        let node = json!({
+            "id": "#", "indices": [0, 1],
+            "columns": [{"name": "a"}],
+            "rows": [["9"], ["8"]],
+        });
+        let mut root = crate::xml_dom::parse_xml(xml).unwrap();
+        assert!(write_table(&mut root, &node).is_err());
+        let ok = json!({
+            "id": "#", "indices": [1, 2],
+            "columns": [{"name": "a"}],
+            "rows": [["9"], ["8"]],
+        });
+        write_table(&mut root, &ok).unwrap();
+        assert_eq!(root.children[1].attr("a"), Some("9"));
+    }
 
     #[test]
     fn labels_match_the_python_catalog() {
@@ -830,5 +931,24 @@ mod tests {
             None
         }
         walk(form).unwrap()
+    }
+
+    #[test]
+    fn a_table_id_rejected_as_a_scalar_field() {
+        let blank = || Elem {
+            name: String::new(),
+            attrs: Vec::new(),
+            text: String::new(),
+            children: Vec::new(),
+        };
+        let mut root = blank();
+        root.children.push(Elem {
+            name: "table".into(),
+            ..blank()
+        });
+        let err = write_field(&mut root, "0#beam_sigma_conversions", "x").unwrap_err();
+        assert!(err.contains("bad field id"), "{err}");
+        let err = write_field(&mut root, "0#bogus", "x").unwrap_err();
+        assert!(err.contains("bad field id"), "{err}");
     }
 }

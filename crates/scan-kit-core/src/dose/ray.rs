@@ -48,6 +48,7 @@ pub struct RayView {
 
 /// One read of the volume: brick occupancy, the integrate window, and the three
 /// plane integrals. Built when the dose grid is attached, then reused.
+#[derive(Clone, Debug, PartialEq)]
 pub struct VolumeScan {
     pub bricks: Vec<f32>,
     pub brick_shape: [usize; 3],
@@ -56,9 +57,33 @@ pub struct VolumeScan {
     /// Max |dose|. The slice atlas stores a signed window around this.
     pub abs_peak: f32,
     pub peak_at: [usize; 3],
-    /// Sum through z, y, and x, in dose × mm. Axial, coronal, sagittal.
+    /// Sum through z, y, and x, in dose - mm. Axial, coronal, sagittal.
     pub integrals: [Vec<f32>; 3],
     pub integral_peaks: [f32; 3],
+}
+
+impl VolumeScan {
+    /// True when this scan is the occupancy and plane sums of a cube with `shape`.
+    pub fn covers(&self, shape: [usize; 3]) -> bool {
+        let expect = [
+            shape[0].div_ceil(BRICK).max(1),
+            shape[1].div_ceil(BRICK).max(1),
+            shape[2].div_ceil(BRICK).max(1),
+        ];
+        let bricks = expect[0]
+            .saturating_mul(expect[1])
+            .saturating_mul(expect[2]);
+        self.brick_shape == expect
+            && self.bricks.len() == bricks
+            && self
+                .peak_at
+                .iter()
+                .zip(shape.iter())
+                .all(|(&peak, &side)| peak < side)
+            && self.integrals[0].len() == shape[0].saturating_mul(shape[1])
+            && self.integrals[1].len() == shape[0].saturating_mul(shape[2])
+            && self.integrals[2].len() == shape[1].saturating_mul(shape[2])
+    }
 }
 
 /// Max |dose| in each 8³ brick, dilated by one brick. Zeros are safe to leap.
@@ -67,18 +92,265 @@ pub fn brick_grid(volume: &Volume) -> (Vec<f32>, [usize; 3]) {
     (scan.bricks, scan.brick_shape)
 }
 
-/// Brightest axis-aligned line integral, in dose × mm.
+/// Brightest axis-aligned line integral, in dose - mm.
 pub fn line_scale(volume: &Volume) -> f32 {
     scan_volume(volume).line_scale
 }
 
 pub fn scan_volume(volume: &Volume) -> VolumeScan {
-    scan_grid(&volume.values, volume.shape, volume.voxel)
+    scan_axes(&volume.values, volume.shape, volume.spacing)
 }
 
 pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
+    scan_axes(values, shape, [voxel, voxel, voxel])
+}
+
+pub fn scan_spacing(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> VolumeScan {
+    scan_axes(values, shape, spacing)
+}
+
+fn scan_axes(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> VolumeScan {
     let [nx, ny, nz] = shape;
-    let voxel = voxel.max(1e-6);
+    // Every buffer below is a pair or triple product of the pub shape, so a
+    // malformed shape must fail before the vec! allocations, not inside them.
+    let pairs = [nx.checked_mul(ny), nx.checked_mul(nz), ny.checked_mul(nz)];
+    let voxels = pairs[0]
+        .and_then(|plane| plane.checked_mul(nz))
+        .filter(|voxels| {
+            pairs.iter().all(Option::is_some) && *voxels <= values.len() && *voxels > 0
+        });
+    let Some(voxels) = voxels else {
+        return VolumeScan {
+            bricks: Vec::new(),
+            brick_shape: [1, 1, 1],
+            line_scale: 1.0,
+            peak: 0.0,
+            abs_peak: 0.0,
+            peak_at: [0, 0, 0],
+            integrals: [Vec::new(), Vec::new(), Vec::new()],
+            integral_peaks: [0.0; 3],
+        };
+    };
+    let brick_z = nz.div_ceil(BRICK).max(1);
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 32);
+    // A short cube is one pass. Past that, z bands own whole bricks so the
+    // occupancy max needs no merge, and the plane sums add in z order.
+    let bands = if voxels < 250_000 || workers == 1 || brick_z < 2 {
+        1
+    } else {
+        workers.min(brick_z)
+    };
+    if bands == 1 {
+        return scan_axes_serial(values, shape, spacing);
+    }
+    let per = brick_z.div_ceil(bands);
+    let mut ranges = Vec::new();
+    let mut band = 0;
+    while band * per * BRICK < nz {
+        let z0 = band * per * BRICK;
+        let z1 = ((band + 1) * per * BRICK).min(nz);
+        ranges.push((z0, z1));
+        band += 1;
+    }
+    let parts = std::thread::scope(|scope| {
+        let mut joins = Vec::with_capacity(ranges.len());
+        for (z0, z1) in ranges {
+            joins.push(scope.spawn(move || accumulate_z(values, shape, z0, z1)));
+        }
+        joins
+            .into_iter()
+            .map(|join| join.join().expect("scan band"))
+            .collect::<Vec<_>>()
+    });
+    let mut y_sum = vec![0.0f32; nx.saturating_mul(nz)];
+    let mut coronal = vec![0.0f32; nx.saturating_mul(nz)];
+    let mut sagittal = vec![0.0f32; ny.saturating_mul(nz)];
+    let brick_shape = [
+        nx.div_ceil(BRICK).max(1),
+        ny.div_ceil(BRICK).max(1),
+        brick_z,
+    ];
+    let mut raw = vec![0.0f32; brick_shape[0] * brick_shape[1] * brick_shape[2]];
+    let mut axial = vec![0.0f32; nx.saturating_mul(ny)];
+    let mut z_sum = vec![0.0f32; nx.saturating_mul(ny)];
+    let mut x_best = 0.0f32;
+    let mut peak = 0.0f32;
+    let mut abs_peak = 0.0f32;
+    let mut peak_at = [0usize; 3];
+    let plane = brick_shape[0] * brick_shape[1];
+    for part in parts {
+        // peak_at must come from the band that owns the |max| voxel — keying
+        // the adoption on the signed peak strands the cursor at [0,0,0] for
+        // an all-negative difference volume.
+        if part.abs_peak > abs_peak {
+            abs_peak = part.abs_peak;
+            peak_at = part.peak_at;
+        }
+        peak = peak.max(part.peak);
+        x_best = x_best.max(part.x_best);
+        for (slot, value) in axial.iter_mut().zip(&part.axial) {
+            *slot += *value;
+        }
+        for (slot, value) in z_sum.iter_mut().zip(&part.z_sum) {
+            *slot += *value;
+        }
+        for (index, value) in part.y_sum.into_iter().enumerate() {
+            let z = part.z0 + index / nx.max(1);
+            let x = index % nx.max(1);
+            if z < nz {
+                y_sum[x + nx * z] = value;
+            }
+        }
+        for (index, value) in part.coronal.into_iter().enumerate() {
+            let z = part.z0 + index / nx.max(1);
+            let x = index % nx.max(1);
+            if z < nz {
+                coronal[x + nx * z] = value;
+            }
+        }
+        for (index, value) in part.sagittal.into_iter().enumerate() {
+            let z = part.z0 + index / ny.max(1);
+            let y = index % ny.max(1);
+            if z < nz {
+                sagittal[y + ny * z] = value;
+            }
+        }
+        let brick0 = part.z0 / BRICK;
+        for (index, value) in part.bricks.into_iter().enumerate() {
+            let at = brick0 * plane + index;
+            if at < raw.len() {
+                raw[at] = value;
+            }
+        }
+    }
+    finish_scan(
+        spacing,
+        brick_shape,
+        raw,
+        axial,
+        coronal,
+        sagittal,
+        x_best,
+        y_sum,
+        z_sum,
+        peak,
+        abs_peak,
+        peak_at,
+    )
+}
+
+struct ZPart {
+    z0: usize,
+    abs_peak: f32,
+    peak: f32,
+    peak_at: [usize; 3],
+    x_best: f32,
+    axial: Vec<f32>,
+    z_sum: Vec<f32>,
+    y_sum: Vec<f32>,
+    coronal: Vec<f32>,
+    sagittal: Vec<f32>,
+    bricks: Vec<f32>,
+}
+
+fn accumulate_z(values: &[f32], shape: [usize; 3], z0: usize, z1: usize) -> ZPart {
+    let [nx, ny, nz] = shape;
+    let brick_shape = [
+        nx.div_ceil(BRICK).max(1),
+        ny.div_ceil(BRICK).max(1),
+        nz.div_ceil(BRICK).max(1),
+    ];
+    let z_count = z1.saturating_sub(z0);
+    let brick0 = z0 / BRICK;
+    let brick1 = if z_count == 0 {
+        brick0
+    } else {
+        (z1 - 1) / BRICK + 1
+    };
+    let mut y_sum = vec![0.0f32; nx.saturating_mul(z_count)];
+    let mut coronal = vec![0.0f32; nx.saturating_mul(z_count)];
+    let mut sagittal = vec![0.0f32; ny.saturating_mul(z_count)];
+    let mut axial = vec![0.0f32; nx.saturating_mul(ny)];
+    let mut z_sum = vec![0.0f32; nx.saturating_mul(ny)];
+    let mut bricks = vec![0.0f32; brick_shape[0] * brick_shape[1] * brick1.saturating_sub(brick0)];
+    let mut x_best = 0.0f32;
+    let mut peak = 0.0f32;
+    let mut abs_peak = 0.0f32;
+    let mut peak_at = [0usize; 3];
+    if nx > 0 && ny > 0 && z0 < z1 && values.len() >= nx.saturating_mul(ny).saturating_mul(nz) {
+        for z in z0..z1 {
+            for y in 0..ny {
+                let base = nx * (y + ny * z);
+                let mut along_x = 0.0f32;
+                let mut signed_x = 0.0f32;
+                for x in 0..nx {
+                    let value = values[base + x];
+                    let mag = value.abs();
+                    // The cursor belongs at the largest deviation — on an
+                    // all-negative difference a positive-only argmax would
+                    // leave it on the corner voxel.
+                    if mag > abs_peak {
+                        abs_peak = mag;
+                        peak_at = [x, y, z];
+                    }
+                    along_x += mag;
+                    signed_x += value;
+                    y_sum[x + nx * (z - z0)] += mag;
+                    z_sum[x + nx * y] += mag;
+                    axial[x + nx * y] += value;
+                    coronal[x + nx * (z - z0)] += value;
+                    if mag > 0.0 {
+                        let brick = (x / BRICK)
+                            + brick_shape[0]
+                                * ((y / BRICK) + brick_shape[1] * (z / BRICK - brick0));
+                        bricks[brick] = bricks[brick].max(mag);
+                    }
+                    if value > peak {
+                        peak = value;
+                    }
+                }
+                x_best = x_best.max(along_x);
+                sagittal[y + ny * (z - z0)] = signed_x;
+            }
+        }
+    }
+    ZPart {
+        z0,
+        abs_peak,
+        peak,
+        peak_at,
+        x_best,
+        axial,
+        z_sum,
+        y_sum,
+        coronal,
+        sagittal,
+        bricks,
+    }
+}
+
+fn scan_axes_serial(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> VolumeScan {
+    let [nx, ny, nz] = shape;
+    // Same bound as the parallel path - no buffer may exceed `values`.
+    if nx
+        .checked_mul(ny)
+        .and_then(|plane| plane.checked_mul(nz))
+        .is_none_or(|voxels| voxels > values.len() || voxels == 0)
+    {
+        return VolumeScan {
+            bricks: Vec::new(),
+            brick_shape: [1, 1, 1],
+            line_scale: 1.0,
+            peak: 0.0,
+            abs_peak: 0.0,
+            peak_at: [0, 0, 0],
+            integrals: [Vec::new(), Vec::new(), Vec::new()],
+            integral_peaks: [0.0; 3],
+        };
+    }
     let brick_shape = [
         nx.div_ceil(BRICK).max(1),
         ny.div_ceil(BRICK).max(1),
@@ -94,7 +366,7 @@ pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
     let mut peak = 0.0f32;
     let mut abs_peak = 0.0f32;
     let mut peak_at = [0usize; 3];
-    if nx > 0 && ny > 0 && nz > 0 && values.len() >= nx * ny * nz {
+    if nx > 0 && ny > 0 && nz > 0 && values.len() >= nx.saturating_mul(ny).saturating_mul(nz) {
         for z in 0..nz {
             for y in 0..ny {
                 let base = nx * (y + ny * z);
@@ -103,7 +375,13 @@ pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
                 for x in 0..nx {
                     let value = values[base + x];
                     let mag = value.abs();
-                    abs_peak = abs_peak.max(mag);
+                    // The cursor belongs at the largest deviation — on an
+                    // all-negative difference a positive-only argmax would
+                    // leave it on the corner voxel.
+                    if mag > abs_peak {
+                        abs_peak = mag;
+                        peak_at = [x, y, z];
+                    }
                     along_x += mag;
                     signed_x += value;
                     y_sum[x + nx * z] += mag;
@@ -117,7 +395,6 @@ pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
                     }
                     if value > peak {
                         peak = value;
-                        peak_at = [x, y, z];
                     }
                 }
                 x_best = x_best.max(along_x);
@@ -125,10 +402,48 @@ pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
             }
         }
     }
+    finish_scan(
+        spacing,
+        brick_shape,
+        raw,
+        axial,
+        coronal,
+        sagittal,
+        x_best,
+        y_sum,
+        z_sum,
+        peak,
+        abs_peak,
+        peak_at,
+    )
+}
+
+fn finish_scan(
+    spacing: [f32; 3],
+    brick_shape: [usize; 3],
+    raw: Vec<f32>,
+    mut axial: Vec<f32>,
+    mut coronal: Vec<f32>,
+    mut sagittal: Vec<f32>,
+    x_best: f32,
+    y_sum: Vec<f32>,
+    z_sum: Vec<f32>,
+    peak: f32,
+    abs_peak: f32,
+    peak_at: [usize; 3],
+) -> VolumeScan {
+    let spacing = spacing.map(|mm| mm.max(1e-6));
     let y_best = y_sum.into_iter().fold(0.0f32, f32::max);
     let z_best = z_sum.into_iter().fold(0.0f32, f32::max);
-    for sample in axial.iter_mut().chain(&mut coronal).chain(&mut sagittal) {
-        *sample *= voxel;
+    // Axial sums through Z, coronal through Y, sagittal through X.
+    for sample in &mut axial {
+        *sample *= spacing[2];
+    }
+    for sample in &mut coronal {
+        *sample *= spacing[1];
+    }
+    for sample in &mut sagittal {
+        *sample *= spacing[0];
     }
     let integral_peaks = [
         axial.iter().copied().fold(0.0f32, f32::max).max(1e-6),
@@ -138,7 +453,10 @@ pub fn scan_grid(values: &[f32], shape: [usize; 3], voxel: f32) -> VolumeScan {
     VolumeScan {
         bricks: dilate_bricks(&raw, brick_shape),
         brick_shape,
-        line_scale: (x_best.max(y_best).max(z_best) * voxel).max(1e-6),
+        line_scale: (x_best * spacing[0])
+            .max(y_best * spacing[1])
+            .max(z_best * spacing[2])
+            .max(1e-6),
         peak: peak.max(0.0),
         abs_peak,
         peak_at,
@@ -156,9 +474,11 @@ fn dilate_bricks(raw: &[f32], shape: [usize; 3]) -> Vec<f32> {
                 for dz in -1..=1 {
                     for dy in -1..=1 {
                         for dx in -1..=1 {
-                            let xx = x as i32 + dx;
-                            let yy = y as i32 + dy;
-                            let zz = z as i32 + dz;
+                            // `as i32` saturates on absurd coords — the add
+                            // must not overflow in a debug build.
+                            let xx = (x as i32).saturating_add(dx);
+                            let yy = (y as i32).saturating_add(dy);
+                            let zz = (z as i32).saturating_add(dz);
                             if xx < 0
                                 || yy < 0
                                 || zz < 0
@@ -206,7 +526,10 @@ pub fn raymarch(
     let rows = rows.max(1);
     let scan = scan_volume(volume);
     let view = plain_view(volume, azimuth, elevation, mode, filter, scan.line_scale);
-    let mut image = vec![0.0; cols * rows];
+    let mut image = vec![0.0; cols.checked_mul(rows).unwrap_or(0)];
+    if image.len() < cols.saturating_mul(rows) {
+        return image;
+    }
     for row in 0..rows {
         for col in 0..cols {
             let u = (col as f32 + 0.5) / cols as f32;
@@ -231,7 +554,11 @@ pub fn ray_value(
     march(volume, &scan.bricks, scan.brick_shape, view, [u, v]).0
 }
 
-/// Brightest |line integral| on this view, in dose × mm.
+/// Brightest |line integral| on this view, in dose - mm.
+///
+/// `peak_at` is the voxel `scan_volume` already found. The 16 - 16 probe can miss
+/// that ray, and walking the lattice again to find it costs more than the probe
+/// on a sparse beam.
 ///
 /// Python's auto window puts that ray at the top of the colormap and zero at
 /// the bottom. The axis integral is a different direction, so a side view of a
@@ -248,6 +575,7 @@ pub fn view_ray_scale(
     fov: f32,
     center: [f32; 3],
     gantry: f32,
+    peak_at: [usize; 3],
 ) -> f32 {
     let view = RayView {
         azimuth,
@@ -279,13 +607,12 @@ pub fn view_ray_scale(
         }
     }
     let [nx, ny, nz] = volume.shape;
-    if nx > 0 && ny > 0 && nz > 0 {
-        let (ix, iy, iz) = volume.peak_index();
-        let voxel = volume.voxel.max(1e-6);
+    let [ix, iy, iz] = peak_at;
+    if ix < nx && iy < ny && iz < nz {
         let point = [
-            volume.origin[0] + (ix as f32 + 0.5) * voxel,
-            volume.origin[1] + (iy as f32 + 0.5) * voxel,
-            volume.origin[2] + (iz as f32 + 0.5) * voxel,
+            volume.mm_of(0, ix),
+            volume.mm_of(1, iy),
+            volume.mm_of(2, iz),
         ];
         if let Some(uv) = film_uv(volume, view, point) {
             consider(uv);
@@ -366,14 +693,15 @@ fn march(
     let Some((eye, dir, t0, t1)) = cast(volume, view, uv) else {
         return (0.0, [0.0; 4]);
     };
-    let voxel = volume.voxel.max(1e-6);
+    let spacing = [volume.axis(0), volume.axis(1), volume.axis(2)];
+    let step = spacing[0].min(spacing[1]).min(spacing[2]);
     let dist = t1 - t0;
     if dist < 1e-3 {
         return (0.0, [0.0; 4]);
     }
-    let nstep = ((dist / voxel).ceil() as usize).clamp(1, MAX_STEPS);
+    let nstep = ((dist / step).ceil() as usize).clamp(1, MAX_STEPS);
     let entry = add(eye, scale(dir, t0));
-    let step_v = scale(dir, voxel);
+    let step_v = scale(dir, step);
     let typical = view.hi.abs().max(view.lo.abs()).max(1e-6);
     let mut integ = 0.0f32;
     let mut peak = 0.0f32;
@@ -394,20 +722,20 @@ fn march(
             dir
         };
         let cell = [
-            (q[0] - volume.origin[0]) / voxel,
-            (q[1] - volume.origin[1]) / voxel,
-            (q[2] - volume.origin[2]) / voxel,
+            (q[0] - volume.origin[0]) / spacing[0],
+            (q[1] - volume.origin[1]) / spacing[1],
+            (q[2] - volume.origin[2]) / spacing[2],
         ];
         let occupancy = brick_at(bricks, brick_shape, cell);
-        if occupancy <= 0.0 || (view.mode == 1 && occupancy <= peak) {
-            i += steps_to_leave(cell, step_dir, voxel).max(1);
+        if occupancy <= 0.0 || (view.mode == 1 && view.filter != 2 && occupancy <= peak) {
+            i += steps_to_leave(cell, step_dir, spacing, step).max(1);
             continue;
         }
         let dose = sample_mm(volume, q, view.filter);
         match view.mode {
             1 => peak = peak.max(dose),
             2 => {
-                let (rgb, alpha) = fog(view, dose, voxel, typical);
+                let (rgb, alpha) = fog(view, dose, step, typical);
                 for channel in 0..3 {
                     col[channel] += trans * rgb[channel] * alpha;
                 }
@@ -416,7 +744,7 @@ fn march(
                     break;
                 }
             }
-            _ => integ += dose * voxel,
+            _ => integ += dose * step,
         }
         i += 1;
     }
@@ -642,12 +970,7 @@ fn film_uv(volume: &Volume, view: RayView, point: [f32; 3]) -> Option<[f32; 2]> 
 
 /// Vispy turntable, +z up. Azimuth 0 and elevation 0 look along +y.
 fn lattice_extent(volume: &Volume) -> [f32; 3] {
-    let voxel = volume.voxel.max(1e-6);
-    [
-        volume.shape[0] as f32 * voxel,
-        volume.shape[1] as f32 * voxel,
-        volume.shape[2] as f32 * voxel,
-    ]
+    volume.extent()
 }
 
 fn lattice_center(volume: &Volume) -> [f32; 3] {
@@ -792,10 +1115,10 @@ fn brick_at(bricks: &[f32], shape: [usize; 3], cell: [f32; 3]) -> f32 {
         .unwrap_or(0.0)
 }
 
-fn steps_to_leave(cell: [f32; 3], dir: [f32; 3], voxel: f32) -> usize {
+fn steps_to_leave(cell: [f32; 3], dir: [f32; 3], spacing: [f32; 3], step: f32) -> usize {
     let mut delta = f32::MAX;
     for axis in 0..3 {
-        let dir_i = dir[axis] / voxel;
+        let dir_i = dir[axis] / spacing[axis];
         if dir_i.abs() < 1e-8 {
             continue;
         }
@@ -805,16 +1128,20 @@ fn steps_to_leave(cell: [f32; 3], dir: [f32; 3], voxel: f32) -> usize {
         } else {
             brick
         };
-        let step = (bound - cell[axis]) / dir_i;
-        if step > 1e-4 {
-            delta = delta.min(step);
-        }
+        let along = (bound - cell[axis]) / dir_i;
+        // along >= 0 inside a brick — the nearest face IS the constraint.
+        // Skipping a ~0 distance let the march jump the very face it was
+        // about to cross, landing in bricks the dilation never covered.
+        delta = delta.min(along);
     }
-    let steps = (delta / voxel).ceil();
+    let steps = (delta / step).ceil();
+    // delta stays f32::MAX only when every axis direction is negligible —
+    // finite, but saturates `as usize` to usize::MAX and wraps the caller's
+    // `i +=`. Leaving a brick never needs more than the march cap.
     if !steps.is_finite() {
         return 1;
     }
-    (steps as usize).max(1)
+    (steps as usize).clamp(1, MAX_STEPS)
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -834,17 +1161,21 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 pub fn sample_mm(volume: &Volume, mm: [f32; 3], filter: u8) -> f32 {
-    let voxel = volume.voxel.max(1e-6);
     sample_index(
         volume,
-        (mm[0] - volume.origin[0]) / voxel - 0.5,
-        (mm[1] - volume.origin[1]) / voxel - 0.5,
-        (mm[2] - volume.origin[2]) / voxel - 0.5,
+        (mm[0] - volume.origin[0]) / volume.axis(0) - 0.5,
+        (mm[1] - volume.origin[1]) / volume.axis(1) - 0.5,
+        (mm[2] - volume.origin[2]) / volume.axis(2) - 0.5,
         filter,
     )
 }
 
 pub fn sample_index(volume: &Volume, x: f32, y: f32, z: f32, filter: u8) -> f32 {
+    // NaN folds to index 0 through `as i32` in every filter branch — a
+    // non-finite coordinate is a miss, not corner-voxel data.
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return 0.0;
+    }
     match filter {
         2 => cubic(volume, x, y, z),
         1 => linear(volume, x, y, z),
@@ -896,9 +1227,9 @@ fn linear(volume: &Volume, x: f32, y: f32, z: f32) -> f32 {
                     * (if dz == 0 { 1.0 - tz } else { tz });
                 acc += w * at(
                     volume,
-                    (x0 as i32 + dx) as usize,
-                    (y0 as i32 + dy) as usize,
-                    (z0 as i32 + dz) as usize,
+                    (x0 as i32).saturating_add(dx) as usize,
+                    (y0 as i32).saturating_add(dy) as usize,
+                    (z0 as i32).saturating_add(dz) as usize,
                 );
             }
         }
@@ -919,9 +1250,9 @@ fn cubic(volume: &Volume, x: f32, y: f32, z: f32) -> f32 {
                     * catmull(z - (z0 + dz) as f32);
                 acc += w * at(
                     volume,
-                    (x0 + dx) as usize,
-                    (y0 + dy) as usize,
-                    (z0 + dz) as usize,
+                    x0.saturating_add(dx) as usize,
+                    y0.saturating_add(dy) as usize,
+                    z0.saturating_add(dz) as usize,
                 );
             }
         }
@@ -942,6 +1273,16 @@ fn catmull(d: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    // A difference volume can be all-negative — the cursor must sit on the
+    // largest |value|, not the corner voxel a positive-only argmax leaves.
+    #[test]
+    fn an_all_negative_scan_points_at_the_largest_deviation() {
+        let mut values = vec![-1.0f32; 8];
+        values[5] = -9.0;
+        let scan = scan_spacing(&values, [2, 2, 2], [1.0; 3]);
+        assert_eq!(scan.peak_at, [1, 0, 1]);
+    }
+
     use super::*;
 
     fn peaked() -> Volume {
@@ -950,7 +1291,7 @@ mod tests {
         Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [3, 3, 3],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values,
         }
     }
@@ -990,7 +1331,20 @@ mod tests {
         assert!(integrate > 0.0);
         assert!(maximum <= 4.0 + 1e-3);
         assert!(transparent > 0.0);
-        assert!(integrate != maximum || transparent != maximum);
+        // The axis chord runs length-1 through the hot voxel, so integrate
+        // coincides with maximum on this fixture — pin the fog composite
+        // strictly below the peak it attenuates.
+        assert!(transparent < maximum, "fog {transparent} vs max {maximum}");
+        // A flat cube gives the modes room to disagree: the axis chord sums
+        // three voxels while the maximum reads one.
+        let mut flat = peaked();
+        flat.values.fill(1.0);
+        let integrate = ray_value(&flat, 0.4, 0.3, 0, 0, 0.5, 0.5);
+        let maximum = ray_value(&flat, 0.4, 0.3, 1, 0, 0.5, 0.5);
+        assert!(
+            integrate > maximum,
+            "integrate {integrate} vs max {maximum}"
+        );
     }
 
     #[test]
@@ -1016,7 +1370,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [64, 64, 64],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values,
         };
         let (bricks, shape) = brick_grid(&volume);
@@ -1040,7 +1394,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [8, 8, 8],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0; 512],
         };
         let shown = ray_value(
@@ -1060,7 +1414,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [4, 4, 4],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![3.0; 64],
         };
         let shown = ray_value(
@@ -1088,7 +1442,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [4, 3, 2],
-            voxel: 2.0,
+            spacing: [2.0; 3],
             values,
         };
         let scan = scan_volume(&volume);
@@ -1101,13 +1455,13 @@ mod tests {
         let (_, dose) = volume.depth_integral(1);
         let ny = volume.shape[1];
         for (index, z) in (0..volume.shape[2]).rev().enumerate() {
-            let cached = scan.integrals[2][1 + ny * z] * volume.voxel;
+            let cached = scan.integrals[2][1 + ny * z] * volume.spacing[1];
             assert!((dose[index] - cached).abs() < 1e-3);
         }
         let z = 1usize;
         let (_, lateral) = volume.lateral_integral(0, z);
         for (x, value) in lateral.iter().enumerate() {
-            let cached = scan.integrals[1][x + volume.shape[0] * z] * volume.voxel;
+            let cached = scan.integrals[1][x + volume.shape[0] * z] * volume.spacing[2];
             assert!((value - cached).abs() < 1e-3);
         }
     }
@@ -1117,7 +1471,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [2, 1, 1],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![0.0, 4.0],
         };
         let mid = sample_index(&volume, 0.5, 0.0, 0.0, 1);
@@ -1129,7 +1483,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [2, 1, 1],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0, 4.0],
         };
         // cell 0.2 is inside voxel 0. cell -0.1 is outside.
@@ -1144,7 +1498,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [n, n, n],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0; n * n * n],
         };
         let scan = scan_volume(&volume);
@@ -1177,7 +1531,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [n, n, n],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values,
         };
         let scan = scan_volume(&volume);
@@ -1195,7 +1549,25 @@ mod tests {
             FOV_Y,
             [0.0; 3],
             0.0,
+            scan.peak_at,
         );
+        let (px, py, pz) = volume.peak_index();
+        assert_eq!(scan.peak_at, [px, py, pz]);
+        let corner = view_ray_scale(
+            &volume,
+            &scan.bricks,
+            scan.brick_shape,
+            azimuth,
+            elevation,
+            1.0,
+            1.0,
+            1,
+            FOV_Y,
+            [0.0; 3],
+            0.0,
+            [0, 0, 0],
+        );
+        assert!(scale > corner, "peak ray {scale} corner ray {corner}");
         // Home looks mostly across the beam, so the view ray is shorter than the depth sum.
         assert!(
             scale < scan.line_scale * 0.9,
@@ -1242,7 +1614,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [n, n, n],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values,
         };
         let scan = scan_volume(&volume);
@@ -1259,6 +1631,7 @@ mod tests {
             FOV_Y,
             [0.0; 3],
             0.0,
+            scan.peak_at,
         );
         let ms = start.elapsed().as_secs_f32() * 1000.0;
         assert!(scale > 1.0, "{scale}");
@@ -1279,12 +1652,159 @@ mod tests {
         let volume = Volume {
             origin: [0.0, 0.0, -10.0],
             shape: [2, 2, 10],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![0.0; 40],
         };
         let (bmin, bmax) = view_box(&volume, 90.0);
         let extent = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
         assert!((extent[1] - 10.0).abs() < 1e-4, "{extent:?}");
         assert!((extent[2] - 2.0).abs() < 1e-4, "{extent:?}");
+    }
+
+    #[test]
+    fn a_thick_slice_keeps_its_depth() {
+        let mut values = vec![0.0; 8];
+        values[4] = 1.0;
+        let volume = Volume {
+            origin: [0.0, 10.0, 20.0],
+            shape: [2, 2, 2],
+            spacing: [1.0, 1.0, 2.5],
+            values,
+        };
+        assert!((volume.mm_of(0, 1) - 1.5).abs() < 1e-4);
+        assert!((volume.mm_of(2, 1) - 23.75).abs() < 1e-4);
+        assert_eq!(volume.index_of(2, 23.75), 1);
+        let (depth, dose) = volume.depth_profile(0, 0);
+        assert!((depth[0] - 1.25).abs() < 1e-4, "{depth:?}");
+        assert!((dose[0] - 1.0).abs() < 1e-6);
+        let (axial, _, _) = volume.integrated_slice(0);
+        assert!((axial[0] - 2.5).abs() < 1e-4, "{axial:?}");
+        let at = sample_mm(&volume, [0.5, 10.5, 23.75], 0);
+        assert!((at - 1.0).abs() < 1e-4, "{at}");
+        assert!((volume.extent()[2] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_large_lattice_matches_one_thread() {
+        let (nx, ny, nz) = (48usize, 40usize, 160usize);
+        let mut values = vec![0.0f32; nx * ny * nz];
+        for z in 0..nz {
+            values[7 + nx * (9 + ny * z)] = 0.1 + 0.01 * (z as f32);
+            if z % 8 == 3 {
+                values[20 + nx * (15 + ny * z)] = -0.4;
+            }
+        }
+        values[4 + nx * (6 + ny * 2)] = 1.25;
+        values[30 + nx * (22 + ny * 150)] = 6.5;
+        let volume = Volume {
+            origin: [0.0; 3],
+            shape: [nx, ny, nz],
+            spacing: [1.0, 1.5, 2.0],
+            values,
+        };
+        let serial = scan_axes_serial(&volume.values, volume.shape, volume.spacing);
+        let scan = scan_volume(&volume);
+        assert!(scan.covers(volume.shape));
+        assert_eq!(scan.peak_at, serial.peak_at);
+        assert_eq!(scan.peak.to_bits(), serial.peak.to_bits());
+        assert_eq!(scan.abs_peak.to_bits(), serial.abs_peak.to_bits());
+        assert_eq!(scan.bricks, serial.bricks);
+        assert_eq!(scan.brick_shape, serial.brick_shape);
+        for plane in 0..3 {
+            for (got, want) in scan.integrals[plane].iter().zip(&serial.integrals[plane]) {
+                let tol = 1.0e-4 * want.abs().max(1.0e-4);
+                assert!((got - want).abs() <= tol, "plane {plane} {got} vs {want}");
+            }
+        }
+        let scale = serial.line_scale.max(1.0e-4);
+        assert!((scan.line_scale - serial.line_scale).abs() <= 1.0e-4 * scale);
+    }
+    #[test]
+    fn a_large_all_negative_scan_tracks_the_largest_deviation() {
+        // Difference volumes can be all-negative — the parallel merge must
+        // adopt peak_at from the band owning the |max| voxel, not the band
+        // with the largest signed peak (every signed peak stays 0.0 here).
+        let (nx, ny, nz) = (48usize, 40usize, 160usize);
+        let mut values = vec![-1.0f32; nx * ny * nz];
+        let at = [10usize, 20, 140];
+        values[at[0] + nx * (at[1] + ny * at[2])] = -9.0;
+        let volume = Volume {
+            origin: [0.0; 3],
+            shape: [nx, ny, nz],
+            spacing: [1.0; 3],
+            values,
+        };
+        let serial = scan_axes_serial(&volume.values, volume.shape, volume.spacing);
+        let scan = scan_volume(&volume);
+        assert_eq!(serial.peak_at, at);
+        assert_eq!(scan.peak_at, at);
+    }
+
+    #[test]
+    fn steps_to_leave_stays_bounded_at_a_brick_edge() {
+        // About to cross the x face in 6e-5 mm — that face is the binding
+        // constraint, so the march moves one step, not a full cap's worth
+        // through bricks the dilation never covered.
+        let steps = steps_to_leave([8.0 - 6e-5, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0; 3], 1.0);
+        assert_eq!(steps, 1, "{steps}");
+        // Exactly on a low face moving negative: along = 0 must still move
+        // one step (0 would stall the march).
+        let steps = steps_to_leave([8.0, 4.0, 4.0], [-1.0, 0.0, 0.0], [1.0; 3], 1.0);
+        assert_eq!(steps, 1, "{steps}");
+        // Well inside the brick the full distance to the face applies.
+        let steps = steps_to_leave([10.0, 4.0, 4.0], [1.0, 0.0, 0.0], [1.0; 3], 1.0);
+        assert_eq!(steps, 6, "{steps}");
+    }
+
+    #[test]
+    fn a_nan_sample_is_a_miss_not_the_corner_voxel() {
+        // NaN as i32 is 0 — without the check a NaN coordinate reads the
+        // real value at (0,0,0).
+        let volume = peaked();
+        assert_eq!(sample_index(&volume, f32::NAN, 0.0, 0.0, 0), 0.0);
+        assert_eq!(sample_index(&volume, 0.0, f32::NAN, 0.0, 0), 0.0);
+        assert_eq!(sample_index(&volume, 0.0, 0.0, f32::NAN, 0), 0.0);
+    }
+
+    #[test]
+    fn an_out_of_bounds_peak_does_not_cover() {
+        let shape = [4usize, 4, 4];
+        let mut scan = scan_grid(&vec![1.0; 64], shape, 1.0);
+        assert!(scan.covers(shape));
+        scan.peak_at = [usize::MAX, 0, 0];
+        assert!(!scan.covers(shape));
+    }
+
+    #[test]
+    fn a_huge_declared_shape_returns_an_empty_scan() {
+        // The pub shape can promise more cells than usize can index — every
+        // buffer is a pair or triple product that must fail before vec![].
+        let scan = scan_grid(&[0.0f32; 1], [usize::MAX, 2, 1], 1.0);
+        assert!(scan.bricks.is_empty());
+        assert!(scan.integrals.iter().all(|plane| plane.is_empty()));
+        assert!(scan_grid(&[0.0f32; 1], [usize::MAX, usize::MAX, 0], 1.0)
+            .bricks
+            .is_empty());
+    }
+
+    #[test]
+    fn a_huge_raymarch_size_returns_empty() {
+        let volume = Volume {
+            origin: [0.0; 3],
+            spacing: [1.0; 3],
+            shape: [2, 2, 2],
+            values: vec![1.0f32; 8],
+        };
+        assert!(raymarch(&volume, 0.0, 0.0, 0, 0, usize::MAX, 2).is_empty());
+    }
+
+    #[test]
+    fn a_huge_shape_product_returns_an_empty_scan() {
+        // [1, 1, usize::MAX] overflows nothing yet cannot be allocated -
+        // the shape must be rejected before the vec! buffers.
+        let scan = scan_grid(&[1.0f32; 4], [1, 1, usize::MAX], 1.0);
+        assert!(scan.bricks.is_empty());
+        let serial = scan_axes_serial(&[1.0f32; 4], [1, 1, usize::MAX], [1.0; 3]);
+        assert!(serial.bricks.is_empty());
     }
 }

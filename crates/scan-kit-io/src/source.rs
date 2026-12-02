@@ -1133,7 +1133,11 @@ fn without_unit(label: &str) -> &str {
 }
 
 fn channel_key(name: &str) -> bool {
-    !matches!(name, "energy" | "beam_on" | "beam_on_time" | "spot_time")
+    let name = normalize_column_name(name);
+    !matches!(
+        name.as_str(),
+        "energy" | "beam_on" | "beam_on_time" | "spot_time"
+    )
 }
 
 fn channel_geometry(id: &str) -> bool {
@@ -1142,14 +1146,19 @@ fn channel_geometry(id: &str) -> bool {
 
 fn length_mm(lower: &str) -> bool {
     matches!(lower, "ic1_x" | "ic1_y" | "ic2_x" | "ic2_y")
-        || lower.contains("sig")
-        || lower.contains("err")
-        || lower.contains("pos")
-        || lower.contains("diff")
+        || lower
+            .split('_')
+            .any(|part| matches!(part, "sig" | "err" | "pos" | "diff"))
 }
 
 fn command_volt(lower: &str) -> bool {
-    lower.contains("amp") || matches!(lower, "c_x" | "c_y" | "r_xv" | "r_yv")
+    // "sample_rate" contains "amp" — the amplifier name has to be a whole
+    // token, not a substring.
+    lower.contains("amplifier")
+        || lower == "amp"
+        || lower.contains("amp_")
+        || lower.ends_with("_amp")
+        || matches!(lower, "c_x" | "c_y" | "r_xv" | "r_yv")
 }
 
 fn channel_unit(id: &str) -> Option<&'static str> {
@@ -1608,5 +1617,14 @@ mod tests {
         assert_eq!(control.options[0].label, "Energy");
         assert_eq!(control.group, "");
         assert_eq!(control.kind, "");
+    }
+
+    #[test]
+    fn a_data_channel_id_matches_case_insensitively() {
+        // `prepare` normalizes column names — the channel menu must too, or
+        // "Energy" is offered as a selectable data channel.
+        assert!(!channel_key("Energy"));
+        assert!(!channel_key("Beam_On"));
+        assert!(channel_key("ic1_total_dose"));
     }
 }

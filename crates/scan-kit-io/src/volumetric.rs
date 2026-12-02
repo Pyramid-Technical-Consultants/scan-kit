@@ -108,6 +108,10 @@ struct Cloud {
     /// The other chamber. Empty for the combined ray, and when only one chamber has spots.
     companion: Vec<Pencil>,
     plan: Vec<Pencil>,
+    /// The chamber positions fell back to the plan's commanded spots — the
+    /// cube is drawn, but gamma/difference against the plan would compare
+    /// the plan to itself and must stay "not evaluated".
+    commanded: bool,
 }
 
 pub fn volumetric(
@@ -125,14 +129,12 @@ pub fn volumetric(
         || session_ids
             .iter()
             .any(|id| crate::tables::grain_present(root, id, false));
-    let allow_slice = session_ids.is_empty()
-        || session_ids
-            .iter()
-            .any(|id| crate::tables::grain_present(root, id, true));
+    // Timeslice rows carry no spot geometry (no ic*_x/y, plan_x/y, or dose) —
+    // a timeslice selection can only ever build zero pencils, so don't offer it.
     let picked = crate::source::select(
         crate::source::Shape::Source,
         allow_spot,
-        allow_slice,
+        false,
         &[],
         options,
     );
@@ -145,6 +147,13 @@ pub fn volumetric(
         _ => Quantity::Dose,
     };
     let model = pick(options, "model", "analytic", MODEL);
+    // The MC engine scores physical dose — under model=mc a MU/protons
+    // quantity would label Gy values with the wrong unit.
+    let quantity = if model == "mc" {
+        Quantity::Dose
+    } else {
+        quantity
+    };
     let histories = pick(options, "histories", "10000000", HISTORIES)
         .parse::<u32>()
         .unwrap_or(10_000_000);
@@ -222,10 +231,13 @@ pub fn volumetric(
             )
         })
         .collect();
-    let k_mu = session_ids
-        .first()
+    // K_MU is per session — a recalibrated machine or different units means
+    // each cloud needs its own MU->protons factor, not the first session's.
+    let k_mus: Vec<f32> = session_ids
+        .iter()
         .map(|session| read_kmu(root, session))
-        .unwrap_or(FALLBACK_KMU);
+        .collect();
+    let k_mu = k_mus.first().copied().unwrap_or(FALLBACK_KMU);
 
     let plots = crate::workspace::plots_from(
         [
@@ -317,10 +329,13 @@ pub fn volumetric(
     // from the chosen model, so gamma and the overlays never compare two dose
     // engines. The runner sees one job per fill, in that order. Other sessions
     // stay analytic on every cube.
-    let focus = session_at(options, session_ids);
+    // An unmatched session option leaves no focus — the MC run must not
+    // silently land on session 0 (scenes are infallible; no Err channel).
+    let focus = session_at(options, session_ids).unwrap_or(usize::MAX);
     for (index, cloud) in clouds.iter().enumerate() {
         let runner = if index == focus { mc } else { None };
-        let (volume, ran) = fill(
+        let k_mu = k_mus.get(index).copied().unwrap_or(k_mu);
+        let (mut volume, mut ran) = fill(
             mat,
             &cloud.pencils,
             quantity,
@@ -336,17 +351,18 @@ pub fn volumetric(
             grid,
             planes,
         );
-        mc_note = mc_note.or(ran);
-        measured.push(volume);
-        if cloud.companion.is_empty() {
-            companions.push(Volume {
-                origin: [0.0; 3],
-                shape: [0, 0, 0],
-                voxel: 1.0,
-                values: Vec::new(),
-            });
+        let (mut companion, ran_c) = if cloud.companion.is_empty() {
+            (
+                Volume {
+                    origin: [0.0; 3],
+                    shape: [0, 0, 0],
+                    spacing: [1.0; 3],
+                    values: Vec::new(),
+                },
+                None,
+            )
         } else {
-            let (volume, _) = fill(
+            fill(
                 mat,
                 &cloud.companion,
                 quantity,
@@ -361,10 +377,9 @@ pub fn volumetric(
                 runner,
                 grid,
                 planes,
-            );
-            companions.push(volume);
-        }
-        let (volume, _) = fill(
+            )
+        };
+        let (mut plan, ran_p) = fill(
             mat,
             &cloud.plan,
             quantity,
@@ -380,7 +395,91 @@ pub fn volumetric(
             grid,
             planes,
         );
-        plans.push(volume);
+        // A partial MC run leaves one engine per cube — recompute the whole
+        // session analytically rather than compare MC against analytic.
+        let mut rolled_back = false;
+        if index == focus && model == "mc" {
+            let attempted = [
+                cloud.pencils.is_empty(),
+                cloud.companion.is_empty(),
+                cloud.plan.is_empty(),
+            ]
+            .into_iter()
+            .filter(|empty| !*empty)
+            .count();
+            let succeeded = [
+                (ran.is_some(), !cloud.pencils.is_empty()),
+                (ran_c.is_some(), !cloud.companion.is_empty()),
+                (ran_p.is_some(), !cloud.plan.is_empty()),
+            ]
+            .into_iter()
+            .filter(|(done, tried)| *done && *tried)
+            .count();
+            rolled_back = succeeded > 0 && succeeded < attempted;
+            if rolled_back {
+                (volume, _) = fill(
+                    mat,
+                    &cloud.pencils,
+                    quantity,
+                    spread,
+                    wet_mm,
+                    phantom_mm,
+                    k_mu,
+                    gap_mm,
+                    model,
+                    histories,
+                    medium_key,
+                    None,
+                    grid,
+                    planes,
+                );
+                (plan, _) = fill(
+                    mat,
+                    &cloud.plan,
+                    quantity,
+                    spread,
+                    wet_mm,
+                    phantom_mm,
+                    k_mu,
+                    gap_mm,
+                    model,
+                    histories,
+                    medium_key,
+                    None,
+                    grid,
+                    planes,
+                );
+                if !cloud.companion.is_empty() {
+                    (companion, _) = fill(
+                        mat,
+                        &cloud.companion,
+                        quantity,
+                        spread,
+                        wet_mm,
+                        phantom_mm,
+                        k_mu,
+                        gap_mm,
+                        model,
+                        histories,
+                        medium_key,
+                        None,
+                        grid,
+                        planes,
+                    );
+                }
+                ran = None;
+            }
+        }
+        // Any fill's MC note counts - a plan-only run is still MC - but a
+        // rolled-back session must not keep one (its cubes are analytic).
+        mc_note = mc_note.or(if rolled_back {
+            None
+        } else {
+            ran.or(ran_c).or(ran_p)
+        });
+        measured.push(volume);
+        companions.push(companion);
+        plans.push(plan);
     }
 
     let (dd, dta, cutoff) = gamma_criteria(options);
@@ -390,10 +489,20 @@ pub fn volumetric(
         measured
             .iter()
             .zip(&plans)
-            .map(|(got, plan)| {
-                let (values, passed, scored) = gamma_with(got, plan, dd, dta, cutoff);
+            .enumerate()
+            .map(|(index, (got, plan))| {
+                // A cloud drawn on commanded positions is the plan compared
+                // to itself — always "not evaluated", never a pass.
+                let (values, passed, scored) =
+                    if clouds.get(index).is_some_and(|cloud| cloud.commanded) {
+                        (vec![f32::NAN; got.values.len()], 0, 0)
+                    } else {
+                        gamma_with(got, plan, dd, dta, cutoff)
+                    };
+                // Zero scored voxels is "not evaluated", not a 0% fail —
+                // NaN keeps the verdict text from asserting one.
                 let rate = if scored == 0 {
-                    0.0
+                    f32::NAN
                 } else {
                     100.0 * passed as f32 / scored as f32
                 };
@@ -407,7 +516,17 @@ pub fn volumetric(
         "difference" => measured
             .iter()
             .zip(&plans)
-            .map(|(got, plan)| difference(got, plan))
+            .enumerate()
+            .map(|(index, (got, plan))| {
+                if clouds.get(index).is_some_and(|cloud| cloud.commanded) {
+                    Volume {
+                        values: vec![f32::NAN; got.values.len()],
+                        ..got.clone()
+                    }
+                } else {
+                    difference(got, plan)
+                }
+            })
             .collect(),
         "gamma" => gamma_fields
             .iter()
@@ -472,10 +591,33 @@ pub fn volumetric(
     let mut volume_mark = scan_kit_core::VolumeMark::default();
     let mut integral_rates: Option<[f32; 3]> = None;
     let mut field_size: Option<String> = None;
-    let session_at = session_at(options, session_ids).min(shown.len().saturating_sub(1));
+    let session_at = match session_at(options, session_ids) {
+        Ok(index) => index.min(shown.len().saturating_sub(1)),
+        // A stale persisted session must not render session 0 as the focus -
+        // usize::MAX makes every .get below miss, matching the MC focus.
+        Err(_) => usize::MAX,
+    };
+    // A hidden or removed focus session still owes the view a panel -
+    // an empty scene leaves the last picture painted like it is live.
+    if has_dose && shown.get(session_at).is_none() {
+        panels.push(note("The selected session is not in this view"));
+    }
+    // The entry exists but its cloud produced no pencils — a [0,0,0] cube
+    // paints six dead panels indistinguishable from a render bug.
+    if has_dose
+        && shown
+            .get(session_at)
+            .is_some_and(|volume| volume.values.is_empty())
+    {
+        panels.push(note("The selected session has no dose"));
+    }
     if has_dose {
-        if let Some(volume) = shown.get(session_at) {
-            let (ix, iy, iz) = volume.peak_index();
+        if let Some(volume) = shown
+            .get(session_at)
+            .filter(|volume| !volume.values.is_empty())
+        {
+            let scan = scan_kit_core::scan_volume(volume);
+            let [ix, iy, iz] = scan.peak_at;
             let cells = crate::workspace::cells_from(&[
                 options.get("cell0").and_then(Value::as_str),
                 options.get("cell1").and_then(Value::as_str),
@@ -483,8 +625,13 @@ pub fn volumetric(
                 options.get("cell3").and_then(Value::as_str),
             ]);
             let mut dvh_lines = Vec::new();
+            // `volume` is the displayed cube — under compare:gamma or
+            // difference it is a residual field, not dose. DVH needs the
+            // measured one.
             if plots.contains(&crate::workspace::PlotKind::Dvh) {
-                push_dvh(&mut dvh_lines, volume);
+                if let Some(dose) = measured.get(session_at) {
+                    push_dvh(&mut dvh_lines, dose);
+                }
             }
             let gamma = plots
                 .contains(&crate::workspace::PlotKind::Gamma)
@@ -515,7 +662,11 @@ pub fn volumetric(
                 opacity,
                 mode,
                 filter,
-                y_label: y_name(quantity).into(),
+                y_label: match compare {
+                    "gamma" => "gamma index".into(),
+                    "difference" => format!("{} difference", y_name(quantity)),
+                    _ => y_name(quantity).into(),
+                },
                 dvh: dvh_lines,
                 gamma,
             });
@@ -527,6 +678,9 @@ pub fn volumetric(
             // that switch does not start another calculation.
             mark.field = extent.unwrap_or([0.0; 6]);
             mark.unit = volume_unit(quantity, mode, compare).into();
+            if volume.spacing.iter().all(|mm| *mm > 0.0) {
+                mark.prepared = Some(scan);
+            }
             panels = built;
             if let Some(view) = panels
                 .iter_mut()
@@ -534,9 +688,9 @@ pub fn volumetric(
             {
                 view.x_label = depth_axis_title(medium_key);
             }
-            if let Some(depth) = panels
+            for depth in panels
                 .iter_mut()
-                .find(|panel| panel.title.starts_with("Depth"))
+                .filter(|panel| panel.title.starts_with("Depth"))
             {
                 if let Some(result) = &mc_note {
                     let incident = result.ledger[0];
@@ -566,7 +720,14 @@ pub fn volumetric(
                     .map(|(volume, _)| volume.clone())
                     .collect();
                 for panel in &mut panels {
-                    crate::workspace::overlay_sessions(panel, &shown, at, &gamma_volumes);
+                    crate::workspace::overlay_sessions(
+                        panel,
+                        &shown,
+                        at,
+                        &gamma_volumes,
+                        &measured,
+                        y_name(quantity),
+                    );
                 }
                 mark.session_focus = session_at as u32;
                 mark.sessions = shown
@@ -600,8 +761,24 @@ pub fn volumetric(
             }
             if compare == "gamma" {
                 if let (Some(got), Some(plan)) = (measured.get(session_at), plans.get(session_at)) {
-                    if plan.shape == got.shape && plan.values.len() == got.values.len() {
-                        let planes = scan_kit_core::projected_gamma(got, plan, dd, dta, cutoff);
+                    if plan.shape == got.shape
+                        && plan.values.len() == got.values.len()
+                        && plan.origin == got.origin
+                        && plan.spacing == got.spacing
+                    {
+                        // Commanded positions are the plan against itself —
+                        // planes keep their shape but score nothing, like the
+                        // 3D gamma's all-NaN "not evaluated".
+                        let planes = if clouds.get(session_at).is_some_and(|c| c.commanded) {
+                            let [nx, ny, nz] = got.shape;
+                            [
+                                (vec![f32::NAN; nx * ny], f32::NAN),
+                                (vec![f32::NAN; nx * nz], f32::NAN),
+                                (vec![f32::NAN; ny * nz], f32::NAN),
+                            ]
+                        } else {
+                            scan_kit_core::projected_gamma(got, plan, dd, dta, cutoff)
+                        };
                         integral_rates = Some(planes.each_ref().map(|(_, rate)| *rate));
                         mark.integrals = planes.into_iter().map(|(gamma, _)| gamma).collect();
                     }
@@ -726,8 +903,9 @@ pub fn volumetric(
             .radio()
             .icons(&["1e6", "3e6", "1e7", "5e7"]),
     );
-    controls
-        .push(labeled("spread", "Energy spread", SPREAD, &trim_num(spread)).grouped("Calculation"));
+    controls.push(
+        labeled("spread", "Energy spread", SPREAD, &trim_number(spread)).grouped("Calculation"),
+    );
     if quantity_id != "mu" {
         controls.push(
             labeled(
@@ -779,11 +957,12 @@ pub fn volumetric(
     );
     if has_dose {
         let sizing = if phantom_mm <= 0.0 { " auto" } else { "" };
+        let axes = volume_mark.axes();
         let phantom = format!(
             "{:.0} × {:.0} × {:.0} mm{sizing}",
-            volume_mark.shape[0] as f32 * volume_mark.voxel,
-            volume_mark.shape[1] as f32 * volume_mark.voxel,
-            volume_mark.shape[2] as f32 * volume_mark.voxel
+            volume_mark.shape[0] as f32 * axes[0],
+            volume_mark.shape[1] as f32 * axes[1],
+            volume_mark.shape[2] as f32 * axes[2]
         );
         controls.push(crate::workspace::readout(
             "Size",
@@ -832,10 +1011,22 @@ pub fn volumetric(
             wash.level.as_ref(),
         );
         if let Some([axial, coronal, sagittal]) = integral_rates {
+            let rate_text = |rate: f32| {
+                if rate.is_nan() {
+                    "—".to_owned()
+                } else {
+                    format!("{rate:.0}%")
+                }
+            };
             controls.push(crate::workspace::readout(
                 "Integral",
                 "gamma_integral",
-                &format!("Axial {axial:.0}% · Coronal {coronal:.0}% · Sagittal {sagittal:.0}%"),
+                &format!(
+                    "Axial {} · Coronal {} · Sagittal {}",
+                    rate_text(axial),
+                    rate_text(coronal),
+                    rate_text(sagittal)
+                ),
                 "Gamma",
             ));
         }
@@ -863,7 +1054,12 @@ pub fn volumetric(
 pub fn voxel_spacing(options: &Value) -> f32 {
     let raw = options.get("voxel").and_then(Value::as_str).unwrap_or("1");
     let text = raw.trim().trim_end_matches("mm").trim();
-    let value = text.parse::<f32>().unwrap_or(1.0);
+    // "2 cm"-style input: a leading number still parses — jumping to 1.0
+    // would build a grid 20x finer than the user typed.
+    let value = text
+        .parse::<f32>()
+        .or_else(|_| text.split_whitespace().next().unwrap_or("").parse())
+        .unwrap_or(1.0);
     if !value.is_finite() {
         return 1.0;
     }
@@ -888,9 +1084,16 @@ fn range_control(
     control
 }
 
-fn session_at(options: &Value, ids: &[String]) -> usize {
+fn session_at(options: &Value, ids: &[String]) -> Result<usize, String> {
     let raw = options.get("session").and_then(Value::as_str).unwrap_or("");
-    ids.iter().position(|id| id == raw).unwrap_or(0)
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    // A miss must not silently focus session 0 — the MC runner and every
+    // overlay would apply to the wrong session's data.
+    ids.iter()
+        .position(|id| id == raw)
+        .ok_or_else(|| format!("session option {raw} is not a loaded session"))
 }
 
 fn push_picture_controls(
@@ -1126,7 +1329,7 @@ fn fill(
             Volume {
                 origin: [0.0; 3],
                 shape: [0, 0, 0],
-                voxel: 1.0,
+                spacing: [1.0; 3],
                 values: Vec::new(),
             },
             None,
@@ -1147,16 +1350,17 @@ fn fill(
                     sx: pencils.iter().map(|p| p.sx).collect(),
                     sy: pencils.iter().map(|p| p.sy).collect(),
                     energy: pencils.iter().map(|p| p.energy).collect(),
+                    // amount is always a MU/charge reading — transport
+                    // wants real proton counts for every quantity.
                     protons: pencils
                         .iter()
-                        .map(|p| match quantity {
-                            Quantity::Protons => p.amount,
-                            _ => protons_from_mu(
+                        .map(|p| {
+                            protons_from_mu(
                                 f64::from(p.amount),
                                 f64::from(p.energy),
                                 f64::from(gap_mm),
                                 f64::from(k_mu),
-                            ) as f32,
+                            ) as f32
                         })
                         .collect(),
                     histories,
@@ -1227,7 +1431,9 @@ fn analytic_cached(
     }
     let volume = deposit();
     let mut kept = LAST.lock().unwrap_or_else(|err| err.into_inner());
-    if held(&mut kept).is_none() {
+    // A cube bigger than the whole budget is searched again rather than
+    // pinning the three-cube floor at GB scale.
+    if held(&mut kept).is_none() && volume.values.len() <= BUDGET {
         kept.push((key, volume.clone()));
         let total = |kept: &Kept| {
             kept.iter()
@@ -1242,11 +1448,13 @@ fn analytic_cached(
 }
 
 fn session_dose(volume: &Volume, blank: bool) -> scan_kit_core::SessionDose {
+    // Difference cubes are signed — an all-nonpositive field is still
+    // data (plan above measured everywhere), not a blank.
     let live = !blank
         && volume
             .values
             .iter()
-            .any(|value| value.is_finite() && *value > 1.0e-8);
+            .any(|value| value.is_finite() && value.abs() > 1.0e-8);
     scan_kit_core::SessionDose {
         values: if live {
             volume.values.clone()
@@ -1259,7 +1467,7 @@ fn session_dose(volume: &Volume, blank: bool) -> scan_kit_core::SessionDose {
             volume.shape[2] as u32,
         ],
         origin: volume.origin,
-        voxel: volume.voxel,
+        voxel: volume.spacing[0],
     }
 }
 
@@ -1272,6 +1480,17 @@ fn load_cloud(
     plan_sigma: &str,
     sigma_ref: &str,
 ) -> Cloud {
+    // A timeslice session has no spot positions — but the merged Sample
+    // table can carry geometry columns unioned in by an earlier fill ask,
+    // which would fabricate one unit-weight pencil per millisecond row.
+    if grain == "timeslice" {
+        return Cloud {
+            pencils: Vec::new(),
+            companion: Vec::new(),
+            plan: Vec::new(),
+            commanded: true,
+        };
+    }
     let table = if grain == "timeslice" {
         super::tables::timeslice_signals(root, session)
     } else {
@@ -1283,10 +1502,11 @@ fn load_cloud(
     let ic1_dose = col(&table, "ic1_dose");
     let ic2_dose = col(&table, "ic2_dose");
     let xml = devices_xml(root, session);
+    let (ic1_x, ic1_y, ic1_commanded) = or_plan(&table, "ic1_x", "ic1_y");
     let ic1 = pencils_from(
         &energy,
-        &or_plan(&table, "ic1_x"),
-        &or_plan_y(&table, "ic1_y"),
+        &ic1_x,
+        &ic1_y,
         &col(&table, "ic1_sig_x"),
         &col(&table, "ic1_sig_y"),
         &ic1_dose,
@@ -1308,6 +1528,12 @@ fn load_cloud(
         false,
     );
     let (cx, cy) = iso_positions(&table);
+    // iso_positions falls back to the real ic1 pair when any column is
+    // missing — the flag must reflect what it used, not all four columns.
+    let combined_commanded = {
+        let check = |key: &str| -> bool { col(&table, key).iter().any(|v| v.is_finite()) };
+        !(check("ic1_x") && check("ic1_y"))
+    };
     let combined = pencils_from(
         &energy,
         &cx,
@@ -1328,18 +1554,35 @@ fn load_cloud(
         n,
         false,
     );
-    let donor = if plan_sigma == "reference" {
+    let (donor, donor_is_self) = if plan_sigma == "reference" {
         let id = if sessions.iter().any(|item| item == sigma_ref) {
             sigma_ref
         } else {
             sessions.first().map(String::as_str).unwrap_or(session)
         };
-        spot_table(root, id)
+        (spot_table(root, id), id == session)
     } else {
-        table.clone()
+        (table.clone(), false)
     };
     let (psx, psy) = if plan_sigma == "interlock" {
         (Vec::new(), Vec::new())
+    } else if plan_sigma == "reference" && !donor_is_self {
+        // The donor is a different session — its spot list can order or
+        // filter differently, so join sigmas on energy, not row index.
+        join_donor_sigmas(
+            &col(&donor, "energy"),
+            &mean_column(
+                &col(&donor, "ic1_sig_x"),
+                &col(&donor, "ic2_sig_x"),
+                usable_sigma,
+            ),
+            &mean_column(
+                &col(&donor, "ic1_sig_y"),
+                &col(&donor, "ic2_sig_y"),
+                usable_sigma,
+            ),
+            &energy,
+        )
     } else {
         (
             mean_column(
@@ -1366,22 +1609,27 @@ fn load_cloud(
         n,
         plan_sigma == "interlock",
     );
-    let (pencils, companion) = if chambers == "combined" {
-        (combined, Vec::new())
-    } else if ic1.is_empty() {
-        (ic2, Vec::new())
+    let (pencils, companion, commanded) = if chambers == "combined" {
+        (combined, Vec::new(), combined_commanded)
+    } else if ic1.is_empty() || (ic1_commanded && !ic2.is_empty()) {
+        // A real second chamber beats a fabricated first one.
+        (ic2, Vec::new(), false)
     } else {
-        (ic1, ic2)
+        (ic1, ic2, ic1_commanded)
     };
     Cloud {
         pencils,
         companion,
+        commanded,
         plan,
     }
 }
 
 fn usable_sigma(value: f32) -> bool {
-    value.is_finite() && value > 0.2
+    // Upper bound: the beam model cannot carry a metre-wide pencil, so a
+    // corrupt-but-positive reading would only blow the lattice out to the
+    // 512³ cap (~500 MB per fill).
+    value.is_finite() && (0.2..=100.0).contains(&value)
 }
 
 fn usable_dose(value: f32) -> bool {
@@ -1425,7 +1673,7 @@ fn pencils_from(
         if !e.is_finite()
             || !px.is_finite()
             || !py.is_finite()
-            || e <= 1.0
+            || !(1.0..=300.0).contains(&e)
             || px.abs() >= ABS_INVALID_MM
             || py.abs() >= ABS_INVALID_MM
         {
@@ -1464,7 +1712,9 @@ fn sigma_at(
 ) -> f32 {
     if interlock {
         if let Some(mm) = interlock_sigma_mm(xml, device, f64::from(energy)) {
-            return mm as f32;
+            if mm.is_finite() && mm > 0.2 {
+                return mm as f32;
+            }
         }
     }
     values
@@ -1492,23 +1742,24 @@ fn finite_median(values: &[f32]) -> f32 {
     }
 }
 
-fn shifted(values: &[f32]) -> Vec<f32> {
-    let offset = finite_median(values);
+fn corrected(values: &[f32], plan: &[f32]) -> Vec<f32> {
+    // The chamber zero offset is median(measured) - median(plan). Subtracting
+    // the measured median alone would also erase a genuinely off-axis field,
+    // fabricating a displacement between the measured and plan clouds.
+    // With no plan reference there is no offset to find — keeping the raw
+    // positions beats re-centering the cloud on a fabricated zero.
+    let offset = if plan.iter().any(|v| v.is_finite()) {
+        finite_median(values) - finite_median(plan)
+    } else {
+        0.0
+    };
     values.iter().map(|value| value - offset).collect()
 }
 
-/// Plan-crossing isocenter, else the IC1 plane. Chamber medians are removed later.
-fn iso_plane_z(table: &std::collections::BTreeMap<String, Vec<f32>>) -> f32 {
-    let zx = axis_iso_z(
-        &col(table, "ic2_x"),
-        &col(table, "ic1_x"),
-        &col(table, "plan_x"),
-    );
-    let zy = axis_iso_z(
-        &col(table, "ic2_y"),
-        &col(table, "ic1_y"),
-        &col(table, "plan_y"),
-    );
+/// Plan-crossing isocenter, else the IC1 plane.
+fn iso_plane_z(x2: &[f32], x1: &[f32], px: &[f32], y2: &[f32], y1: &[f32], py: &[f32]) -> f32 {
+    let zx = axis_iso_z(x2, x1, px);
+    let zy = axis_iso_z(y2, y1, py);
     match (zx, zy) {
         (Some(x), Some(y)) => finite_median(&[x, y]),
         (Some(z), None) | (None, Some(z)) => z,
@@ -1529,7 +1780,11 @@ fn axis_iso_z(near: &[f32], far: &[f32], plan: &[f32]) -> Option<f32> {
             continue;
         }
         let z = IC2_Z_MM + (spot - a) / slope;
-        if z.is_finite() && z > IC2_Z_MM {
+        // Bound the crossing to a plausible iso plane — a noise-dominated
+        // chamber pair can intersect metres past the isocenter and drag the
+        // median, and t = z/IC_SEP would scale the projected positions by
+        // the same bogus factor.
+        if z.is_finite() && z > IC2_Z_MM && z < IC1_Z_MM + 10.0 * IC_SEP_MM {
             zs.push(z);
         }
     }
@@ -1549,15 +1804,30 @@ pub(crate) fn iso_positions(
     let x1 = col(table, "ic1_x");
     let y2 = col(table, "ic2_y");
     let y1 = col(table, "ic1_y");
-    if x1.is_empty() || x2.is_empty() {
-        return (or_plan(table, "ic1_x"), or_plan_y(table, "ic1_y"));
+    // Present-but-all-NaN is as missing as absent — otherwise the combined
+    // ray produces NaN positions and the view reports "No spots".
+    if x1.is_empty()
+        || x2.is_empty()
+        || !x1.iter().any(|v| v.is_finite())
+        || !x2.iter().any(|v| v.is_finite())
+        || y1.is_empty()
+        || y2.is_empty()
+        || !y1.iter().any(|v| v.is_finite())
+        || !y2.iter().any(|v| v.is_finite())
+    {
+        let (x, y, _) = or_plan(table, "ic1_x", "ic1_y");
+        return (x, y);
     }
-    let z = iso_plane_z(table);
+    let px = col(table, "plan_x");
+    let py = col(table, "plan_y");
+    let x2 = corrected(&x2, &px);
+    let x1 = corrected(&x1, &px);
+    let y2 = corrected(&y2, &py);
+    let y1 = corrected(&y1, &py);
+    // Solve the crossing on the corrected columns — the t that interpolates
+    // them must come from the same frame.
+    let z = iso_plane_z(&x2, &x1, &px, &y2, &y1, &py);
     let t = (z - IC2_Z_MM) / IC_SEP_MM;
-    let x2 = shifted(&x2);
-    let x1 = shifted(&x1);
-    let y2 = shifted(&y2);
-    let y1 = shifted(&y1);
     let x = x2
         .iter()
         .zip(x1.iter().chain(std::iter::repeat(&f32::NAN)))
@@ -1571,21 +1841,43 @@ pub(crate) fn iso_positions(
     (x, y)
 }
 
-fn or_plan(table: &std::collections::BTreeMap<String, Vec<f32>>, key: &str) -> Vec<f32> {
-    let got = col(table, key);
-    if got.iter().any(|v| v.is_finite()) {
-        got
-    } else {
-        col(table, "plan_x")
+fn join_donor_sigmas(
+    donor_energy: &[f32],
+    donor_x: &[f32],
+    donor_y: &[f32],
+    energy: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let mut psx = Vec::with_capacity(energy.len());
+    let mut psy = Vec::with_capacity(energy.len());
+    for e in energy {
+        let at = donor_energy
+            .iter()
+            .position(|other| (other - e).abs() < 0.01);
+        psx.push(
+            at.and_then(|at| donor_x.get(at).copied())
+                .unwrap_or(f32::NAN),
+        );
+        psy.push(
+            at.and_then(|at| donor_y.get(at).copied())
+                .unwrap_or(f32::NAN),
+        );
     }
+    (psx, psy)
 }
 
-fn or_plan_y(table: &std::collections::BTreeMap<String, Vec<f32>>, key: &str) -> Vec<f32> {
-    let got = col(table, key);
-    if got.iter().any(|v| v.is_finite()) {
-        got
+fn or_plan(
+    table: &std::collections::BTreeMap<String, Vec<f32>>,
+    key_x: &str,
+    key_y: &str,
+) -> (Vec<f32>, Vec<f32>, bool) {
+    let x = col(table, key_x);
+    let y = col(table, key_y);
+    // Fall back as a pair — measured x with planned y fabricates a position
+    // that exists in neither record.
+    if x.iter().any(|v| v.is_finite()) && y.iter().any(|v| v.is_finite()) {
+        (x, y, false)
     } else {
-        col(table, "plan_y")
+        (col(table, "plan_x"), col(table, "plan_y"), true)
     }
 }
 
@@ -1595,7 +1887,7 @@ fn col(table: &std::collections::BTreeMap<String, Vec<f32>>, key: &str) -> Vec<f
 
 fn devices_xml(root: &Path, session: &str) -> String {
     let dir = discover::session_directory(root, session);
-    std::fs::read_to_string(dir.join("config/map2map/devices.xml")).unwrap_or_default()
+    crate::tables::capped_text(&dir.join("config/map2map/devices.xml")).unwrap_or_default()
 }
 
 fn read_kmu(root: &Path, session: &str) -> f32 {
@@ -1603,20 +1895,34 @@ fn read_kmu(root: &Path, session: &str) -> f32 {
     let mut hcc = None;
     let mut any = None;
     for chunk in xml.split("<ion_chamber").skip(1) {
-        let head = chunk.split('>').next().unwrap_or("");
-        let name = attr(head, "name").unwrap_or_default();
-        if let Some(k) = chunk
-            .split("K_MU=\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-        {
-            if let Ok(value) = k.parse::<f32>() {
-                if value.is_finite() && value != 0.0 {
-                    if name.eq_ignore_ascii_case("IC_1_HCC") {
-                        hcc = Some(value);
-                    }
-                    any.get_or_insert(value);
+        // The chamber name sits on a <device name="..."> child in devices.xml,
+        // not on the <ion_chamber> tag itself.
+        let name = chunk
+            .split("<device")
+            .skip(1)
+            .filter_map(|tail| tail.split('>').next())
+            .find_map(|tag| attr(tag, "name"))
+            .unwrap_or_default();
+        // K_MU lives on the gain_conversion with in_units="MU"
+        // (core::tune::mu_gain) — prefer that tag so a stray K_MU
+        // attribute elsewhere in the block cannot win; older files carry
+        // k_mu on the device tag itself, so keep the block-wide search as
+        // the fallback.
+        let k = chunk
+            .split("<gain_conversion")
+            .skip(1)
+            .filter_map(|tail| tail.split('>').next())
+            .filter(|tag| {
+                attr(tag, "in_units").is_some_and(|units| units.eq_ignore_ascii_case("MU"))
+            })
+            .find_map(|tag| attr(tag, "K_MU").or_else(|| attr(tag, "k_mu")))
+            .or_else(|| attr(chunk, "K_MU").or_else(|| attr(chunk, "k_mu")));
+        if let Some(Ok(value)) = k.map(|raw| raw.parse::<f32>()) {
+            if value.is_finite() && value > 0.0 {
+                if name.eq_ignore_ascii_case("IC_1_HCC") {
+                    hcc = Some(value);
                 }
+                any.get_or_insert(value);
             }
         }
     }
@@ -1624,13 +1930,45 @@ fn read_kmu(root: &Path, session: &str) -> f32 {
 }
 
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=\"");
-    let start = tag.find(&key)? + key.len();
-    let rest = &tag[start..];
-    Some(&rest[..rest.find('"')?])
+    let key = format!("{name}=");
+    let mut offset = 0;
+    while let Some(pos) = tag[offset..].find(&key) {
+        let at = offset + pos;
+        // A whole attribute boundary — `name=` must not match the tail of
+        // `long_name=` or `machine-name=`.
+        if at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace() {
+            let rest = tag[at + key.len()..].trim_start();
+            // Single-quoted values parse too (tables::xml_attr).
+            if let Some(&quote) = rest.as_bytes().first() {
+                if quote == b'"' || quote == b'\'' {
+                    let body = &rest[1..];
+                    if let Some(end) = body.find(quote as char) {
+                        return Some(&body[..end]);
+                    }
+                }
+            }
+        }
+        offset = at + 1;
+    }
+    None
 }
 
 fn difference(measured: &Volume, plan: &Volume) -> Volume {
+    // Same geometry guard gamma_with enforces — a plan on a shifted or
+    // rescaled lattice with matching dims would subtract the wrong voxels
+    // and still paint a plausible difference field.
+    if measured.shape != plan.shape
+        || measured.values.len() != plan.values.len()
+        || measured.origin != plan.origin
+        || measured.spacing != plan.spacing
+    {
+        // No plan to subtract — a flat field, not the measured cube drawn
+        // under the divergent wash as if it were a difference.
+        return Volume {
+            values: vec![0.0; measured.values.len()],
+            ..measured.clone()
+        };
+    }
     let mut values = measured.values.clone();
     for (slot, plan) in values.iter_mut().zip(&plan.values) {
         *slot -= *plan;
@@ -1639,7 +1977,7 @@ fn difference(measured: &Volume, plan: &Volume) -> Volume {
         values,
         origin: measured.origin,
         shape: measured.shape,
-        voxel: measured.voxel,
+        spacing: measured.spacing,
     }
 }
 
@@ -1678,8 +2016,15 @@ fn gamma_with(
 ) -> (Vec<f32>, u32, u32) {
     // A session without a plan has an empty cube. Its gamma stays unscored on
     // the measured lattice, so the image keeps the shape the cells index.
-    if plan.values.len() != measured.values.len() {
-        return (vec![0.0; measured.values.len()], 0, 0);
+    // Shape alone is not enough — a plan on a shifted or rescaled lattice
+    // with the same dims would score voxel-for-voxel against the wrong
+    // geometry and still return a pass rate.
+    if plan.values.len() != measured.values.len()
+        || plan.shape != measured.shape
+        || plan.origin != measured.origin
+        || plan.spacing != measured.spacing
+    {
+        return (vec![f32::NAN; measured.values.len()], 0, 0);
     }
     // A compare, plot, or cell change rebuilds the scene on the same cubes.
     // Matching the cubes exactly is one pass over each, far below a search.
@@ -1692,7 +2037,7 @@ fn gamma_with(
     let same = |a: &Volume, b: &Volume| {
         a.shape == b.shape
             && a.origin == b.origin
-            && a.voxel == b.voxel
+            && a.spacing == b.spacing
             && a.values.len() == b.values.len()
             && a.values
                 .iter()
@@ -1717,12 +2062,13 @@ fn gamma_with(
         measured.shape,
         dose_percent,
         distance_mm,
-        [measured.voxel, measured.voxel, measured.voxel],
+        measured.spacing,
         cutoff_pct,
     );
     // A blank Monte Carlo capture scores nothing and is instant; keeping it
-    // would push out a real pair.
-    if result.2 > 0 {
+    // would push out a real pair. A cube over the per-entry bound (~128 MB
+    // for the two kept pairs) is searched again rather than pinned.
+    if result.2 > 0 && measured.values.len() <= (64 << 20) / 6 {
         let mut kept = LAST.lock().unwrap_or_else(|err| err.into_inner());
         if kept.len() >= KEEP {
             kept.remove(0);
@@ -1736,7 +2082,7 @@ fn gamma_image(template: &Volume, values: &[f32]) -> Volume {
     Volume {
         origin: template.origin,
         shape: template.shape,
-        voxel: template.voxel,
+        spacing: template.spacing,
         values: values.to_vec(),
     }
 }
@@ -1807,7 +2153,7 @@ fn depth_axis_title(medium_key: &str) -> String {
 
 fn volume_unit(quantity: Quantity, mode: u8, compare: &str) -> &'static str {
     if compare == "gamma" {
-        return "γ";
+        return "gamma index";
     }
     match quantity {
         Quantity::Dose if mode == 0 => "Gy·mm",
@@ -1825,21 +2171,223 @@ fn y_name(quantity: Quantity) -> &'static str {
     }
 }
 
-fn trim_num(value: f32) -> String {
-    if (value - 0.5).abs() < 1e-3 {
-        "0.5".into()
-    } else if (value - 2.0).abs() < 1e-3 {
-        "2".into()
-    } else {
-        "1".into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use scan_kit_core::{dose_frame, water, McResult, Pencil, Quantity, Volume};
 
-    use super::{lattice_planes, next_preview_voxel};
+    use super::{difference, iso_positions, lattice_planes, next_preview_voxel, read_kmu};
+
+    #[test]
+    fn an_off_axis_field_keeps_its_offset() {
+        // A delivered field centered at +30 mm with a perfect delivery:
+        // only the chamber zero offset is cancelled — the field offset is
+        // real and must survive, or measured and plan clouds diverge.
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("plan_x".to_owned(), vec![28.0, 30.0, 32.0]);
+        table.insert("plan_y".to_owned(), vec![0.0, 0.0, 0.0]);
+        // ic readings = plan + per-chamber zero offset.
+        table.insert("ic1_x".to_owned(), vec![29.0, 31.0, 33.0]);
+        table.insert("ic2_x".to_owned(), vec![28.5, 30.5, 32.5]);
+        table.insert("ic1_y".to_owned(), vec![2.0, 2.0, 2.0]);
+        table.insert("ic2_y".to_owned(), vec![2.0, 2.0, 2.0]);
+        let (x, y) = iso_positions(&table);
+        for (got, want) in x.iter().zip([28.0, 30.0, 32.0]) {
+            assert!((got - want).abs() < 0.6, "x={got} want {want}");
+        }
+        assert!(y.iter().all(|v| v.abs() < 0.6));
+    }
+
+    #[test]
+    fn the_hcc_chamber_kmu_wins_over_the_first_listed() {
+        // The chamber name lives on a <device> child element — a plain
+        // ion_chamber tag scan can never prefer IC_1_HCC.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-kmu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir = root.join("s1").join("config").join("map2map");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("devices.xml"),
+            "<ion_chamber><device name=\"IC_1_X\" k_mu=\"1.5e-8\"/></ion_chamber>\
+             <ion_chamber><device name=\"IC_1_HCC\" k_mu=\"2.5e-8\"/></ion_chamber>",
+        )
+        .unwrap();
+        assert_eq!(read_kmu(&root, "s1"), 2.5e-8);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_all_nan_chamber_falls_back_like_a_missing_one() {
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("ic1_x".to_owned(), vec![f32::NAN, f32::NAN]);
+        table.insert("ic2_x".to_owned(), vec![1.0, 2.0]);
+        table.insert("ic1_y".to_owned(), vec![f32::NAN, f32::NAN]);
+        table.insert("ic2_y".to_owned(), vec![0.5, 0.5]);
+        table.insert("plan_x".to_owned(), vec![9.0, 9.0]);
+        table.insert("plan_y".to_owned(), vec![7.0, 7.0]);
+        let (x, y) = iso_positions(&table);
+        // Combined mode used to propagate the NaN into every position and
+        // empty the cloud — the plan fallback must keep the session.
+        assert_eq!(x, vec![9.0, 9.0]);
+        assert_eq!(y, vec![7.0, 7.0]);
+    }
+
+    #[test]
+    fn missing_ic_y_columns_fall_back_to_the_plan_pair() {
+        // ic x columns alone used to pass the guard — the combined ray
+        // then produced no y at all and every pencil dropped as "No
+        // spots". A missing axis falls back pairwise like or_plan does.
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("ic1_x".to_owned(), vec![1.0]);
+        table.insert("ic2_x".to_owned(), vec![2.0]);
+        table.insert("plan_x".to_owned(), vec![9.0]);
+        table.insert("plan_y".to_owned(), vec![7.0]);
+        let (x, y) = iso_positions(&table);
+        assert_eq!(x, vec![9.0]);
+        assert_eq!(y, vec![7.0]);
+    }
+
+    #[test]
+    fn a_partial_mc_run_rolls_the_whole_session_back_to_analytic() {
+        // One cube falling back used to leave MC measured vs analytic plan —
+        // the gamma comparison then mixed engines. A partial run must be
+        // reported as a fallback, not a clean MC result.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-mixed-mc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req,position_x,position_y
+180,0.05,0,0
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose
+0.05
+",
+        )
+        .unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        let scene = super::volumetric(
+            &root,
+            &["sess".into()],
+            &serde_json::json!({ "model": "mc" }),
+            Some(&|job: &scan_kit_core::McJob| {
+                calls.set(calls.get() + 1);
+                if calls.get() > 1 {
+                    return Err("gpu wedged".to_owned());
+                }
+                let scan_kit_core::McJob::Slab(request) = job else {
+                    return Err("expected a slab job".to_owned());
+                };
+                Ok(McResult {
+                    volume: Volume {
+                        origin: request.origin,
+                        shape: request.shape,
+                        spacing: [request.voxel_mm; 3],
+                        values: vec![1.0; request.shape.iter().product()],
+                    },
+                    uncertainty: 0.01,
+                    histories: 0,
+                    ledger: [0.0; 6],
+                    let_d: Vec::new(),
+                })
+            }),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(calls.get() >= 2, "measured and plan both asked: {calls:?}");
+        let depth = scene
+            .panels
+            .iter()
+            .find(|panel| panel.title.starts_with("Depth"))
+            .expect("a depth panel");
+        assert!(
+            depth.y_label.contains("analytic fallback"),
+            "partial MC must not claim a clean run: {}",
+            depth.y_label
+        );
+    }
+
+    #[test]
+    fn donor_sigmas_follow_the_energy_not_the_row() {
+        // A donor whose layers sort differently must not hand its sigma to
+        // the wrong spot.
+        let (x, y) = super::join_donor_sigmas(
+            &[180.0, 70.0],
+            &[3.0, 1.0],
+            &[4.0, 2.0],
+            &[70.0, 180.0, 120.0],
+        );
+        assert_eq!(x[..2], [1.0, 3.0]);
+        assert_eq!(y[..2], [2.0, 4.0]);
+        assert!(x[2].is_nan() && y[2].is_nan(), "no donor layer at 120");
+    }
+
+    #[test]
+    fn the_plan_fallback_keeps_a_coherent_position_pair() {
+        // A measured x with a planned y fabricates a position that exists in
+        // neither record — the axes must fall back together.
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("ic1_x".to_owned(), vec![f32::NAN]);
+        table.insert("ic1_y".to_owned(), vec![4.0]);
+        table.insert("ic2_x".to_owned(), vec![f32::NAN]);
+        table.insert("ic2_y".to_owned(), vec![f32::NAN]);
+        table.insert("plan_x".to_owned(), vec![9.0]);
+        table.insert("plan_y".to_owned(), vec![7.0]);
+        let (x, y) = iso_positions(&table);
+        assert_eq!(x, vec![9.0]);
+        assert_eq!(y, vec![7.0]);
+    }
+
+    #[test]
+    fn a_missing_plan_difference_is_a_flat_field_not_the_measurement() {
+        let measured = Volume {
+            origin: [0.0; 3],
+            shape: [2, 1, 1],
+            spacing: [1.0; 3],
+            values: vec![3.0, 4.0],
+        };
+        let plan = Volume {
+            origin: [0.0; 3],
+            shape: [0, 0, 0],
+            spacing: [1.0; 3],
+            values: Vec::new(),
+        };
+        let diff = difference(&measured, &plan);
+        assert!(diff.values.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_shifted_plan_lattice_is_a_flat_difference() {
+        // Same shape/len but a different origin — gamma_with refuses the
+        // same pair; the difference must not paint a plausible-but-wrong
+        // subtracted field either.
+        let measured = Volume {
+            origin: [0.0; 3],
+            shape: [2, 1, 1],
+            spacing: [1.0; 3],
+            values: vec![3.0, 4.0],
+        };
+        let mut plan = measured.clone();
+        plan.origin[0] = 4.0;
+        let diff = difference(&measured, &plan);
+        assert!(diff.values.iter().all(|v| *v == 0.0));
+    }
 
     #[test]
     fn a_heavy_field_is_still_the_full_lattice() {
@@ -1993,7 +2541,7 @@ mod tests {
         let cube = |value: f32| Volume {
             origin: [0.0; 3],
             shape: [4, 4, 4],
-            voxel: 2.0,
+            spacing: [2.0; 3],
             values: vec![value; 64],
         };
         let (measured, near, far) = (cube(1.0), cube(1.01), cube(1.04));
@@ -2003,6 +2551,27 @@ mod tests {
         assert!(changed.1 < first.1, "a new plan reused the old gamma");
         let looser = super::gamma_with(&measured, &far, 5.0, 2.0, 10.0);
         assert_ne!(looser.0, changed.0, "new criteria reused the old gamma");
+    }
+
+    #[test]
+    fn a_shifted_plan_lattice_is_unscored() {
+        let measured = Volume {
+            origin: [0.0; 3],
+            shape: [2, 2, 2],
+            spacing: [2.0; 3],
+            values: vec![1.0; 8],
+        };
+        // Same dims but a moved lattice — voxel-for-voxel scoring would
+        // compare the wrong geometry and still report a pass rate.
+        let mut plan = measured.clone();
+        plan.origin[0] = 4.0;
+        let (gamma, passed, scored) = super::gamma_with(&measured, &plan, 3.0, 2.0, 10.0);
+        assert_eq!((passed, scored), (0, 0));
+        assert!(gamma.iter().all(|v| v.is_nan()));
+        let mut plan = measured.clone();
+        plan.spacing[0] = 4.0;
+        let (_, passed, scored) = super::gamma_with(&measured, &plan, 3.0, 2.0, 10.0);
+        assert_eq!((passed, scored), (0, 0));
     }
 
     #[test]
@@ -2043,10 +2612,11 @@ mod tests {
                     volume: Volume {
                         origin: request.origin,
                         shape: request.shape,
-                        voxel: request.voxel_mm,
+                        spacing: [request.voxel_mm; 3],
                         values: vec![7.0; n],
                     },
                     uncertainty: 0.0,
+                    histories: 0,
                     ledger: [0.0; 6],
                     let_d: Vec::new(),
                 })
@@ -2136,7 +2706,7 @@ mod tests {
         let measured = Volume {
             origin: [0.0, 0.0, 0.0],
             shape: [2, 2, 1],
-            voxel: 1.0,
+            spacing: [1.0; 3],
             values: vec![1.0, 0.0, 0.0, 0.0],
         };
         let plan = Volume {
@@ -2586,6 +3156,28 @@ mod tests {
             .all(|dose| dose.values.is_empty()));
         assert!(ray.volume.plans.iter().any(|dose| !dose.values.is_empty()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_focus_session_is_an_error() {
+        // A miss used to silently focus session 0 — the MC run and every
+        // overlay would then target the wrong session's data.
+        assert_eq!(super::session_at(&serde_json::json!({}), &[]).unwrap(), 0);
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            super::session_at(&serde_json::json!({ "session": "b" }), &ids).unwrap(),
+            1
+        );
+        assert!(super::session_at(&serde_json::json!({ "session": "zzz" }), &ids).is_err());
+    }
+
+    #[test]
+    fn a_noise_iso_crossing_is_rejected() {
+        // near/far equal within 1e-3 → slope 1e-5 → a 10 mm plan offset
+        // crosses at z = 1e6 mm. Unbounded, that drags the iso median.
+        assert!(super::axis_iso_z(&[10.0], &[10.001], &[20.0]).is_none());
+        // A plausible crossing (z = 200 mm) is still accepted.
+        assert_eq!(super::axis_iso_z(&[5.0], &[10.0], &[15.0]), Some(200.0));
     }
 
     fn fieldsets(controls: &[scan_kit_core::Control]) -> Vec<&str> {

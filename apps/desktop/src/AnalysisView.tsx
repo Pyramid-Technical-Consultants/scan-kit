@@ -1,6 +1,6 @@
-import { createElement, useEffect, useRef, useState } from "react";
+import { createElement, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft } from "lucide-react";
 import {
   DataEditor,
@@ -38,6 +38,7 @@ import { optionIcon } from "@/option-icons";
 import {
   applyLevelPaint,
   backingSize,
+  watchDpr,
   plotHeader,
   shownHeader,
   type PlotHeader,
@@ -45,8 +46,8 @@ import {
 } from "@/plot-header";
 import { usePageLoad } from "@/page-load";
 import { sessionColor, shownSessionIds } from "@/session-colors";
-import { acceptReport, bytesOf, parsePoll, type Report } from "@/task-client";
-import { dismissNotice, notifyError } from "@/notify";
+import { acceptReport, bytesOf, driveTask, parsePoll, type Report } from "@/task-client";
+import { dismissNotice, logError, notifyError, notifySaved } from "@/notify";
 import { ScrubBar, useScrub, type Scrub } from "@/scrub-bar";
 import { DoseBoard } from "@/DoseBoard";
 import { SidePane } from "@/SidePane";
@@ -83,6 +84,41 @@ function formatMm(value: number): string {
     .replace(/\.$/, "");
 }
 
+function resolveOptions(
+  controls: ViewControl[],
+  options: Record<string, string>,
+): Record<string, string> {
+  const resolved: Record<string, string> = {};
+  for (const control of controls) {
+    const stored = options[control.id];
+    if (control.kind === "segments") {
+      resolved[control.id] = stored != null && parseSegments(stored) != null ? stored : control.value;
+      continue;
+    }
+    if (control.kind === "range") {
+      const numeric = Number(stored);
+      resolved[control.id] = stored != null && Number.isFinite(numeric) ? stored : control.value;
+      continue;
+    }
+    if (control.kind === "number") {
+      const numeric = Number(String(stored ?? "").replace(/mm/gi, "").trim());
+      resolved[control.id] =
+        stored != null && Number.isFinite(numeric) ? formatMm(numeric) : control.value;
+      continue;
+    }
+    if (control.kind === "text") {
+      resolved[control.id] = stored != null && stored.trim().length > 0 ? stored : control.value;
+      continue;
+    }
+    const match =
+      stored == null
+        ? undefined
+        : control.options.find((option) => option.label === stored || option.id === stored);
+    resolved[control.id] = match != null ? match.label : control.value;
+  }
+  return resolved;
+}
+
 function NumberField({
   label,
   value,
@@ -110,7 +146,8 @@ function NumberField({
   }
   const commit = (raw: string) => {
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) {
+    // Number("") is 0 — a blank field must restore, not apply the clamp.
+    if (raw.trim() === "" || !Number.isFinite(parsed)) {
       setDraft(value);
       return;
     }
@@ -137,7 +174,13 @@ function NumberField({
           const parsed = Number(next);
           const previous = Number(draft);
           setDraft(next);
+          // The step-delta shortcut exists for spinner-arrow clicks. Typed
+          // edits carry an inputType; a spinner step does not — without that
+          // guard, typing a digit that lands `step` from the draft commits a
+          // mid-typing value and recomputes the whole task.
+          const typed = event.nativeEvent instanceof InputEvent && event.nativeEvent.inputType != null;
           if (
+            !typed &&
             Number.isFinite(parsed) &&
             Number.isFinite(previous) &&
             Math.abs(Math.abs(parsed - previous) - step) < 1e-4
@@ -147,7 +190,7 @@ function NumberField({
         }}
         onBlur={(event) => commit(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
             commit(event.currentTarget.value);
           }
         }}
@@ -208,8 +251,23 @@ function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
       return plot;
     });
     plotters.set(node, pending);
+    // A rejected create (lost GL context, init failure) must not stay cached —
+    // every later caller would get the same rejection and never recover.
+    pending.catch(() => {
+      if (plotters.get(node) === pending) {
+        plotters.delete(node);
+      }
+    });
   }
   return pending;
+}
+
+function releasePlotter(node: HTMLCanvasElement): void {
+  const pending = plotters.get(node);
+  if (pending != null) {
+    plotters.delete(node);
+    pending.then((plot) => plot.free()).catch(() => {});
+  }
 }
 
 function parseColor(value: string): [number, number, number, number] {
@@ -273,7 +331,8 @@ function ChoiceSelect({
   onChange: (value: string) => void;
 }) {
   const items = control.options.map((option) => ({ ...option, value: option.label }));
-  const selected = items.find((item) => item.value === value) ?? items[0];
+  // An unmatched value renders the placeholder, never option 0 in disguise.
+  const selected = items.find((item) => item.value === value);
   return (
     <Select
       items={items}
@@ -325,24 +384,38 @@ export function AnalysisView({
   sessions,
   onBack,
   onOpenView,
+  libraryCandidates,
+  onAddSession,
 }: {
   viewId: string;
   folder: string;
   sessions: readonly { id: string; note: string }[];
   onBack: () => void;
   onOpenView: (viewId: string) => void;
+  libraryCandidates?: readonly string[];
+  onAddSession?: (id: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const plotter = useRef<Plotter | null>(null);
+  // The canvas whose WebPlot.create is in flight — a width write while the
+  // surface is being configured resets the only context it will ever get.
+  const creating = useRef<HTMLCanvasElement | null>(null);
   const payload = useRef<Uint8Array | null>(null);
   const hold = useRef(0);
   const taskId = useRef(0);
+  const taskGen = useRef(0);
   const [taskReport, setTaskReport] = useState<Report | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportReport, setExportReport] = useState<Report | null>(null);
   const [arrivedKey, setArrivedKey] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const frame = useRef(0);
   const openSeq = useRef(0);
+  // spawn_blocking start order is not FIFO — serialize the invokes so the
+  // backend takes/creates tasks in the order the tickets were issued.
+  const startChain = useRef<Promise<unknown>>(Promise.resolve());
+  const issuedSeq = useRef(0);
   const [options, setOptions] = useState<Record<string, string>>({});
   const optionsRef = useRef(options);
   const paintRef = useRef("");
@@ -358,6 +431,18 @@ export function AnalysisView({
   const [hidden, setHidden] = useState<string[]>([]);
   const [meta, setMeta] = useState<PlotHeader | null>(null);
   const metaRef = useRef<PlotHeader | null>(null);
+  const liveRef = useRef(true);
+  const openingRef = useRef(false);
+  const scannerPickRef = useRef(false);
+  const scannerSeq = useRef(0);
+  const bdlPickRef = useRef(false);
+  const bdlSeq = useRef(0);
+  useEffect(() => {
+    liveRef.current = true;
+    return () => {
+      liveRef.current = false;
+    };
+  }, []);
   const [settled, setSettled] = useState(0);
   const scrubControl = meta?.controls.find((control) => control.kind === "scrub");
   const wasOn = useRef(false);
@@ -367,7 +452,14 @@ export function AnalysisView({
     scrubControl?.value,
     settled,
     (text) => {
-      setOptions((current) => (current.scrub === text ? current : { ...current, scrub: text }));
+      if (optionsRef.current.scrub === text) {
+        // Same text means no task runs to bump settled — release
+        // useScrub's pending here or every later commit is dropped. The
+        // check lives outside the updater so a re-run cannot double-bump.
+        setSettled((count) => count + 1);
+        return;
+      }
+      setOptions((current) => ({ ...current, scrub: text }));
     },
     viewId === "timeline" || viewId === "distribution",
     (next) => {
@@ -381,6 +473,14 @@ export function AnalysisView({
   const [studyPath, setStudyPath] = useState<string | null>(null);
   const [study, setStudy] = useState<string | null>(null);
   const [scanners, setScanners] = useState<{ label: string; folder: string }[]>([]);
+  const [bdls, setBdls] = useState<{ label: string; file: string }[]>([]);
+  // gridTheme() runs DOM probes — memoize it instead of re-probing on
+  // every poll-driven render.
+  const editorTheme = useMemo(() => gridTheme(), []);
+  const exportArgsRef = useRef({ studyPath, scanners, bdls, sessions, hidden, folder });
+  useEffect(() => {
+    exportArgsRef.current = { studyPath, scanners, bdls, sessions, hidden, folder };
+  });
   const [size, setSize] = useState({ width: 960, height: 640 });
   const shown = (meta?.panels.length ?? 0) > 0;
   const viewRef = useRef(viewId);
@@ -401,11 +501,98 @@ export function AnalysisView({
     if (viewId !== "volumetric") {
       return;
     }
+    let live = true;
+    const listed_at = scannerSeq.current;
     void invoke<{ scanners: { label: string; folder: string }[] }>("scan_kit_scanners", {
       action: "list",
     })
-      .then((listed) => setScanners(listed.scanners))
-      .catch(() => setScanners([]));
+      .then((listed) => {
+        // A register-add that resolved first owns the registry — this
+        // list was issued before it and would restore the stale set.
+        if (live && scannerSeq.current === listed_at) {
+          // A fresh array per resolve would restart the task effect below -
+          // only adopt it when the content actually changed.
+          setScanners((prev) =>
+            JSON.stringify(prev) === JSON.stringify(listed.scanners) ? prev : listed.scanners,
+          );
+        }
+      })
+      .catch((reason: unknown) => {
+        if (live) {
+          // A store failure is not an empty registry - keep the loaded list
+          // and log the error instead of silently dropping custom scanners.
+          logError(reason);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [viewId]);
+
+  // Keyed by study — a closed or swapped study never shows the previous
+  // scan's rows, and the effect never needs a synchronous reset.
+  const [suggestions, setSuggestions] = useState<{
+    study: string;
+    rows: { session_id: string; beam: number; explained: number; spots: number }[];
+  } | null>(null);
+  useEffect(() => {
+    if (viewId !== "volumetric" || studyPath == null || libraryCandidates == null) {
+      return;
+    }
+    let live = true;
+    void invoke<{
+      suggestions: { session_id: string; beam: number; explained: number; spots: number }[];
+    }>("scan_kit_associate", {
+      path: folder,
+      study: studyPath,
+      sessionIds: [...libraryCandidates],
+    })
+      .then((ranked) => {
+        if (live) {
+          setSuggestions({
+            study: studyPath,
+            rows: ranked.suggestions.filter((row) => row.explained > 0).slice(0, 8),
+          });
+        }
+      })
+      .catch((reason: unknown) => {
+        if (live) {
+          logError(reason);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [viewId, studyPath, folder, libraryCandidates]);
+  const shownSuggestions =
+    suggestions != null && studyPath != null && suggestions.study === studyPath
+      ? suggestions.rows
+      : [];
+
+  useEffect(() => {
+    if (viewId !== "volumetric") {
+      return;
+    }
+    let live = true;
+    const listed_at = bdlSeq.current;
+    void invoke<{ bdls: { label: string; file: string }[] }>("scan_kit_bdls", {
+      action: "list",
+    })
+      .then((listed) => {
+        if (live && bdlSeq.current === listed_at) {
+          setBdls((prev) =>
+            JSON.stringify(prev) === JSON.stringify(listed.bdls) ? prev : listed.bdls,
+          );
+        }
+      })
+      .catch((reason: unknown) => {
+        if (live) {
+          logError(reason);
+        }
+      });
+    return () => {
+      live = false;
+    };
   }, [viewId]);
 
   const requestDraw = () => {
@@ -438,7 +625,7 @@ export function AnalysisView({
     const rect = node.getBoundingClientRect();
     const next = backingSize(rect.width, rect.height, window.devicePixelRatio);
     // The plotter configures the drawing buffer. Assigning width here resets it.
-    if (plotter.current == null && (node.width !== next.width || node.height !== next.height)) {
+    if (plotter.current == null && creating.current !== node && (node.width !== next.width || node.height !== next.height)) {
       node.width = next.width;
       node.height = next.height;
     }
@@ -517,7 +704,6 @@ export function AnalysisView({
     if (bytes == null) {
       return { painted: "", stop: true };
     }
-    picture.current = bytes;
     try {
       if (index == null || plotWasm == null) {
         plot.load(bytes);
@@ -548,6 +734,9 @@ export function AnalysisView({
         fitCanvas();
       }
       plot.render();
+      // Only a successful paint may become the fallback picture — stashing
+      // bad bytes here re-threw them on every cell's retry.
+      picture.current = bytes;
       payload.current = null;
       return { painted, stop: false };
     } catch (reason) {
@@ -562,16 +751,25 @@ export function AnalysisView({
         setLineEpoch((epoch) => epoch + 1);
         return { painted: "", stop: true };
       }
+      // A full-lines recalculation is already in flight — another cell
+      // hitting the same missing-lines payload is the expected retry path,
+      // not a new failure.
+      if (missing && askedLines.current) {
+        return { painted: "", stop: true };
+      }
+      // Drop the bad bytes — each DoseCell's onReady retries this paint, and
+      // keeping the payload would re-throw (and re-toast) per cell.
+      payload.current = null;
       notifyError(messageOf(reason), "analysis");
       return { painted: "", stop: true };
     }
   };
 
   const loadPayload = (): string => {
-    if (payload.current != null) {
-      picture.current = payload.current;
-    }
-    if (picture.current == null) {
+    // No promotion: loadPlot reads payload.current first and only the
+    // success path may write picture.current — promoting here would stash
+    // bad bytes where the catch's payload.current = null can't reach them.
+    if (picture.current == null && payload.current == null) {
       return "";
     }
     const jobs: [Plotter, number | null][] =
@@ -616,7 +814,12 @@ export function AnalysisView({
 
   useEffect(() => {
     if (viewId === "volumetric") {
-      return;
+      // The dose path also schedules requestDraw — never leave a queued
+      // frame to fire on an unmounted view.
+      return () => {
+        cancelAnimationFrame(frame.current);
+        frame.current = 0;
+      };
     }
     const node = canvas.current;
     // The canvas stays in the tree while hidden. A surface created at that
@@ -627,9 +830,17 @@ export function AnalysisView({
     let live = true;
     const observer = new ResizeObserver(fitCanvas);
     observer.observe(node);
+    const unwatchDpr = watchDpr(fitCanvas);
     fitCanvas();
+    creating.current = node;
+    const settle = () => {
+      if (creating.current === node) {
+        creating.current = null;
+      }
+    };
     plotterFor(node)
       .then((plot) => {
+        settle();
         if (!live) {
           return;
         }
@@ -638,11 +849,19 @@ export function AnalysisView({
         fitCanvas();
         loadPayload();
       })
-      .catch((reason: unknown) => notifyError(messageOf(reason), "analysis"));
+      .catch((reason: unknown) => {
+        settle();
+        notifyError(messageOf(reason), "analysis");
+      });
     return () => {
       live = false;
       observer.disconnect();
+      unwatchDpr();
+      creating.current = null;
       plotter.current = null;
+      // Free the device now — WebPlot::drop runs device.destroy but only on
+      // GC, and a switched-back view must not reuse a stale cache entry.
+      releasePlotter(node);
       cancelAnimationFrame(frame.current);
       frame.current = 0;
     };
@@ -656,8 +875,12 @@ export function AnalysisView({
   }, [shown, viewId]);
 
   const orderKey = sessions.map((session) => session.id).join("\0");
-  const hiddenKey = hidden.join("\0");
-  const sceneKey = viewId === "volumetric" ? JSON.stringify(sceneOptions(options)) : options;
+  const hiddenKey = [...hidden].sort().join("\0");
+  const sceneKey = viewId === "volumetric" ? JSON.stringify(sceneOptions(options, studyPath != null)) : options;
+  // The scanner list is only sent with a study — outside the volumetric
+  // view a registry load must not restart the task or shift the request key.
+  const scannerKey = studyPath != null ? JSON.stringify(scanners) : "";
+  const bdlKey = studyPath != null ? JSON.stringify(bdls) : "";
   const pictureKey = JSON.stringify([
     viewId,
     folder,
@@ -665,12 +888,74 @@ export function AnalysisView({
     hiddenKey,
     sceneKey,
     studyPath ?? "",
-    scanners,
+    scannerKey,
+    bdlKey,
     plotHost,
   ]);
   const requestKey = JSON.stringify([pictureKey, lineEpoch]);
   const loading = arrivedKey !== requestKey || opening;
   usePageLoad(loading, taskReport?.done ?? 0, taskReport?.total ?? 0);
+  // Export progress is its own hairline entry — sharing taskReport would let an
+  // export overwrite (or erase) the plot task's reported progress.
+  usePageLoad(exportBusy, exportReport?.done ?? 0, exportReport?.total ?? 0);
+  const exportBusyRef = useRef(false);
+  const runExport = (
+    view: "write_dose" | "write_report",
+    dest: string,
+    extra?: Record<string, string>,
+  ) => {
+    // Both exports share one backend slot — a second start cancels the first
+    // silently. exportBusy gates the buttons but updates a render late, so a
+    // non-modal dialog can still double-fire; the ref is synchronous.
+    if (exportBusyRef.current) {
+      return;
+    }
+    exportBusyRef.current = true;
+    setExportBusy(true);
+    void driveTask(
+      {
+        view,
+        path: exportArgsRef.current.folder,
+        sessionIds: shownSessionIds(
+          exportArgsRef.current.sessions.map((session) => session.id),
+          exportArgsRef.current.hidden,
+        ),
+        options: {
+          ...optionsRef.current,
+          study: exportArgsRef.current.studyPath,
+          scanners: JSON.stringify(exportArgsRef.current.scanners),
+          bdls: JSON.stringify(exportArgsRef.current.bdls),
+          dest,
+          ...extra,
+        },
+        background: [],
+        foreground: [],
+        palette: [],
+      },
+      (report) => setExportReport(report.finished ? null : report),
+      // stop: () => false is deliberate — an export is a write task, so it
+      // finishes even if the view unmounts; liveRef suppresses the toasts.
+      () => false,
+    )
+      .then((ran) => {
+        setExportReport(null);
+        if (liveRef.current && ran) {
+          notifySaved(dest, { title: view === "write_dose" ? "Dose exported" : "Report exported" });
+        }
+      })
+      .catch((reason: unknown) => {
+        setExportReport(null);
+        // A dead instance's export-cancelled toast is routine supersession,
+        // not an error the user needs.
+        if (liveRef.current) {
+          notifyError(reason);
+        }
+      })
+      .finally(() => {
+        exportBusyRef.current = false;
+        setExportBusy(false);
+      });
+  };
   useEffect(() => {
     optionsRef.current = options;
   }, [options]);
@@ -702,7 +987,8 @@ export function AnalysisView({
       }
       if (viewId === "volumetric" && studyPath != null) {
         plotOptions.study = studyPath;
-        plotOptions.scanners = JSON.stringify(scanners);
+        plotOptions.scanners = scannerKey;
+        plotOptions.bdls = bdlKey;
       }
       if (lineToken.current !== "") {
         plotOptions._lines = lineToken.current;
@@ -711,39 +997,79 @@ export function AnalysisView({
         setQuiet(null);
       }
       setPlotError(null);
+      let polledTask: number | undefined;
+      let polledGeneration: number | undefined;
       void (async () => {
-        const started = await invoke<{ task: number; generation: number }>("scan_kit_start", {
-          view: viewId,
-          path: folder,
-          sessionIds: shown,
-          options: plotOptions,
-          background: parseColor(tokenColor("--background")),
-          foreground: parseColor(tokenColor("--foreground")),
-          palette: palette(order, shown),
-        });
+        issuedSeq.current = ticket;
+        const run = () =>
+          invoke<{ task: number; generation: number }>("scan_kit_start", {
+            view: viewId,
+            path: folder,
+            sessionIds: shown,
+            options: plotOptions,
+            background: parseColor(tokenColor("--background")),
+            foreground: parseColor(tokenColor("--foreground")),
+            palette: palette(order, shown),
+          });
+        startChain.current = startChain.current.then(run, run);
+        const started = (await startChain.current) as {
+          task: number;
+          generation: number;
+          superseded?: boolean;
+        };
+        // A superseded ticket belongs to another view's task — polling it
+        // would settle this view on unrelated work. It is not ours to
+        // cancel either; the owner is still using it.
+        if (started.superseded) {
+          // The start lost the slot race and has no ticket to poll - settle
+          // or the view sweeps "Loading plot" forever. Releasing useScrub's
+          // pending latch too, or every later commit is silently dropped.
+          // But a stale run must not settle the live ticket's latch or stamp
+          // its requestKey as arrived.
+          if (!stop && openSeq.current === ticket) {
+            setArrivedKey(requestKey);
+            setSettled((count) => count + 1);
+          }
+          return;
+        }
         if (stop || openSeq.current !== ticket) {
           const id = started.task;
-          // The replacement start may already have retargeted this same task.
-          // Cancelling now would drop that calculation and leave the bar idle.
+          // The replacement start may already have retargeted this same task —
+          // and when a newer start was issued, its own backend start will
+          // replace the slot, so a client cancel here can only kill work it
+          // would have kept. Cancelling now would drop that calculation and
+          // leave the bar idle.
           queueMicrotask(() => {
-            if (taskId.current === id) {
+            if (taskId.current === id || issuedSeq.current > ticket) {
               return;
             }
-            void invoke("scan_kit_cancel", { task: id });
+            void invoke("scan_kit_cancel", {
+              task: id,
+              generation: started.generation,
+            }).catch(() => {});
           });
           return;
         }
         taskId.current = started.task;
+        taskGen.current = started.generation;
+        polledTask = started.task;
+        polledGeneration = started.generation;
         let misses = 0;
         for (;;) {
           if (stop || openSeq.current !== ticket) {
             return;
           }
-          const raw = await invoke<ArrayBuffer | Uint8Array>("scan_kit_poll", { task: started.task });
+          const raw = await invoke<ArrayBuffer | Uint8Array>("scan_kit_poll", {
+            task: started.task,
+            generation: started.generation,
+          });
           if (stop || openSeq.current !== ticket) {
             return;
           }
           const parsed = parsePoll(bytesOf(raw));
+          if (parsed.report == null || typeof parsed.report !== "object") {
+            throw new Error("bad poll frame");
+          }
           if (!acceptReport(parsed.report, started.task, started.generation)) {
             // A removed task comes back under another generation. Polling it
             // again fills memory and the bar never settles.
@@ -823,6 +1149,21 @@ export function AnalysisView({
           await new Promise((resolve) => window.setTimeout(resolve, parsed.payload == null ? 40 : 0));
         }
       })().catch((reason: unknown) => {
+        // Unmounted/superseded — the cleanup already cancelled; a late
+        // rejection is not an error worth toasting.
+        if (stop) {
+          return;
+        }
+        // A poll rejection leaves the task registered — cancel the task this
+        // chain was polling, but only while it still owns the slot: the plot
+        // slot reuses task ids on retarget, so a superseded ticket's cancel
+        // would kill its successor's live task.
+        if (polledTask != null && polledGeneration != null && openSeq.current === ticket) {
+          void invoke("scan_kit_cancel", {
+            task: polledTask,
+            generation: polledGeneration,
+          }).catch(() => {});
+        }
         if (openSeq.current === ticket) {
           const message = messageOf(reason);
           setArrivedKey(requestKey);
@@ -839,11 +1180,14 @@ export function AnalysisView({
       queueMicrotask(() => {
         if (hold.current === mine && id !== 0) {
           taskId.current = 0;
-          void invoke("scan_kit_cancel", { task: id });
+          // Pass the generation — the id can already be a retargeted
+          // successor's, and a ticket-less cancel would kill it.
+          void invoke("scan_kit_cancel", { task: id, generation: taskGen.current }).catch(() => {});
+          taskGen.current = 0;
         }
       });
     };
-  }, [viewId, folder, orderKey, hiddenKey, sceneKey, studyPath, scanners, lineEpoch, plotHost, requestKey]);
+  }, [viewId, folder, orderKey, hiddenKey, sceneKey, studyPath, scannerKey, bdlKey, lineEpoch, plotHost, requestKey]);
 
   useEffect(() => {
     if (viewId === "volumetric") {
@@ -853,7 +1197,7 @@ export function AnalysisView({
     if (node == null) {
       return;
     }
-    let dragging = false;
+    let dragId: number | null = null;
     const locate = (event: { clientX: number; clientY: number }) => {
       const rect = node.getBoundingClientRect();
       const sx = rect.width > 0 ? node.width / rect.width : 1;
@@ -872,15 +1216,20 @@ export function AnalysisView({
       requestDraw();
     };
     const onDown = (event: PointerEvent) => {
-      dragging = true;
+      if (event.button !== 0 || dragId !== null) {
+        return;
+      }
+      dragId = event.pointerId;
       node.setPointerCapture(event.pointerId);
       node.focus({ preventScroll: true });
     };
-    const onUp = () => {
-      dragging = false;
+    const onUp = (event: PointerEvent) => {
+      if (event.pointerId === dragId) {
+        dragId = null;
+      }
     };
     const onMove = (event: PointerEvent) => {
-      if (!dragging) {
+      if (event.pointerId !== dragId) {
         return;
       }
       const point = locate(event);
@@ -899,6 +1248,10 @@ export function AnalysisView({
       requestDraw();
     };
     const onKey = (event: KeyboardEvent) => {
+      // Ctrl+1/6 are the app's tab chords — the camera must not claim them.
+      if (event.ctrlKey && (event.key === "1" || event.key === "6")) {
+        return;
+      }
       const used = plotter.current?.dose_key(event.key, event.ctrlKey) ?? false;
       if (!used) {
         return;
@@ -928,37 +1281,12 @@ export function AnalysisView({
       node.removeEventListener("keydown", onKey);
       node.removeEventListener("contextmenu", onMenu);
     };
-  }, [viewId, shown]);
+    // `shown` is not read here — depending on it rebuilds the listeners
+    // (and resets the local drag flag) mid-gesture on every poll flip.
+  }, [viewId]);
 
   const controls = meta?.controls ?? [];
-  const resolved: Record<string, string> = {};
-  for (const control of controls) {
-    const stored = options[control.id];
-    if (control.kind === "segments") {
-      resolved[control.id] = stored != null && parseSegments(stored) != null ? stored : control.value;
-      continue;
-    }
-    if (control.kind === "range") {
-      const numeric = Number(stored);
-      resolved[control.id] = stored != null && Number.isFinite(numeric) ? stored : control.value;
-      continue;
-    }
-    if (control.kind === "number") {
-      const numeric = Number(String(stored ?? "").replace(/mm/gi, "").trim());
-      resolved[control.id] =
-        stored != null && Number.isFinite(numeric) ? formatMm(numeric) : control.value;
-      continue;
-    }
-    if (control.kind === "text") {
-      resolved[control.id] = stored != null && stored.trim().length > 0 ? stored : control.value;
-      continue;
-    }
-    const match =
-      stored == null
-        ? undefined
-        : control.options.find((option) => option.label === stored || option.id === stored);
-    resolved[control.id] = match != null ? match.label : control.value;
-  }
+  const resolved = resolveOptions(controls, options);
   const dosePaint = viewId === "volumetric" ? paintSpec(resolved, options) : "";
   useEffect(() => {
     paintRef.current = dosePaint;
@@ -996,6 +1324,24 @@ export function AnalysisView({
   const sections = controlSections(controls).filter(
     (section) => viewId !== "volumetric" || (section.title !== "Cell" && section.title !== "Plot"),
   );
+  // Options that name a structure or fraction by position belong to the
+  // study that was open when they were picked - a new study must not
+  // inherit them.
+  const clearStudyOptions = () => {
+    setOptions((current) => {
+      const next = { ...current };
+      for (const key of Object.keys(next)) {
+        if (
+          key.startsWith("roi") ||
+          ["goals", "fraction", "beams", "segment", "scanner"].includes(key)
+        ) {
+          delete next[key];
+        }
+      }
+      optionsRef.current = next;
+      return next;
+    });
+  };
   const apply = (id: string, value: string) => {
     const held = optionsRef.current[id];
     // The control echoes the value already on screen when its header arrives.
@@ -1003,9 +1349,25 @@ export function AnalysisView({
     if (held === value || (held == null && resolved[id] === value)) {
       return;
     }
-    const next = applyOption(optionsRef.current, resolved, grains.current, id, value);
-    optionsRef.current = next;
-    setOptions(next);
+    setOptions((current) => {
+      // Two applies batched into one commit: the render-time `resolved`
+      // describes the first apply's options, not `current` — recompute it.
+      const latest = resolveOptions(metaRef.current?.controls ?? [], current);
+      const next = applyOption(current, latest, grains.current, id, value);
+      // The backend swaps cells positionally: the first stored "3D" keeps
+      // the slot and the loser's option still says "3D" while drawing the
+      // displaced view. Write the swap through so the select stays true.
+      if (id.startsWith("cell") && value === "3D") {
+        const holder = ["cell0", "cell1", "cell2", "cell3"].find(
+          (cell) => cell !== id && next[cell] === "3D",
+        );
+        if (holder != null) {
+          next[holder] = latest[id] ?? "Axial";
+        }
+      }
+      optionsRef.current = next;
+      return next;
+    });
     const panel = id === "plot0" ? 4 : id === "plot1" ? 5 : -1;
     if (panel >= 0 && localLinePlot(value)) {
       const plot = viewId === "volumetric" ? dosePlots.current[panel] : plotter.current;
@@ -1234,7 +1596,7 @@ export function AnalysisView({
             columns={columns}
             rows={gridRows.length}
             getCellContent={getCellContent}
-            theme={gridTheme()}
+            theme={editorTheme}
             rowMarkers="none"
             onColumnResize={onColumnResize}
           />
@@ -1251,6 +1613,7 @@ export function AnalysisView({
             resolved={resolved}
             plots={dosePlots}
             acquire={plotterFor}
+            release={releasePlotter}
             onChange={apply}
             onAction={(panel, action) => {
               dosePlots.current[panel]?.dose_action(panel, action);
@@ -1340,6 +1703,7 @@ export function AnalysisView({
         {viewId === "volumetric" ? (
           <Button
             variant="outline"
+            disabled={opening}
             onClick={() => {
               void invoke<{ save_dir: string | null }>("scan_kit_phantom_catalog")
                 .catch(() => ({ save_dir: null }))
@@ -1351,21 +1715,34 @@ export function AnalysisView({
                   }),
                 )
                 .then((selected) => {
-                if (typeof selected !== "string") {
+                // `opening` here is a stale render closure — the dialog is
+                // non-modal, so gate the second click on the ref instead.
+                if (typeof selected !== "string" || openingRef.current) {
                   return;
                 }
+                openingRef.current = true;
                 setOpening(true);
                 void invoke<{ report: string }>("scan_kit_open_study", { path: selected })
                   .then((opened) => {
+                    openingRef.current = false;
+                    if (!liveRef.current) {
+                      return;
+                    }
                     setStudyPath(selected);
                     setStudy(opened.report);
+                    clearStudyOptions();
                     setOpening(false);
                   })
                   .catch((reason: unknown) => {
+                    openingRef.current = false;
+                    if (!liveRef.current) {
+                      return;
+                    }
                     setOpening(false);
                     notifyError(reason);
                   });
-              });
+              })
+                .catch((reason: unknown) => notifyError(reason));
             }}
           >
             Open Study
@@ -1374,20 +1751,56 @@ export function AnalysisView({
         {viewId === "volumetric" && studyPath != null ? (
           <Button
             variant="outline"
+            disabled={opening}
             onClick={() => {
               setStudyPath(null);
               setStudy(null);
+              clearStudyOptions();
             }}
           >
             Close Study
           </Button>
         ) : null}
+        {viewId === "volumetric" && studyPath != null && shownSuggestions.length > 0 ? (
+          <FieldSet className="gap-2 rounded-lg border border-border p-3">
+            <FieldLegend variant="label">Suggested deliveries</FieldLegend>
+            {shownSuggestions.map((row) => {
+              const added = sessions.some((session) => session.id === row.session_id);
+              return (
+                <div key={row.session_id} className="flex items-center justify-between gap-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate" title={row.session_id}>
+                    {row.session_id}
+                  </span>
+                  <span className="text-muted-foreground whitespace-nowrap">
+                    beam {row.beam}, {row.explained}/{row.spots}
+                  </span>
+                  {added ? (
+                    <span className="text-muted-foreground">added</span>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={onAddSession == null}
+                      onClick={() => onAddSession?.(row.session_id)}
+                    >
+                      Add
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </FieldSet>
+        ) : null}
         {viewId === "volumetric" ? (
           <Button
             variant="outline"
             onClick={() => {
-              void open({ directory: true, title: "MCsquare scanner folder" }).then(
-                (selected) => {
+              if (scannerPickRef.current) {
+                return;
+              }
+              scannerPickRef.current = true;
+              void open({ directory: true, title: "MCsquare scanner folder" })
+                .then((selected) => {
                   if (typeof selected !== "string") {
                     return;
                   }
@@ -1395,10 +1808,18 @@ export function AnalysisView({
                     "scan_kit_scanners",
                     { action: "add", folder: selected },
                   )
-                    .then((listed) => setScanners(listed.scanners))
+                    .then((listed) => {
+                      if (liveRef.current) {
+                        scannerSeq.current += 1;
+                        setScanners(listed.scanners);
+                      }
+                    })
                     .catch((reason: unknown) => notifyError(reason));
-                },
-              );
+                })
+                .catch((reason: unknown) => notifyError(reason))
+                .finally(() => {
+                  scannerPickRef.current = false;
+                });
             }}
           >
             Register scanner
@@ -1408,27 +1829,54 @@ export function AnalysisView({
           <Button
             variant="outline"
             onClick={() => {
+              if (bdlPickRef.current) {
+                return;
+              }
+              bdlPickRef.current = true;
               void open({
+                title: "Beam model (BDL) file",
+                filters: [{ name: "Beam model", extensions: ["txt"] }],
+              })
+                .then((selected) => {
+                  if (typeof selected !== "string") {
+                    return;
+                  }
+                  void invoke<{ bdls: { label: string; file: string }[] }>(
+                    "scan_kit_bdls",
+                    { action: "add", file: selected },
+                  )
+                    .then((listed) => {
+                      if (liveRef.current) {
+                        bdlSeq.current += 1;
+                        setBdls(listed.bdls);
+                      }
+                    })
+                    .catch((reason: unknown) => notifyError(reason));
+                })
+                .catch((reason: unknown) => notifyError(reason))
+                .finally(() => {
+                  bdlPickRef.current = false;
+                });
+            }}
+          >
+            Register beam model
+          </Button>
+        ) : null}
+        {viewId === "volumetric" && studyPath != null ? (
+          <Button
+            variant="outline"
+            disabled={exportBusy}
+            onClick={() => {
+              void save({
                 defaultPath: "qa.pdf",
                 filters: [{ name: "PDF report", extensions: ["pdf"] }],
               }).then((selected) => {
                 if (typeof selected !== "string") {
                   return;
                 }
-                void invoke("scan_kit_write_report", {
-                  path: folder,
-                  sessionIds: shownSessionIds(
-                    sessions.map((session) => session.id),
-                    hidden,
-                  ),
-                  options: {
-                    ...optionsRef.current,
-                    study: studyPath,
-                    scanners: JSON.stringify(scanners),
-                  },
-                  dest: selected,
-                }).catch((reason: unknown) => notifyError(reason));
-              });
+                runExport("write_report", selected);
+              })
+                .catch((reason: unknown) => notifyError(reason));
             }}
           >
             Export report
@@ -1437,29 +1885,20 @@ export function AnalysisView({
         {viewId === "volumetric" && studyPath != null ? (
           <Button
             variant="outline"
+            disabled={exportBusy}
             onClick={() => {
-              void open({
+              void save({
                 defaultPath: "dose.dcm",
                 filters: [{ name: "DICOM dose", extensions: ["dcm"] }],
               }).then((selected) => {
                 if (typeof selected !== "string") {
                   return;
                 }
-                void invoke("scan_kit_write_dose", {
-                  path: folder,
-                  sessionIds: shownSessionIds(
-                    sessions.map((session) => session.id),
-                    hidden,
-                  ),
-                  options: {
-                    ...optionsRef.current,
-                    study: studyPath,
-                    scanners: JSON.stringify(scanners),
-                  },
-                  dest: selected,
+                runExport("write_dose", selected, {
                   description: "scan-kit MC",
-                }).catch((reason: unknown) => notifyError(reason));
-              });
+                });
+              })
+                .catch((reason: unknown) => notifyError(reason));
             }}
           >
             Export dose

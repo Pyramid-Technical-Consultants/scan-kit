@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LoaderCircle, Radar } from "lucide-react";
 
@@ -38,7 +38,8 @@ function label(part: unknown): string {
 
 /** Subnet to scan, derived from the typed host or the IGX default subnet. */
 function defaultSubnet(host: string): string {
-  const match = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/.exec(host.trim());
+  // URL-form hosts ("http://10.4.2.55/io/") have no octet at position 0.
+  const match = /(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/.exec(host.trim());
   return match ? `${match[1]}.0/24` : "192.168.100.0/24";
 }
 
@@ -57,20 +58,39 @@ export function DevicePicker({
   const [scanOpen, setScanOpen] = useState(false);
   const [subnet, setSubnet] = useState(() => defaultSubnet(value));
   const [scanning, setScanning] = useState(false);
-  const [hits, setHits] = useState<DiscoveredDevice[] | null>(null);
+  const [hits, setHits] = useState<{ subnet: string; devices: DiscoveredDevice[] } | null>(null);
+
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   async function scan() {
     setScanning(true);
+    const scanned = subnet.trim();
     try {
       const result = await invoke<{ devices: DiscoveredDevice[] }>("scan_kit_discover_subnet", {
-        subnet: subnet.trim(),
+        subnet: scanned,
       });
-      setHits(result.devices);
+      if (!mounted.current) {
+        return;
+      }
+      // Remember which subnet produced these — a scan resolving after the
+      // field was edited must not list hits under the new range.
+      setHits({ subnet: scanned, devices: result.devices });
     } catch (error) {
+      if (!mounted.current) {
+        return;
+      }
       setHits(null);
       notifyError(error);
     } finally {
-      setScanning(false);
+      if (mounted.current) {
+        setScanning(false);
+      }
     }
   }
 
@@ -90,7 +110,7 @@ export function DevicePicker({
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !busy && !event.nativeEvent.isComposing) {
               onConnect();
             }
           }}
@@ -121,9 +141,15 @@ export function DevicePicker({
             <InputGroupInput
               value={subnet}
               placeholder="192.168.100.0/24"
-              onChange={(event) => setSubnet(event.target.value)}
+              onChange={(event) => {
+                setSubnet(event.target.value);
+                // Hits belong to the subnet that produced them — drop them
+                // when it changes so stale results aren't listed under a
+                // new (or still scanning) range.
+                setHits(null);
+              }}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
+                if (event.key === "Enter" && !scanning && !event.nativeEvent.isComposing) {
                   void scan();
                 }
               }}
@@ -134,12 +160,12 @@ export function DevicePicker({
               </InputGroupButton>
             </InputGroupAddon>
           </InputGroup>
-          {hits !== null ? (
-            hits.length === 0 ? (
+          {hits !== null && hits.subnet === subnet.trim() ? (
+            hits.devices.length === 0 ? (
               <p className="px-1 text-sm text-muted-foreground">No devices found on {subnet}.</p>
             ) : (
               <ul className="flex flex-col">
-                {hits.map((hit) => {
+                {hits.devices.map((hit) => {
                   const detail = [label(hit.device_type), label(hit.version)]
                     .filter(Boolean)
                     .join(" · ");

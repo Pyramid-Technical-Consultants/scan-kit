@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -14,15 +14,15 @@ type Choice = { value: string; label: string };
 type Params = {
   phantom: string;
   position: string;
-  pixel: number;
-  slice: number;
+  pixel: number | string;
+  slice: number | string;
   energies: number[];
-  gantry: number;
-  couch: number;
-  spot_pitch: number;
-  range_shifter_wet: number;
-  mu_per_spot: number;
-  fractions: number;
+  gantry: number | string;
+  couch: number | string;
+  spot_pitch: number | string;
+  range_shifter_wet: number | string;
+  mu_per_spot: number | string;
+  fractions: number | string;
 };
 type Catalog = {
   phantoms: Choice[];
@@ -42,21 +42,44 @@ export function PhantomSynthesis() {
   const [status, setStatus] = useState(IDLE);
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(true);
+  // catalog.save_dir is a mount-time value — a successful write moves the
+  // remembered dir and the next dialog should follow.
+  const [writtenDir, setWrittenDir] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  // A failed catalog load used to render a permanently blank tab — the pane
+  // is keepMounted, so nothing ever re-asked for it.
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogRetry, setCatalogRetry] = useState(0);
+  const writeBusy = useRef(false);
+  const paramsRef = useRef(params);
+  useLayoutEffect(() => {
+    paramsRef.current = params;
+  }, [params]);
   usePageLoad(waiting || busy || previewing);
 
   useEffect(() => {
+    let live = true;
     void invoke<Catalog>("scan_kit_phantom_catalog")
       .then((next) => {
+        if (!live) {
+          return;
+        }
         setCatalog(next);
         setParams(next.defaults);
         setWaiting(false);
       })
       .catch((reason: unknown) => {
+        if (!live) {
+          return;
+        }
         setWaiting(false);
+        setCatalogError(reason instanceof Error ? reason.message : String(reason));
         notifyError(reason);
       });
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [catalogRetry]);
 
   useEffect(() => {
     if (params == null) {
@@ -84,43 +107,72 @@ export function PhantomSynthesis() {
             setPreviewing(false);
           }
         });
-    }, 0);
+    }, 250);
     return () => {
       cancel = true;
       window.clearTimeout(arm);
+      // A cancelled request's finally skips the clear — drop the hairline
+      // during the debounce gap or it stays lit until the next preview ends.
+      setPreviewing(false);
     };
   }, [params]);
 
   if (catalog == null || params == null) {
-    return null;
+    return catalogError == null ? null : (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+        <p className="text-muted-foreground text-sm">{catalogError}</p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setWaiting(true);
+            setCatalogError(null);
+            setCatalogRetry((n) => n + 1);
+          }}
+        >
+          Retry
+        </Button>
+      </div>
+    );
   }
 
   const energies = [...catalog.energies].reverse();
   const selected = params.energies;
 
   async function writeStudy() {
-    if (params == null) {
+    // The dialog resolves before busy arms — without this a double-click
+    // opens two dialogs and writes the study twice.
+    if (writeBusy.current || params == null) {
       return;
     }
+    writeBusy.current = true;
     const selectedDir = await open({
       directory: true,
       title: "Folder for the synthetic study",
-      defaultPath: parentDir(catalog?.save_dir ?? null),
+      defaultPath: parentDir(writtenDir ?? catalog?.save_dir ?? null),
+    }).catch((reason: unknown) => {
+      notifyError(reason);
+      return null;
     });
     if (typeof selectedDir !== "string") {
+      writeBusy.current = false;
       return;
     }
     setBusy(true);
     try {
+      // Field edits can land while the native dialog is open — write the
+      // freshest params, not the pre-dialog snapshot.
       const written = await invoke<{ status: string; folder: string }>("scan_kit_write_phantom", {
         parent: selectedDir,
-        params,
+        params: paramsRef.current,
       });
       setStatus(written.status);
+      setWrittenDir(parentDir(written.folder) ?? null);
       notifySaved(written.folder, { title: "Study written", folder: true });
     } catch (reason: unknown) {
       notifyError(reason);
     } finally {
+      writeBusy.current = false;
       setBusy(false);
     }
   }
@@ -153,13 +205,13 @@ export function PhantomSynthesis() {
           param={{ label: "Pixel Spacing (mm)", kind: "float", step: 0.25 }}
           value={params.pixel}
           finiteOnly
-          onChange={(pixel) => setParams({ ...params, pixel: Number(pixel) })}
+          onChange={(pixel) => setParams({ ...params, pixel: pixel as Params["pixel"] })}
         />
         <CatalogField
           param={{ label: "Slice Thickness (mm)", kind: "float", step: 0.5 }}
           value={params.slice}
           finiteOnly
-          onChange={(slice) => setParams({ ...params, slice: Number(slice) })}
+          onChange={(slice) => setParams({ ...params, slice: slice as Params["slice"] })}
         />
         <Field>
           <FieldLabel>Energy Layers (MeV)</FieldLabel>
@@ -183,7 +235,7 @@ export function PhantomSynthesis() {
             >
               10 MeV
             </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => setEnergies([140, 130, 120])}>
+            <Button type="button" size="sm" variant="outline" onClick={() => setEnergies([140, 130, 120].filter((energy) => catalog.energies.includes(energy)))}>
               140–120
             </Button>
           </div>
@@ -217,37 +269,37 @@ export function PhantomSynthesis() {
           param={{ label: "Gantry Angle (°)", kind: "float", step: 15 }}
           value={params.gantry}
           finiteOnly
-          onChange={(gantry) => setParams({ ...params, gantry: Number(gantry) })}
+          onChange={(gantry) => setParams({ ...params, gantry: gantry as Params["gantry"] })}
         />
         <CatalogField
           param={{ label: "Couch Angle (°)", kind: "float", step: 15 }}
           value={params.couch}
           finiteOnly
-          onChange={(couch) => setParams({ ...params, couch: Number(couch) })}
+          onChange={(couch) => setParams({ ...params, couch: couch as Params["couch"] })}
         />
         <CatalogField
           param={{ label: "Spot Pitch (mm)", kind: "float", step: 1 }}
           value={params.spot_pitch}
           finiteOnly
-          onChange={(spot_pitch) => setParams({ ...params, spot_pitch: Number(spot_pitch) })}
+          onChange={(spot_pitch) => setParams({ ...params, spot_pitch: spot_pitch as Params["spot_pitch"] })}
         />
         <CatalogField
           param={{ label: "Range Shifter WET (mm)", kind: "float", step: 5 }}
           value={params.range_shifter_wet}
           finiteOnly
-          onChange={(range_shifter_wet) => setParams({ ...params, range_shifter_wet: Number(range_shifter_wet) })}
+          onChange={(range_shifter_wet) => setParams({ ...params, range_shifter_wet: range_shifter_wet as Params["range_shifter_wet"] })}
         />
         <CatalogField
           param={{ label: "MU per Spot", kind: "float", step: 0.01 }}
           value={params.mu_per_spot}
           finiteOnly
-          onChange={(mu_per_spot) => setParams({ ...params, mu_per_spot: Number(mu_per_spot) })}
+          onChange={(mu_per_spot) => setParams({ ...params, mu_per_spot: mu_per_spot as Params["mu_per_spot"] })}
         />
         <CatalogField
           param={{ label: "Fractions", kind: "float", step: 1 }}
           value={params.fractions}
           finiteOnly
-          onChange={(fractions) => setParams({ ...params, fractions: Number(fractions) })}
+          onChange={(fractions) => setParams({ ...params, fractions: fractions as Params["fractions"] })}
         />
         <Button type="button" disabled={busy} onClick={() => void writeStudy()}>
           Write DICOM
@@ -270,5 +322,10 @@ function parentDir(path: string | null): string | undefined {
   }
   const trimmed = path.replace(/[\\/]+$/, "");
   const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  // A drive-root child has its separator at index 1 - the parent is
+  // "C:\", not the drive-relative "C:".
+  if (cut === 2 && trimmed[1] === ":") {
+    return trimmed.slice(0, 3);
+  }
   return cut > 0 ? trimmed.slice(0, cut) : undefined;
 }

@@ -7,12 +7,17 @@ import { clearLog, logLines, subscribeLog } from "@/debug-log";
 export function DebugLog() {
   const [lines, setLines] = useState<readonly string[]>(() => logLines());
   const view = useRef<HTMLPreElement>(null);
+  // Whether the user is at the tail has to be measured before the append
+  // commits — after commit, scrollHeight already includes the new lines, so
+  // a multi-line burst (any error stack) would measure its own height, fail
+  // the at-tail check, and never stick again. Track it in onScroll instead.
+  const atTail = useRef(true);
 
   useEffect(() => subscribeLog(() => setLines(logLines().slice())), []);
 
   useEffect(() => {
     const node = view.current;
-    if (node != null) {
+    if (node != null && atTail.current) {
       node.scrollTop = node.scrollHeight;
     }
   }, [lines]);
@@ -27,7 +32,9 @@ export function DebugLog() {
           variant="outline"
           size="sm"
           onClick={() => {
-            void navigator.clipboard.writeText(lines.join("\n"));
+            // The clipboard rejects without focus/permission — don't let that
+            // land in the log being copied.
+            void navigator.clipboard?.writeText(lines.join("\n")).catch(() => {});
           }}
         >
           <Copy />
@@ -40,6 +47,10 @@ export function DebugLog() {
       </div>
       <pre
         ref={view}
+        onScroll={(event) => {
+          const node = event.currentTarget;
+          atTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24;
+        }}
         className="border-border min-h-0 flex-1 overflow-auto rounded-lg border p-2 font-mono text-xs"
       >
         {lines.join("\n")}

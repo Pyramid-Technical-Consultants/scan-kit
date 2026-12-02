@@ -131,8 +131,9 @@ pub static CONCEPT_ALIASES: &[ConceptAlias] = &[
         concept: "ic1_total_dose",
         names: &[
             "ic1_total_dose_spot",
-            "ic1_total_dose_spot_raw",
             "ic1_total_dose",
+            "ic1_dose",
+            "ic1_total_dose_spot_raw",
             "ic1_dose_spot_raw",
         ],
     },
@@ -140,8 +141,9 @@ pub static CONCEPT_ALIASES: &[ConceptAlias] = &[
         concept: "ic2_total_dose",
         names: &[
             "ic2_total_dose_spot",
-            "ic2_total_dose_spot_raw",
             "ic2_total_dose",
+            "ic2_dose",
+            "ic2_total_dose_spot_raw",
             "ic2_dose_spot_raw",
         ],
     },
@@ -149,17 +151,20 @@ pub static CONCEPT_ALIASES: &[ConceptAlias] = &[
         concept: "ic3_total_dose",
         names: &[
             "r_ic3_total_dose_spot",
-            "r_ic3_total_dose_spot_raw",
-            "ic3_total_dose_spot_raw",
             "ic3_total_dose",
             "r_ic3_total_dose",
+            "ic3_dose",
+            "r_ic3_total_dose_spot_raw",
+            "ic3_total_dose_spot_raw",
         ],
     },
     ConceptAlias {
         concept: "ic1_scan_total_dose",
         names: &[
             "r_ic1_scan_total_dose",
+            "r_ic1_scan_total_dose_raw",
             "ic1_scan_total_dose",
+            "ic1_scan_total_dose_raw",
             "ic1_dose_total",
         ],
     },
@@ -167,7 +172,9 @@ pub static CONCEPT_ALIASES: &[ConceptAlias] = &[
         concept: "ic2_scan_total_dose",
         names: &[
             "r_ic2_scan_total_dose",
+            "r_ic2_scan_total_dose_raw",
             "ic2_scan_total_dose",
+            "ic2_scan_total_dose_raw",
             "ic2_dose_total",
         ],
     },
@@ -176,7 +183,9 @@ pub static CONCEPT_ALIASES: &[ConceptAlias] = &[
         names: &[
             "ic3_dose_total",
             "ic3_scan_total_dose",
+            "ic3_scan_total_dose_raw",
             "r_ic3_scan_total_dose",
+            "r_ic3_scan_total_dose_raw",
             "r_ic3_dose_total",
         ],
     },
@@ -357,9 +366,11 @@ pub fn resolve_column_name<'a>(columns: &'a [String], requested: &str) -> Option
         return Some(found);
     }
     let want = normalize_column_name(requested);
+    // First wins, matching the exact-match path above — silently keeping
+    // the last normalized hit picked a different column order-dependently.
     let mut found = None;
     for column in columns {
-        if normalize_column_name(column) == want {
+        if found.is_none() && normalize_column_name(column) == want {
             found = Some(column.as_str());
         }
     }
@@ -403,11 +414,28 @@ pub fn resolve_requested_column<'a>(columns: &'a [String], requested: &str) -> O
     if let Some(found) = resolve_column_name(columns, requested) {
         return Some(found);
     }
-    if let Some(rest) = requested.strip_prefix("r_") {
+    // "r_" alone strips to an empty name — an empty header cell would
+    // otherwise serve an unnamed column under the request "r_".
+    if let Some(rest) = requested.strip_prefix("r_").filter(|rest| !rest.is_empty()) {
         resolve_column_name(columns, rest)
     } else {
         resolve_column_name(columns, &format!("r_{requested}"))
     }
+}
+
+/// The concept a requested column name aliases to, if any.
+pub fn concept_of(requested: &str) -> Option<&'static str> {
+    let want = normalize_column_name(requested);
+    CONCEPT_ALIASES
+        .iter()
+        .find(|alias| {
+            normalize_column_name(alias.concept) == want
+                || alias
+                    .names
+                    .iter()
+                    .any(|name| normalize_column_name(name) == want)
+        })
+        .map(|alias| alias.concept)
 }
 
 /// Header names to request for field and amplifier timeslice columns.
@@ -450,6 +478,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalized_column_matching_is_first_wins() {
+        // The exact-match path returns the first hit; the normalized path
+        // used to silently keep the last, order-dependent.
+        let columns = vec!["IC1 Dose".to_string(), "ic1_dose".to_string()];
+        assert_eq!(resolve_column_name(&columns, "ic1 dose"), Some("IC1 Dose"));
+    }
+
+    #[test]
     fn sk_req_006_g2_alias_and_scale() {
         assert_eq!(column_scale_factor("r_ic1_current_dose"), Some(1e12));
         assert_eq!(column_scale_factor("R-IC1 Current Dose"), Some(1e12));
@@ -471,6 +507,9 @@ mod tests {
         );
         assert!(concept_column_candidates("ic1_x_pos_raw", None).is_empty());
         assert!(timeslice_amplifier_field_columns().contains(&"r_tx2_probe_x"));
+        assert!(concept_of("layer") == Some("layer_id"));
+        assert!(concept_of("spot_id") == Some("spot_no"));
+        assert!(concept_of("nonsense_column").is_none());
         assert!(column_is_integer("layer_id"));
         assert!(!column_is_integer("energy"));
     }

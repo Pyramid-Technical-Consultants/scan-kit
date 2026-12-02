@@ -41,6 +41,9 @@ impl Elem {
 }
 
 pub fn parse_xml(input: &str) -> Result<Elem, String> {
+    // A UTF-8 BOM is not markup; without this the parser errors on a file
+    // an editor saved with one.
+    let input = input.trim_start_matches('\u{feff}');
     let mut parser = Parser {
         bytes: input.as_bytes(),
         index: 0,
@@ -75,6 +78,12 @@ fn write_elem(out: &mut String, elem: &Elem) {
         out.push_str(&escape_attr(value));
         out.push('"');
     }
+    // ponytail: the DOM keeps one text field plus children, so mixed
+    // content (text interleaved with elements) loses its original order —
+    // parse keeps both, write emits the text first. Ceiling: any config
+    // file with real mixed content round-trips reordered. Upgrade path is
+    // a Node enum recording positions, a bigger DOM change than a config
+    // writer needs.
     let text = elem.text.trim();
     if elem.children.is_empty() && text.is_empty() {
         out.push_str("/>");
@@ -138,6 +147,33 @@ impl Parser<'_> {
         self.bytes.get(self.index).copied()
     }
 
+    /// `first` is already consumed. Bytes at or above 0x80 are a UTF-8 sequence,
+    /// not a Latin-1 character. Casting each byte to `char` corrupts the text.
+    fn push_utf8(&mut self, first: u8, out: &mut String) -> Result<(), String> {
+        if first < 0x80 {
+            out.push(first as char);
+            return Ok(());
+        }
+        let width = match first {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err("invalid UTF-8 in XML".into()),
+        };
+        let mut buf = [0u8; 4];
+        buf[0] = first;
+        for slot in 1..width {
+            let next = self.bump()?;
+            if !(0x80..0xC0).contains(&next) {
+                return Err("invalid UTF-8 in XML".into());
+            }
+            buf[slot] = next;
+        }
+        let text = std::str::from_utf8(&buf[..width]).map_err(|_| "invalid UTF-8 in XML")?;
+        out.push_str(text);
+        Ok(())
+    }
+
     fn bump(&mut self) -> Result<u8, String> {
         let byte = self
             .peek()
@@ -193,7 +229,10 @@ impl Parser<'_> {
             return Err("expected an XML element".into());
         }
         let name = self.name()?;
-        let mut attrs = Vec::new();
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        // A linear find per attribute is O(n²) — crafted XML with thousands of
+        // attributes on one element is a CPU bomb. Index the seen names.
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         loop {
             self.skip_ws();
             match self.peek() {
@@ -217,7 +256,12 @@ impl Parser<'_> {
                     self.expect(b'=')?;
                     self.skip_ws();
                     let value = self.quoted()?;
-                    attrs.push((key, value));
+                    if let Some(&slot) = seen.get(&key) {
+                        attrs[slot].1 = value;
+                    } else {
+                        seen.insert(key.clone(), attrs.len());
+                        attrs.push((key, value));
+                    }
                 }
                 None => return Err("unterminated XML start tag".into()),
             }
@@ -317,7 +361,7 @@ impl Parser<'_> {
                 out.push(self.entity()?);
                 continue;
             }
-            out.push(byte as char);
+            self.push_utf8(byte, &mut out)?;
         }
     }
 
@@ -331,7 +375,7 @@ impl Parser<'_> {
             if byte == b'&' {
                 out.push(self.entity()?);
             } else {
-                out.push(byte as char);
+                self.push_utf8(byte, &mut out)?;
             }
         }
         Ok(out)
@@ -367,15 +411,32 @@ fn decode_numeric(name: &str) -> Result<char, String> {
     } else {
         name.get(1..).unwrap_or("").parse::<u32>()
     };
+    // Legal XML chars only: C0 controls (bar \t\n\r) would round-trip
+    // into output the writer cannot legally encode.
     value
         .ok()
         .and_then(char::from_u32)
+        .filter(|ch| (*ch as u32) >= 0x20 || matches!(ch, '\t' | '\n' | '\r'))
         .ok_or_else(|| format!("bad XML character reference &{name};"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_utf8_bom_is_stripped_before_parsing() {
+        let root = parse_xml("\u{feff}<root/>").unwrap();
+        assert_eq!(root.name, "root");
+    }
+
+    #[test]
+    fn a_control_char_reference_is_rejected() {
+        // a control char is not legal XML — the writer could not emit it back.
+        assert!(parse_xml("<r>a&#8;b</r>").is_err());
+        assert!(parse_xml("<r>a&#9;b</r>").is_ok());
+        assert!(parse_xml("<r>a&#x1F600;</r>").is_ok());
+    }
 
     #[test]
     fn attributes_keep_document_order_and_round_trip() {
@@ -392,6 +453,17 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_text_and_attributes_round_trip() {
+        let xml = "<device name=\"café\">µSv</device>";
+        let root = parse_xml(xml).unwrap();
+        assert_eq!(root.attr("name"), Some("café"));
+        assert_eq!(root.text.trim(), "µSv");
+        let again = parse_xml(&write_xml(&root)).unwrap();
+        assert_eq!(again.attr("name"), Some("café"));
+        assert_eq!(again.text.trim(), "µSv");
+    }
+
+    #[test]
     fn a_broken_tag_is_rejected() {
         assert!(parse_xml("<unclosed>").is_err());
     }
@@ -402,5 +474,13 @@ mod tests {
         assert!(parse_xml(&deep).unwrap_err().contains("deeply"));
         let flat = format!("<root>{}</root>", "<a/>".repeat(3000));
         assert!(parse_xml(&flat).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_attribute_keeps_the_last_value() {
+        let elem = parse_xml("<e a=\"1\" a=\"2\"/>").unwrap();
+        assert_eq!(elem.attr("a"), Some("2"));
+        let out = write_xml(&elem);
+        assert_eq!(out.matches("a=").count(), 1);
     }
 }

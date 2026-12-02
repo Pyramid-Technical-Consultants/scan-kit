@@ -170,8 +170,31 @@ fn gauss() -> f32 {
     return sqrt(-2.0 * log(a)) * cos(2.0 * PI * urand());
 }
 
+// Both Box-Muller components — two normals for the price of one.
+fn gauss2() -> vec2f {
+    let a = urand();
+    let r = sqrt(-2.0 * flog(a));
+    let t = 2.0 * PI * urand();
+    return vec2f(r * cos(t), r * sin(t));
+}
+
+// ln(x), x > 0, to ~1e-7: exponent/atanh-series on a mantissa centered at 1, so
+// |t| <= 0.172 and four terms converge hard. Feeds cross-sections and majorants —
+// its error is far below the MC noise there.
+fn flog(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    var e = f32(i32(b >> 23u) - 127);
+    var m = bitcast<f32>((b & 0x7FFFFFu) | 0x3F800000u);
+    if (m > 1.41421356) { m *= 0.5; e += 1.0; }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    return e * 0.69314718 + 2.0 * t * (1.0 + t2 * (0.33333333 + t2 * (0.2 + t2 * 0.14285714)));
+}
+
 fn quanta(e_ev: f32) -> i32 {
-    return i32(floor(e_ev / QUANTUM + urand() - 1e-7));
+    // |e_ev| past ~2.1e11 eV makes the i32 conversion indeterminate — clamp
+    // so a runaway deposit saturates instead of adding arbitrary tallies.
+    return i32(clamp(floor(e_ev / QUANTUM + urand()), -2.0e9, 2.0e9));
 }
 
 fn add_tally(slot: u32, v: i32) {
@@ -198,6 +221,98 @@ fn add_ledger(slot: u32, v: i32) {
     if (hi != 0u) { atomicAdd(&ledger[slot + 1u], hi); }
 }
 
+// ---------------------------------------------------------------- workgroup dose staging
+// A lane's voxel pools used to flush straight to the global tally: one or two global
+// atomics per step, all of a beam's lanes on the same few words. They stage here instead —
+// a hashed slot per hot voxel in workgroup memory, claimed on first touch — and each slot
+// reaches the global tally once, when the workgroup retires. A slot also carries the
+// voxel's two LET accumulators, so scored runs share the claim.
+const W_SLOTS: u32 = 512u;
+// Words after the keys: dose pair, LET-numerator pair, LET-denominator pair.
+const W_ACC: u32 = 3072u;
+var<workgroup> w_key: array<atomic<u32>, 512>;
+var<workgroup> w_acc: array<atomic<u32>, 3072>;
+// Slot claims for init and drain. Lanes grab them, so any workgroup size works.
+var<workgroup> w_init: atomic<u32>;
+var<workgroup> w_drain: atomic<u32>;
+
+fn staged_pair(base: u32, v: i32) {
+    let lo = u32(v);
+    var hi = select(0u, 0xFFFFFFFFu, v < 0);
+    let old = atomicAdd(&w_acc[base], lo);
+    if (old + lo < old) { hi += 1u; }
+    if (hi != 0u) { atomicAdd(&w_acc[base + 1u], hi); }
+}
+
+// The voxel's slot, claimed if free; -1 when the probe runs out.
+fn stage_claim(idx: i32) -> i32 {
+    let key = u32(idx) + 1u;
+    var slot = (key * 2654435761u) >> 23u;
+    for (var t = 0u; t < 4u; t++) {
+        let seen = atomicLoad(&w_key[slot]);
+        if (seen == key) { return i32(slot); }
+        if (seen == 0u) {
+            let cas = atomicCompareExchangeWeak(&w_key[slot], 0u, key);
+            if (cas.exchanged || cas.old_value == key) { return i32(slot); }
+            if (cas.old_value == 0u) { continue; }
+        }
+        slot = (slot + 1u) & (W_SLOTS - 1u);
+    }
+    return -1;
+}
+
+fn stage_add(idx: i32, v: i32) {
+    if (v == 0) { return; }
+    let s = stage_claim(idx);
+    if (s < 0) {
+        add_tally(2u * u32(idx), v);
+        return;
+    }
+    staged_pair(2u * u32(s), v);
+}
+
+fn stage_add_let(idx: i32, qn: i32, qd: i32) {
+    if (qn == 0 && qd == 0) { return; }
+    let s = stage_claim(idx);
+    if (s < 0) {
+        if (qn != 0) { add_let(4u * u32(idx), qn); }
+        if (qd != 0) { add_let(4u * u32(idx) + 2u, qd); }
+        return;
+    }
+    let b = 2u * u32(s);
+    if (qn != 0) { staged_pair(1024u + b, qn); }
+    if (qd != 0) { staged_pair(2048u + b, qd); }
+}
+
+fn drain_pair(slot: u32, lo: u32, hi: u32) {
+    let old = atomicAdd(&tally[slot], lo);
+    var carry = hi;
+    if (old + lo < old) { carry += 1u; }
+    if (carry != 0u) { atomicAdd(&tally[slot + 1u], carry); }
+}
+
+fn drain_let(slot: u32, lo: u32, hi: u32) {
+    let old = atomicAdd(&let_tally[slot], lo);
+    var carry = hi;
+    if (old + lo < old) { carry += 1u; }
+    if (carry != 0u) { atomicAdd(&let_tally[slot + 1u], carry); }
+}
+
+fn drain_slot(s: u32) {
+    let key = atomicLoad(&w_key[s]);
+    if (key == 0u) { return; }
+    let idx = key - 1u;
+    let lo = atomicLoad(&w_acc[2u * s]);
+    let hi = atomicLoad(&w_acc[2u * s + 1u]);
+    if ((lo | hi) != 0u) { drain_pair(2u * idx, lo, hi); }
+    let nlo = atomicLoad(&w_acc[1024u + 2u * s]);
+    let nhi = atomicLoad(&w_acc[1024u + 2u * s + 1u]);
+    if ((nlo | nhi) != 0u) { drain_let(4u * idx, nlo, nhi); }
+    let dlo = atomicLoad(&w_acc[2048u + 2u * s]);
+    let dhi = atomicLoad(&w_acc[2048u + 2u * s + 1u]);
+    if ((dlo | dhi) != 0u) { drain_let(4u * idx + 2u, dlo, dhi); }
+}
+
 // ---------------------------------------------------------------- tables
 fn mbase(m: i32) -> i32 { return M_BASE + m * M_STRIDE; }
 
@@ -219,8 +334,12 @@ fn bsearch(v: f32, base: i32, n: i32) -> i32 {
 
 // ---------------------------------------------------------------- geometry
 fn voxel_index(x: vec3f) -> i32 {
-    let c = vec3i(floor((x - vec3f(P.ox, P.oy, P.oz)) / vec3f(P.vx, P.vy, P.vz)));
-    if (any(c < vec3i(0)) || any(c >= vec3i(P.nx, P.ny, P.nz))) { return -1; }
+    // Cast first and a NaN/inf position can land on an indeterminate-but-
+    // in-bounds index — bounds-check in the float domain instead.
+    let f = floor((x - vec3f(P.ox, P.oy, P.oz)) / vec3f(P.vx, P.vy, P.vz));
+    let d = vec3f(f32(P.nx), f32(P.ny), f32(P.nz));
+    if (any(!(f >= vec3f(0.0) & f < d))) { return -1; }
+    let c = vec3i(f);
     return c.x + P.nx * (c.y + P.ny * c.z);
 }
 
@@ -245,8 +364,9 @@ fn locate(x: vec3f) -> Where {
     return Where(-1, WATER_MEDIUM, 1.0, -1);
 }
 
-// A lane's deposits pool while they land in one voxel and go to the tally, one atomic, when
-// the next lands elsewhere: the atomics, not the physics, bound a CT's speed.
+// A lane's deposits pool while they land in one voxel and flush to the workgroup
+// table, one probe, when the next lands elsewhere: the atomics, not the physics,
+// bound a CT's speed.
 var<private> g_dose_idx: i32 = -1;
 var<private> g_dose_e: f32 = 0.0;
 var<private> g_let_idx: i32 = -1;
@@ -256,7 +376,7 @@ var<private> g_let_d: f32 = 0.0;
 fn flush_dose() {
     if (g_dose_idx < 0) { return; }
     let q = quanta(g_dose_e);
-    if (q != 0) { add_tally(2u * u32(g_dose_idx), q); }
+    if (q != 0) { stage_add(g_dose_idx, q); }
     g_dose_idx = -1;
     g_dose_e = 0.0;
 }
@@ -265,8 +385,7 @@ fn flush_let() {
     if (g_let_idx < 0) { return; }
     let qn = quanta(g_let_n);
     let qd = quanta(g_let_d);
-    if (qn != 0) { add_let(4u * u32(g_let_idx), qn); }
-    if (qd != 0) { add_let(4u * u32(g_let_idx) + 2u, qd); }
+    stage_add_let(g_let_idx, qn, qd);
     g_let_idx = -1;
     g_let_n = 0.0;
     g_let_d = 0.0;
@@ -289,12 +408,6 @@ fn deposit(idx: i32, e_ev: f32, w: f32) {
     }
 }
 
-fn lattice_dist(x: f32, o: f32, v: f32, u: f32) -> f32 {
-    if (abs(u) < 1e-12) { return 1e30; }
-    let f = (x - o) / v;
-    return abs(((floor(f) + select(0.0, 1.0, u > 0.0)) * v + o - x) / u);
-}
-
 fn plane_dist(z: f32, w: f32, p: f32) -> f32 {
     let d = (p - z) / w;
     return select(1e30, d, d > 0.0);
@@ -309,12 +422,14 @@ const CROSS_CM: f32 = 1e-5;
 fn dist_to_interface(x: vec3f, d: vec3f) -> f32 {
     // SemiInfiniteSlab_step: height above the exit face, whatever the direction.
     if (g_geom == GEOM_SHIFTER) { return max(x.z - g_rs_lo + 1e-4, 0.0); }
-    var s = lattice_dist(x.x, P.ox, P.vx, d.x);
+    let o = vec3f(P.ox, P.oy, P.oz);
+    let v = vec3f(P.vx, P.vy, P.vz);
+    let face = (floor((x - o) / v) + select(vec3f(0.0), vec3f(1.0), d > vec3f(0.0))) * v + o;
+    let dd = select(abs((face - x) / d), vec3f(1e30), abs(d) < vec3f(1e-12));
+    var s = dd.x;
     var u = abs(d.x);
-    let sy = lattice_dist(x.y, P.oy, P.vy, d.y);
-    if (sy < s) { s = sy; u = abs(d.y); }
-    let sz = lattice_dist(x.z, P.oz, P.vz, d.z);
-    if (sz < s) { s = sz; u = abs(d.z); }
+    if (dd.y < s) { s = dd.y; u = abs(d.y); }
+    if (dd.z < s) { s = dd.z; u = abs(d.z); }
     if (g_geom == GEOM_SLAB && abs(d.z) >= 1e-12) {
         var pz = min(plane_dist(x.z, d.z, 0.0), plane_dist(x.z, d.z, -P.depth));
         if (P.wet > 0.0) { pz = min(pz, plane_dist(x.z, d.z, P.wet)); }
@@ -343,7 +458,7 @@ fn stop_pow(mb: i32, T: f32, mass: f32) -> f32 {
 fn sigma_ion(nel: f32, z2: f32, k: vec4f) -> f32 {
     if (k.w <= TE_MIN) { return 0.0; }
     return TWO_PI_RE2_MC2 * nel * z2
-        * ((1.0 / TE_MIN - 1.0 / k.w) - (k.z / k.w) * log(k.w / TE_MIN) + (k.w - TE_MIN) / (2.0 * k.x * k.x))
+        * ((1.0 / TE_MIN - 1.0 / k.w) - (k.z / k.w) * flog(k.w / TE_MIN) + (k.w - TE_MIN) / (2.0 * k.x * k.x))
         / k.z;
 }
 
@@ -362,7 +477,7 @@ fn compute_L(nel: f32, rho: f32, z2: f32, sp: f32, k: vec4f) -> f32 {
     var m: f32 = 0.0;
     if (k.w > TE_MIN) {
         m = (TWO_PI_RE2_MC2 * nel * z2 / k.z)
-            * (log(k.w / TE_MIN) - (k.w - TE_MIN) * k.z / k.w + (k.w * k.w - TE_MIN * TE_MIN) / (4.0 * k.x * k.x));
+            * (flog(k.w / TE_MIN) - (k.w - TE_MIN) * k.z / k.w + (k.w * k.w - TE_MIN * TE_MIN) / (4.0 * k.x * k.x));
     }
     return rho * z2 * sp - m;
 }
@@ -398,7 +513,32 @@ fn rotate(d: vec3f, theta: f32, phi: f32) -> vec3f {
         o.y = sT * sP;
         if (d.z > 0.0) { o.x = sT * cP; o.z = cT; } else { o.x = -sT * cP; o.z = -cT; }
     }
-    return o / length(o);
+    // One Newton pass for 1/|o| — o is a rotated unit vector, |o| ≈ 1 ± 1e-6.
+    return o * (1.5 - 0.5 * dot(o, o));
+}
+
+// Update_direction for multiple scatter: theta is milliradians, so sin θ ≈ θ and
+// cos θ ≈ 1 − θ²/2; the rare gaussian tail past ~0.15 rad uses the exact rotation.
+fn rotate_ms(d: vec3f, theta: f32, phi: f32) -> vec3f {
+    var cT = 1.0 - 0.5 * theta * theta;
+    var sT = theta;
+    if (abs(theta) > 0.15) {
+        cT = cos(theta);
+        sT = sin(theta);
+    }
+    let cP = cos(phi);
+    let sP = sin(phi);
+    var o: vec3f;
+    if (abs(d.z) < 0.999999) {
+        let r = sqrt(1.0 - d.z * d.z);
+        o.x = d.x * cT + (sT / r) * (d.x * d.z * cP - d.y * sP);
+        o.y = d.y * cT + (sT / r) * (d.y * d.z * cP + d.x * sP);
+        o.z = d.z * cT - r * sT * cP;
+    } else {
+        o.y = sT * sP;
+        if (d.z > 0.0) { o.x = sT * cP; o.z = cT; } else { o.x = -sT * cP; o.z = -cT; }
+    }
+    return o * (1.5 - 0.5 * dot(o, o));
 }
 
 // Compute_Ionization_Energy.
@@ -522,7 +662,7 @@ fn inelastic(e: i32, idx: i32, p: ptr<function, Particle>, pushed: ptr<function,
         let cb = cum_d(r0, r1, si + 1, E, Ek0, Ek1);
         let ea = F[F_SE + r0 + si];
         let eb = F[F_SE + r0 + si + 1];
-        var Ts = lerp(r, ca, cb, ea, eb);
+        var Ts = select(ea, lerp(r, ca, cb, ea, eb), cb > ca);
         Ts = (E / Ek0) * UMEV * Ts;
         if (!(Ts >= ECUT)) {
             dE += Ms * Ts / (*p).M;
@@ -534,7 +674,7 @@ fn inelastic(e: i32, idx: i32, p: ptr<function, Particle>, pushed: ptr<function,
             let d1 = lerp(E, Ek0, Ek1, F[F_SDD + 13 * (r0 + si) + j], F[F_SDD + 13 * (r1 + si) + j]);
             let d2 = lerp(E, Ek0, Ek1, F[F_SDD + 13 * (r0 + si + 1) + j], F[F_SDD + 13 * (r1 + si + 1) + j]);
             // Matches MCsquare: Ts is in eV here while the row energies are in MeV.
-            dd[j] = lerp(Ts, ea, eb, d1, d2);
+            dd[j] = select(d1, lerp(Ts, ea, eb, d1, d2), eb > ea);
         }
         let ra = urand() * dd[12];
         var alo = -1;
@@ -659,25 +799,31 @@ fn hadron_step(pp: ptr<function, Particle>, wp: ptr<function, Where>) -> bool {
     let step_max = min(min(dist_to_interface(p.x, p.d), D_MAX), EPS_MAX * p.T / S);
     let dE_max = step_max * S;
 
-    // Total_Hard_Cross_Section
-    var sig = sigma_ion(nel, z2, k) + sigma_nuc(mb, p.T, rho);
+    // Total_Hard_Cross_Section. sigma_ion falls with energy above its ~47 MeV
+    // peak, so over the step its bound is at the lower energy then — but below
+    // ~60 MeV the rising edge and delta-ray cutoff make it non-monotone, and
+    // both endpoints must be checked. sigma_nuc peaks at an end of the
+    // (piecewise-linear table) interval.
     var T2 = p.T - dE_max;
     if (T2 <= 0.0) { T2 = p.T; }
     let k2 = kin(T2, p.mass);
-    sig = max(sig, sigma_ion(nel, z2, k2) + sigma_nuc(mb, T2, rho));
+    var s_ion = sigma_ion(nel, z2, k2);
+    if (T2 < 60e6 * p.mass) { s_ion = max(s_ion, sigma_ion(nel, z2, k)); }
+    var sig = s_ion + max(sigma_nuc(mb, p.T, rho), sigma_nuc(mb, T2, rho));
     sig = (sig + 1e-10) * 1.017;
 
     // Dose-to-water: medium over water mass stopping power at the start of the step.
     var spr: f32 = 1.0;
     if (to_water) { spr = sp / stop_pow(mbase(WATER_MEDIUM), p.T, p.mass); }
 
-    var step = -log(urand()) / sig;
+    var step = -flog(urand()) / sig;
     if (step > step_max) { step = step_max; }
     let mean_dE = compute_dE2(mb, nel, rho, z2, p.T, p.mass, sp, k, step);
     let strag = sqrt(TWO_PI_RE2_MC2 * nel * z2 * step * min(TE_MIN, k.w) * (1.0 - 0.5 * k.z) / k.z);
-    var dE = mean_dE + strag * gauss();
+    let g = gauss2();
+    var dE = mean_dE + strag * g.x;
     let X0 = F[mb + M_X0] / rho;
-    let theta = (CONST_MS * UMEV * p.charge / (k.z * k.y * MC2_PRO)) * sqrt(step / X0) * gauss();
+    let theta = (CONST_MS * UMEV * p.charge / (k.z * k.y * MC2_PRO)) * sqrt(step / X0) * g.y;
     let phi = 2.0 * PI * urand();
 
     let hinge = here.idx;
@@ -691,7 +837,7 @@ fn hadron_step(pp: ptr<function, Particle>, wp: ptr<function, Where>) -> bool {
     if (!alive) { return false; }
 
     let there = locate(p.x);
-    p.d = rotate(p.d, theta, phi);
+    p.d = rotate_ms(p.d, theta, phi);
     if (there.reg < 0) {
         if (g_geom == GEOM_SHIFTER && p.x.z < g_rs_lo) {
             if (g_nexit < EXITS) {
@@ -706,11 +852,10 @@ fn hadron_step(pp: ptr<function, Particle>, wp: ptr<function, Where>) -> bool {
         }
         return false;
     }
-    k = kin(p.T, p.mass);
-
     // get_interaction_type, with the start-of-step material and majorant.
     var itype = 0;
     if (step != step_max) {
+        k = kin(p.T, p.mass);
         let r = urand();
         let si = sigma_ion(nel, z2, k) / sig;
         if (r <= si) { itype = 1; } else if (r <= si + sigma_nuc(mb, p.T, rho) / sig) { itype = 2; }
@@ -847,7 +992,7 @@ fn into_patient(pp: ptr<function, Particle>, b: i32) -> bool {
             g_leak += p.M * p.T;
             return false;
         }
-        let t = max(tn, 0.0) + 1e-4;
+        let t = min(max(tn, 0.0) + 1e-4, tf);
         let loss = air_stop(p.T, p.mass, p.charge) * t;
         p.x += t * p.d;
         if (p.T - loss < ECUT) {
@@ -921,8 +1066,7 @@ fn close_history() {
 // ledger[14]. So a subgroup's lanes never idle through each other's secondaries, and the
 // resident lanes keep taking histories while later workgroups find none left. The order
 // within a history, and so every random number, is that of transport-then-drain recursion.
-@compute @workgroup_size(64)
-fn main() {
+fn transport_loop() {
     var p: Particle;
     var w: Where;
     var busy = false;
@@ -933,6 +1077,13 @@ fn main() {
     var next_exit = 0;
     loop {
         while (!busy) {
+            if (g_sp > 0 && pops >= 4096) {
+                while (g_sp > 0) {
+                    g_sp -= 1;
+                    let s = g_stack[g_sp];
+                    g_lost += s.M * s.T;
+                }
+            }
             if (g_sp > 0 && pops < 4096) {
                 g_sp -= 1;
                 pops += 1;
@@ -958,9 +1109,35 @@ fn main() {
         if (!busy) { break; }
         if (steps == 0) { w = locate(p.x); }
         steps += 1;
-        busy = hadron_step(&p, &w) && steps < 100000;
+        busy = hadron_step(&p, &w);
+        if (busy && steps >= 100000) {
+            g_lost += p.M * p.T;
+            busy = false;
+        }
     }
     if (g_overflow != 0u) { atomicAdd(&ledger[12], g_overflow); }
     atomicMax(&ledger[13], u32(g_deepest));
     atomicMax(&ledger[15], u32(longest));
+}
+
+@compute @workgroup_size(128)
+fn main(@builtin(local_invocation_index) lid: u32) {
+    if (lid == 0u) {
+        atomicStore(&w_init, 0u);
+        atomicStore(&w_drain, 0u);
+    }
+    workgroupBarrier();
+    loop {
+        let s = atomicAdd(&w_init, 1u);
+        if (s >= W_SLOTS + W_ACC) { break; }
+        if (s < W_SLOTS) { atomicStore(&w_key[s], 0u); } else { atomicStore(&w_acc[s - W_SLOTS], 0u); }
+    }
+    workgroupBarrier();
+    transport_loop();
+    workgroupBarrier();
+    loop {
+        let s = atomicAdd(&w_drain, 1u);
+        if (s >= W_SLOTS) { break; }
+        drain_slot(s);
+    }
 }

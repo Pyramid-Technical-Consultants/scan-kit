@@ -2,14 +2,12 @@ use std::path::Path;
 
 use scan_kit_core::{
     hv_capacitance_pf, hv_delta_v, hv_expected_pf, hv_firmware_flags, hv_step_window,
-    robust_limits, row_mask, scrub_control, scrub_limits, segments_control, segments_from,
+    robust_limits_finite, row_mask, scrub_control, scrub_limits, segments_control, segments_from,
     time_end, time_window, welch_psd, BeamGate, Panel, PlotScene, Rank, Segment, Series,
 };
 use serde_json::Value;
 
-use super::{
-    col, control, drew_line, flag, load_csv, panel, placed, scene, session_text, span, stroke, MARK,
-};
+use super::{control, drew_line, flag, panel, placed, scene, session_text, span, stroke, MARK};
 
 /// Timeslice rows are 1 ms apart.
 const SAMPLE_S: f32 = 0.001;
@@ -51,17 +49,25 @@ pub(super) fn timeline(root: &Path, session_ids: &[String], options: &Value) -> 
         .filter(|item| !matches!(item, Segment::Range { column, .. } if column == "time_s"))
         .cloned()
         .collect();
-    let window = scrub_limits(&options);
     let end = time_end(
         tables
             .iter()
             .filter_map(|table| table.get("time_s").map(Vec::as_slice)),
     );
-    let masks: Vec<Vec<bool>> = tables
-        .iter()
-        .map(|table| row_mask(table, &trace_segments, &keys))
-        .collect();
-    let show_fft = flag(&options, "fft", false);
+    let window = scrub_limits(&options, end);
+    // Beam Both and Rank All keep every row, so the trace is the column itself.
+    let filter_rows = !keeps_every_row(&trace_segments);
+    let masks: Vec<Vec<bool>> = if filter_rows {
+        tables
+            .iter()
+            .map(|table| row_mask(table, &trace_segments, &keys))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Welch needs the 1 ms sample clock; layer rows carry the real layer
+    // clock, so the spectrum is meaningless for layer-grain metrics.
+    let show_fft = flag(&options, "fft", false) && !matches!(grain, crate::tables::Grain::Layer);
     let fft_masks: Vec<Vec<bool>> = if show_fft {
         tables
             .iter()
@@ -80,20 +86,25 @@ pub(super) fn timeline(root: &Path, session_ids: &[String], options: &Value) -> 
         let mut drawn = Vec::new();
         let mut ymin = f32::MAX;
         let mut ymax = f32::MIN;
-        for (table, keep) in tables.iter().zip(&masks) {
+        for (table_index, table) in tables.iter().enumerate() {
             let Some(samples) = table.get(series.key) else {
+                // Series are colored positionally per session — an empty
+                // stroke keeps this session's palette slot so a missing
+                // column can't paint the next session this one's color.
+                drawn.push(stroke(Vec::new(), Vec::new(), false));
                 continue;
             };
-            let samples = gated(samples, keep);
-            if let Some((lo, hi)) = robust_span(&axis_samples(&samples, window)) {
+            let keep = filter_rows.then(|| masks[table_index].as_slice());
+            let clock = table.get("time_s").map(Vec::as_slice);
+            let (xs, ys, xspan, yspan) = drawn_trace(samples, clock, keep, window);
+            if let Some((lo, hi)) = yspan {
                 ymin = ymin.min(lo);
                 ymax = ymax.max(hi);
             }
-            if let Some((lo, hi)) = finite_window(&samples, window) {
+            if let Some((lo, hi)) = xspan {
                 x_lo = x_lo.min(lo);
                 x_hi = x_hi.max(hi);
             }
-            let (xs, ys) = trace(&samples);
             drawn.push(stroke(xs, ys, false));
         }
         if !drew_line(&drawn) {
@@ -113,8 +124,11 @@ pub(super) fn timeline(root: &Path, session_ids: &[String], options: &Value) -> 
             let columns: Vec<Vec<f32>> = tables
                 .iter()
                 .zip(&fft_masks)
-                .filter_map(|(table, keep)| {
-                    table.get(series.key).map(|samples| gated(samples, keep))
+                .map(|(table, keep)| {
+                    table
+                        .get(series.key)
+                        .map(|samples| gated(samples, keep))
+                        .unwrap_or_default()
                 })
                 .collect();
             panels.push(spectrum_panel(&columns));
@@ -310,6 +324,85 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+fn keeps_every_row(segments: &[Segment]) -> bool {
+    segments.iter().all(|item| {
+        matches!(
+            item,
+            Segment::Beam {
+                state: BeamGate::Both
+            } | Segment::Rank { which: Rank::All }
+        )
+    })
+}
+
+/// One walk: the stroke, the finite time span inside `window`, and that window's axis.
+pub(super) fn drawn_trace(
+    samples: &[f32],
+    clock: Option<&[f32]>,
+    keep: Option<&[bool]>,
+    window: Option<(f32, f32)>,
+) -> (Vec<f32>, Vec<f32>, Option<(f32, f32)>, Option<(f32, f32)>) {
+    let owned = keep.map(|keep| gated(samples, keep));
+    trace_span(owned.as_deref().unwrap_or(samples), clock, window)
+}
+
+fn trace_span(
+    samples: &[f32],
+    clock: Option<&[f32]>,
+    window: Option<(f32, f32)>,
+) -> (Vec<f32>, Vec<f32>, Option<(f32, f32)>, Option<(f32, f32)>) {
+    let n = samples.len();
+    let mut xs = Vec::with_capacity(n);
+    let mut ys = Vec::with_capacity(n);
+    let mut finite = Vec::new();
+    if window.is_none() {
+        finite.reserve(n);
+    }
+    let mut x_lo = f32::MAX;
+    let mut x_hi = f32::MIN;
+    for (index, value) in samples.iter().enumerate() {
+        // A short clock column continues from its last real timestamp —
+        // index*1ms can fabricate times *before* the true last sample.
+        let t = clock
+            .and_then(|clock| clock.get(index).copied())
+            .unwrap_or_else(|| {
+                clock
+                    .and_then(|clock| {
+                        clock
+                            .last()
+                            .map(|last| last + (index + 1 - clock.len()) as f32 * SAMPLE_S)
+                    })
+                    .unwrap_or(index as f32 * SAMPLE_S)
+            });
+        xs.push(t);
+        ys.push(*value);
+        if !value.is_finite() || !t.is_finite() || !inside(t, window) {
+            continue;
+        }
+        x_lo = x_lo.min(t);
+        x_hi = x_hi.max(t);
+        finite.push(*value);
+    }
+    if x_lo > x_hi && window.is_some() {
+        // The window clipped every sample — report the unwindowed span so the
+        // axis still fits the trace instead of the default 0..1 frame.
+        for (index, value) in samples.iter().enumerate() {
+            if value.is_finite() {
+                finite.push(*value);
+                let t = xs[index];
+                x_lo = x_lo.min(t);
+                x_hi = x_hi.max(t);
+            }
+        }
+    }
+    (
+        xs,
+        ys,
+        (x_lo <= x_hi).then_some((x_lo, x_hi)),
+        robust_limits_finite(&mut finite),
+    )
+}
+
 fn gated(samples: &[f32], keep: &[bool]) -> Vec<f32> {
     samples
         .iter()
@@ -329,23 +422,73 @@ pub(super) fn hv_transient(root: &Path, session_ids: &[String]) -> PlotScene {
         let mut panels = Vec::new();
         for device in ["IC1", "IC2", "IC3"] {
             let path = format!("ic_hv_toggle/{device}_HCC.csv");
-            let columns = load_csv(root, session, &path);
-            let Some((_, current)) = columns
+            // The sheet keeps `wide` (f64) columns — `time_s`/`timestamp`/
+            // `time_ns` classify as Wide, so a `num`-only map could never
+            // resolve those clocks.
+            let sheet = crate::discover::read_session_file(root, session, &path)
+                .map(|bytes| crate::tables::read_sheet(&bytes))
+                .unwrap_or_default();
+            // Prefer the exact "current" column — a file carrying e.g.
+            // charge_current and ic_current would otherwise bind whichever
+            // sorts first alphabetically.
+            let Some((_, current)) = sheet
+                .num
                 .iter()
-                .find(|(name, _)| name.to_ascii_lowercase().contains("current"))
+                .find(|(name, _)| name.eq_ignore_ascii_case("current"))
+                .or_else(|| {
+                    sheet
+                        .num
+                        .iter()
+                        .find(|(name, _)| name.to_ascii_lowercase().contains("current"))
+                })
             else {
                 continue;
             };
-            let time = col(&columns, "time")
-                .map(|values| values.to_vec())
+            // The capacitance integrates real milliseconds — the device
+            // file's "time" column is ms, time_s is seconds, timestamp is
+            // epoch ms, time_ns is nanoseconds. `num_clock`/`wide_clock`
+            // honor `(unit)` header suffixes; an epoch-scale stamp is
+            // differenced in f64 before the f32 cast or the ~131 s ulp
+            // erases the trace. When no clock resolves the index axis
+            // draws the trace but the measured pF must not be fabricated.
+            let clock = crate::tables::num_clock(&sheet, "time", "ms")
+                .map(|(values, factor)| values.iter().map(|v| v * factor).collect::<Vec<f32>>())
+                .or_else(|| {
+                    [
+                        ("time_s", "s", 1000.0),
+                        ("timestamp", "ms", 1.0),
+                        ("time_ns", "ns", 1e-6),
+                    ]
+                    .iter()
+                    .find_map(|(name, unit, to_ms)| {
+                        crate::tables::wide_clock(&sheet, name, unit).map(|(values, factor)| {
+                            let t0 = values.first().copied().unwrap_or(0.0);
+                            let origin = if t0.abs() > 1.0e6 { t0 } else { 0.0 };
+                            values
+                                .iter()
+                                .map(|v| ((v - origin) * factor * to_ms) as f32)
+                                .collect::<Vec<f32>>()
+                        })
+                    })
+                });
+            let time = clock
+                .clone()
                 .unwrap_or_else(|| (0..current.len()).map(|i| i as f32).collect());
             let (t0, t1) = hv_step_window(&time, current).unwrap_or((
                 time.first().copied().unwrap_or(0.0),
                 time.last().copied().unwrap_or(0.0),
             ));
             let config = hv_config_text(root, session, device);
-            let delta_v = config.as_deref().and_then(hv_delta_v).unwrap_or(80.0);
-            let measured = hv_capacitance_pf(&time, current, t0, t1, delta_v).unwrap_or(0.0);
+            // Without the nozzle config's step voltages there is no measured
+            // capacitance — don't fabricate one from an assumed 80 V step.
+            let measured = if clock.is_none() {
+                None
+            } else {
+                config
+                    .as_deref()
+                    .and_then(hv_delta_v)
+                    .and_then(|delta_v| hv_capacitance_pf(&time, current, t0, t1, delta_v))
+            };
             let expected = config.as_deref().and_then(hv_expected_pf);
             let result = session_text(root, session, &format!("ic_hv_toggle/{device}_result.json"));
             let (overall, flags) = hv_firmware_flags(&result);
@@ -357,15 +500,22 @@ pub(super) fn hv_transient(root: &Path, session_ids: &[String]) -> PlotScene {
                 current,
                 MARK,
             ));
-            let mut counts = vec![measured];
-            let mut edges = vec![0.0, 1.0];
-            if let Some(expected) = expected {
+            // A subnormal voltage step or a huge expected value computes
+            // inf — an inf count makes ymax inf and sinks the panel.
+            let mut counts: Vec<f32> = measured
+                .iter()
+                .copied()
+                .filter(|value| value.is_finite())
+                .collect();
+            if let Some(expected) = expected.filter(|value| value.is_finite()) {
                 counts.push(expected);
-                edges.push(2.0);
             }
+            let edges: Vec<f32> = (0..=counts.len()).map(|i| i as f32).collect();
             let ymax = counts.iter().copied().fold(1.0f32, f32::max);
             panels.push(panel(
-                format!("{device} {measured:.1} pF fails {fails}"),
+                measured
+                    .map(|measured| format!("{device} {measured:.1} pF fails {fails}"))
+                    .unwrap_or_else(|| format!("{device} capacitance not measured, fails {fails}")),
                 0.0,
                 (counts.len()) as f32,
                 0.0,
@@ -418,6 +568,9 @@ fn spectrum_panel(columns: &[Vec<f32>]) -> Panel {
             .filter(|value| value.is_finite())
             .collect();
         if kept.len() < 16 {
+            // Keep the palette slot — a short or missing column draws
+            // nothing but must not shift a later session's color.
+            series.push(stroke(Vec::new(), Vec::new(), false));
             continue;
         }
         let (freqs, psd) = welch_psd(&kept, 1.0 / SAMPLE_S, 4096, 0.5);
@@ -454,7 +607,9 @@ fn time_panel(series: Vec<Series>, ymin: f32, ymax: f32, y_label: &str) -> Panel
     let mut panel = panel(String::new(), 0.0, 1.0, ymin, ymax, series);
     // `panel` turns a tiny span into +1. A flat trace should stay near its value.
     panel.ymin = ymin;
-    panel.ymax = if ymax > ymin { ymax } else { ymin + 1.0e-6 };
+    // A constant extreme trace still needs ymin < ymax - 1e-6 is a no-op
+    // past ~1e26 where the f32 ulp dwarfs it.
+    panel.ymax = if ymax > ymin { ymax } else { ymin.next_up() };
     panel.y_label = y_label.to_owned();
     panel
 }
@@ -472,55 +627,11 @@ fn fit_time_axis(panels: &mut [Panel], x_lo: f32, x_hi: f32, fft: bool) {
     }
 }
 
-fn axis_samples(samples: &[f32], window: Option<(f32, f32)>) -> Vec<f32> {
-    samples
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| {
-            if !value.is_finite() || !inside(index, window) {
-                return None;
-            }
-            Some(*value)
-        })
-        .collect()
-}
-
-fn finite_window(samples: &[f32], window: Option<(f32, f32)>) -> Option<(f32, f32)> {
-    let mut lo = f32::MAX;
-    let mut hi = f32::MIN;
-    for (index, value) in samples.iter().enumerate() {
-        if !value.is_finite() || !inside(index, window) {
-            continue;
-        }
-        let t = index as f32 * SAMPLE_S;
-        lo = lo.min(t);
-        hi = hi.max(t);
-    }
-    (lo <= hi).then_some((lo, hi))
-}
-
-fn inside(index: usize, window: Option<(f32, f32)>) -> bool {
+fn inside(t: f32, window: Option<(f32, f32)>) -> bool {
     let Some((lo, hi)) = window else {
         return true;
     };
-    let t = index as f32 * SAMPLE_S;
     t >= lo && t <= hi
-}
-
-/// One point per sample. Time is the row index, so a gap stays where the file has one.
-pub(super) fn trace(samples: &[f32]) -> (Vec<f32>, Vec<f32>) {
-    (
-        (0..samples.len())
-            .map(|index| index as f32 * SAMPLE_S)
-            .collect(),
-        samples.to_vec(),
-    )
-}
-
-/// 0.5% tails, then a slim margin. One ADC spike must not set the axis, and a
-/// flat trace stays near its value instead of gaining an empty unit of range.
-pub(super) fn robust_span(samples: &[f32]) -> Option<(f32, f32)> {
-    robust_limits(samples)
 }
 
 fn hv_config_text(root: &Path, session: &str, device: &str) -> Option<String> {
@@ -536,4 +647,88 @@ fn hv_config_text(root: &Path, session: &str, device: &str) -> Option<String> {
             .join("config.json"),
     )
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use scan_kit_core::robust_limits;
+
+    use super::*;
+
+    #[test]
+    fn an_open_trace_keeps_every_sample_and_the_robust_axis() {
+        let mut samples = vec![1.0f32; 400];
+        samples[3] = 10_000.0;
+        samples[10] = f32::NAN;
+        let (xs, ys, xspan, yspan) = drawn_trace(&samples, None, None, None);
+        assert_eq!(ys.len(), samples.len());
+        assert_eq!(xs.len(), samples.len());
+        assert!(ys[10].is_nan());
+        assert_eq!(ys[3], 10_000.0);
+        assert_eq!(ys[0], 1.0);
+        assert!((xs[10] - 0.010).abs() < 1e-6);
+        let (lo, hi) = yspan.unwrap();
+        let (want_lo, want_hi) = robust_limits(&samples).unwrap();
+        assert_eq!(lo, want_lo);
+        assert_eq!(hi, want_hi);
+        assert!(hi < 10.0, "{hi}");
+        let (x0, x1) = xspan.unwrap();
+        assert_eq!(x0, 0.0);
+        assert!((x1 - 0.399).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_playhead_window_limits_the_axis_and_keeps_the_trace() {
+        let samples: Vec<f32> = (0..3_000)
+            .map(|index| if index == 2_500 { 80.0 } else { 1.0 })
+            .collect();
+        let (xs, ys, xspan, yspan) = drawn_trace(&samples, None, None, Some((0.0, 1.0)));
+        assert_eq!(ys.len(), 3_000);
+        assert_eq!(ys[2_500], 80.0);
+        let (lo, hi) = yspan.unwrap();
+        assert!(lo > 0.9 && hi < 1.1, "{lo} {hi}");
+        let (x0, x1) = xspan.unwrap();
+        assert_eq!(x0, 0.0);
+        assert!((x1 - 1.0).abs() < 1e-5, "{x1}");
+        assert!((xs[1_000] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_window_past_the_data_falls_back_to_the_full_span() {
+        // A stray playhead past the trace end must not leave panels on the
+        // default 0..1 frame.
+        let samples: Vec<f32> = vec![1.0; 500];
+        let (_, _, xspan, yspan) = drawn_trace(&samples, None, None, Some((9e9, 9e9 + 1.0)));
+        let (x0, x1) = xspan.unwrap();
+        assert_eq!(x0, 0.0);
+        assert!((x1 - 0.499).abs() < 1e-5, "{x1}");
+        assert!(yspan.is_some());
+    }
+
+    #[test]
+    fn a_beam_mask_blanks_dropped_rows_before_the_axis() {
+        let samples = vec![1.0f32, 4.0, 9.0, 16.0];
+        let keep = [true, false, true, false];
+        let (_, ys, xspan, yspan) = drawn_trace(&samples, None, Some(&keep), None);
+        assert!(ys[1].is_nan());
+        assert!(ys[3].is_nan());
+        assert_eq!(ys[0], 1.0);
+        assert_eq!(ys[2], 9.0);
+        let (x0, x1) = xspan.unwrap();
+        assert_eq!(x0, 0.0);
+        assert!((x1 - 0.002).abs() < 1e-6);
+        let (lo, hi) = yspan.unwrap();
+        let (want_lo, want_hi) = robust_limits(&[1.0, 9.0]).unwrap();
+        assert_eq!(lo, want_lo);
+        assert_eq!(hi, want_hi);
+        assert!(keeps_every_row(&[
+            Segment::Beam {
+                state: BeamGate::Both
+            },
+            Segment::Rank { which: Rank::All },
+        ]));
+        assert!(!keeps_every_row(&[Segment::Beam {
+            state: BeamGate::On
+        }]));
+    }
 }

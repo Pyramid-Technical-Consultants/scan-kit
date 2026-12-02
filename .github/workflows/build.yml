@@ -8,6 +8,15 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+
+# A push to a pull request supersedes the run still in flight for the same
+# ref — cancel it instead of paying for both. Branch and tag pushes keep
+# their full runs (a merge's red/green signal must not be cancelled by the
+# next merge).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -17,13 +26,18 @@ jobs:
     name: Rust format, lint, and test
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      # rust-cache ignores a virtual workspace's root Cargo.toml, and an exact
+      # hit never saves again. Key on that file so a profile edit cannot keep
+      # restoring stale artifacts.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: "${{ hashFiles('Cargo.toml') }}"
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -51,14 +65,19 @@ jobs:
     name: Plot wasm and desktop frontend
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
 
+      # rust-cache ignores a virtual workspace's root Cargo.toml, and an exact
+      # hit never saves again. Key on that file so a profile edit cannot keep
+      # restoring stale artifacts.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: "${{ hashFiles('Cargo.toml') }}"
 
       - name: Lint the plot crate for wasm32
         run: cargo clippy -p scan-kit-plot --no-deps --target wasm32-unknown-unknown -- -D warnings
@@ -84,7 +103,7 @@ jobs:
         if: steps.bindgen-install.outcome != 'success'
         run: cargo install wasm-bindgen-cli --locked --version "${{ steps.bindgen.outputs.version }}"
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -135,13 +154,18 @@ jobs:
     name: Build (${{ matrix.os }})
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
+      # rust-cache ignores a virtual workspace's root Cargo.toml, and an exact
+      # hit never saves again. Key on that file so a profile edit cannot keep
+      # restoring stale artifacts.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: "${{ hashFiles('Cargo.toml') }}"
 
       - name: Resolve the wasm-bindgen CLI version from Cargo.lock
         id: bindgen
@@ -161,7 +185,7 @@ jobs:
         if: steps.bindgen-install.outcome != 'success'
         run: cargo install wasm-bindgen-cli --locked --version "${{ steps.bindgen.outputs.version }}"
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -213,9 +237,9 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -241,7 +265,7 @@ jobs:
         with:
           tool: cargo-cyclonedx@0.5.10
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -251,7 +275,7 @@ jobs:
           cargo cyclonedx -f json --spec-version 1.5 --no-build-deps \
             --manifest-path apps/desktop/src-tauri/Cargo.toml --override-filename sbom
           mv apps/desktop/src-tauri/sbom.json "artifacts/scan-kit-${VERSION}-rust.cdx.json"
-          (cd apps/desktop && npm sbom --package-lock-only --omit dev --sbom-format cyclonedx) \
+          (cd apps/desktop && npm sbom --package-lock-only --omit dev --sbom-format cyclonedx --sbom-type application) \
             > "artifacts/scan-kit-${VERSION}-webview.cdx.json"
 
       - name: Create GitHub Release

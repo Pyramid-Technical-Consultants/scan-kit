@@ -1,6 +1,6 @@
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -50,12 +50,17 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 let root: Root | null = null;
 
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
 afterEach(() => {
   act(() => {
     root?.unmount();
   });
   root = null;
   document.body.replaceChildren();
+  vi.useRealTimers();
 });
 
 it("writes a phantom study from the catalog defaults", async () => {
@@ -64,6 +69,10 @@ it("writes a phantom study from the catalog defaults", async () => {
   await act(async () => {
     root = createRoot(host);
     root.render(<PhantomSynthesis />);
+  });
+  // The preview is debounced — let the timer fire before asserting.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
   });
   expect(document.body.textContent).toContain("CT 80×80×70");
   expect(document.body.textContent).toContain("Water box, bone and lung slabs");
@@ -84,4 +93,38 @@ it("writes a phantom study from the catalog defaults", async () => {
     }),
   );
   expect(document.body.textContent).toContain("Wrote 70 CT slices");
+});
+
+it("a cleared numeric field never ships 0 to the preview", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<PhantomSynthesis />);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  const label = [...document.body.querySelectorAll("label")].find((item) =>
+    item.textContent?.includes("Pixel Spacing"),
+  );
+  const field = label?.parentElement?.querySelector("input");
+  expect(field).toBeTruthy();
+  const before = vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === "scan_kit_phantom_preview").length;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    setter!.call(field, "");
+    field!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  // The mount-time preview alone would satisfy a bare not.toContain(0) —
+  // prove a post-clear preview actually fired, then check its value.
+  const previews = vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === "scan_kit_phantom_preview")
+    .map(([, args]) => (args as { params: { pixel?: unknown } }).params.pixel);
+  expect(previews.length).toBeGreaterThan(before);
+  expect(previews.slice(before)).not.toContain(0);
 });

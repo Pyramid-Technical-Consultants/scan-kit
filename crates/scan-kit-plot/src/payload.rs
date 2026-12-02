@@ -5,12 +5,14 @@
 //! RGBA pixels. The shell reads the header for its controls. The wasm plot uploads
 //! the rest without parsing series again.
 
+use std::sync::Arc;
+
 use scan_kit_core::{Control, DataTable, Panel, PlotScene, VolumeMark};
 use serde::{Deserialize, Serialize};
 
 use crate::render::{
-    build_marks, build_marks_without_polylines, decode_lines, decode_points, decode_quads,
-    encode_lines, encode_points, encode_quads, header_panels, line_stamp, Marks, PanelBatch, Plot,
+    build_marks_without_polylines, decode_lines, decode_points, decode_quads, encode_lines,
+    encode_points, encode_quads, header_panels, line_stamp, write_strokes, Marks, PanelBatch, Plot,
     LINE_STRIDE, POINT_STRIDE, QUAD_STRIDE,
 };
 
@@ -58,6 +60,9 @@ pub struct PlotHeader {
     volume_origin: [f32; 3],
     #[serde(default)]
     volume_voxel: f32,
+    /// X, Y, Z millimetres. Zero keeps the cube described by `volume_voxel`.
+    #[serde(default)]
+    volume_spacing: [f32; 3],
     #[serde(default)]
     volume_ramp: u8,
     #[serde(default)]
@@ -134,85 +139,165 @@ pub fn encode_plot_reusing(
     let stamp = line_stamp(&scene.panels);
     let held = held_lines.and_then(|text| text.parse::<u64>().ok());
     let reuse = stamp.reusable && held == Some(stamp.token);
-    let marks = if reuse {
-        build_marks_without_polylines(&scene.panels)
+    // Traces are counted here and written once into the finished picture.
+    let marks = build_marks_without_polylines(&scene.panels);
+    let line_count: u32 = if reuse {
+        marks.lines.len() as u32
     } else {
-        build_marks(&scene.panels)
+        marks.panels.iter().map(|batch| batch.line_count).sum()
     };
+    // Saturating: the decoder's checked_mul rejects the same overflow, so
+    // a wrapping product here would only desync the two sides.
+    let voxels = scene
+        .volume
+        .shape
+        .iter()
+        .fold(1usize, |acc, axis| acc.saturating_mul(*axis as usize));
+    // The decoder bounds session cubes at 64 total sharing a 1<<30 voxel
+    // budget — a scene past the ceiling would emit a payload its own
+    // decoder refuses, so keep the cubes that fit (volume_shape treatment).
+    fn keep_cubes(
+        cubes: &[scan_kit_core::SessionDose],
+        count: &mut usize,
+        voxels: &mut usize,
+    ) -> Vec<usize> {
+        let mut kept = Vec::new();
+        for (index, dose) in cubes.iter().enumerate() {
+            // The wire count is values.len() and read_cube refuses a cube
+            // past 1<<28 — charge the shared budget in the same units and
+            // keep only what the per-cube cap also admits.
+            let wire = dose.values.len();
+            if *count > 0 && wire <= (1usize << 28).min(*voxels) {
+                *count -= 1;
+                *voxels -= wire;
+                kept.push(index);
+            }
+        }
+        kept
+    }
+    let mut cube_count = 64usize;
+    let mut cube_voxels = 1usize << 30;
+    let kept_sessions = keep_cubes(&scene.volume.sessions, &mut cube_count, &mut cube_voxels);
+    let kept_plans = keep_cubes(&scene.volume.plans, &mut cube_count, &mut cube_voxels);
+    let kept_companions = keep_cubes(&scene.volume.companions, &mut cube_count, &mut cube_voxels);
+    // serde_json writes NaN/inf as null, which the decoder refuses — a
+    // non-finite scene float would sink the whole frame. Clamp at encode.
+    fn finite(value: f32) -> f32 {
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    }
     let header = PlotHeader {
         title: scene.title.clone(),
         controls: scene.controls.clone(),
         table: scene.table.clone(),
         panels: header_panels(&scene.panels),
         columns: scene.columns,
-        column_weights: scene.column_weights.clone(),
-        row_weights: scene.row_weights.clone(),
-        row_splits: scene.row_splits.clone(),
+        column_weights: scene.column_weights.iter().copied().map(finite).collect(),
+        row_weights: scene.row_weights.iter().copied().map(finite).collect(),
+        row_splits: scene.row_splits.iter().copied().map(finite).collect(),
         side: scene.side,
-        background,
-        foreground,
+        background: background.map(finite),
+        foreground: foreground.map(finite),
         quality: quality.into(),
         line_token: stamp.token.to_string(),
         reuse_lines: reuse,
         line_prefix: stamp.prefix,
         batches: marks.panels.clone(),
         heatmap_size: marks.heatmap_size.clone(),
-        lines: marks.lines.len() as u32,
+        lines: line_count,
         points: marks.points.len() as u32,
         quads: marks.quads.len() as u32,
-        volume_shape: scene.volume.shape,
-        volume_origin: scene.volume.origin,
-        volume_voxel: scene.volume.voxel,
+        volume_shape: if scene.volume.values.len() >= voxels && voxels <= (1 << 28) {
+            scene.volume.shape
+        } else {
+            // A shape the values don't fill — or one over the decoder's
+            // cube bound — would desync or be refused on decode.
+            [0, 0, 0]
+        },
+        volume_origin: scene.volume.origin.map(finite),
+        volume_voxel: finite(scene.volume.voxel),
+        volume_spacing: scene.volume.spacing.map(finite),
         volume_ramp: scene.volume.ramp,
-        volume_lo: scene.volume.lo,
-        volume_hi: scene.volume.hi,
-        volume_base_lo: scene.volume.base_lo,
-        volume_base_hi: scene.volume.base_hi,
-        volume_gain: scene.volume.gain,
-        volume_opacity: scene.volume.opacity,
+        volume_lo: finite(scene.volume.lo),
+        volume_hi: finite(scene.volume.hi),
+        volume_base_lo: finite(scene.volume.base_lo),
+        volume_base_hi: finite(scene.volume.base_hi),
+        volume_gain: finite(scene.volume.gain),
+        volume_opacity: finite(scene.volume.opacity),
         volume_mode: scene.volume.mode,
         volume_filter: scene.volume.filter,
-        volume_gantry: scene.volume.gantry,
+        volume_gantry: finite(scene.volume.gantry),
         volume_unit: scene.volume.unit.clone(),
         volume_phantom: scene.volume.show_phantom,
-        volume_field: scene.volume.field,
-        volume_ct: !scene.volume.ct.is_empty(),
-        volume_labels: !scene.volume.labels.is_empty(),
-        volume_sessions: scene.volume.sessions.len() as u32,
-        volume_plans: scene.volume.plans.len() as u32,
-        volume_companions: scene.volume.companions.len() as u32,
-        volume_session_focus: scene.volume.session_focus,
-        volume_colors: scene.volume.session_colors.clone(),
+        volume_field: scene.volume.field.map(finite),
+        volume_ct: scene.volume.ct.len() >= voxels,
+        volume_labels: scene.volume.labels.len() >= voxels,
+        volume_sessions: kept_sessions.len() as u32,
+        volume_plans: kept_plans.len() as u32,
+        volume_companions: kept_companions.len() as u32,
+        // focus and colors index the full sessions list — a dropped
+        // mid-list cube shifts every later index, so renumber both or the
+        // decoder focuses/colors the wrong session.
+        volume_session_focus: kept_sessions
+            .iter()
+            .position(|&index| index as u32 == scene.volume.session_focus)
+            // The focused cube was dropped — snap to the nearest kept
+            // session before it, not the unrelated first cube.
+            .or_else(|| {
+                kept_sessions
+                    .partition_point(|&index| (index as u32) < scene.volume.session_focus)
+                    .checked_sub(1)
+            })
+            .unwrap_or(0) as u32,
+        volume_colors: kept_sessions
+            .iter()
+            .filter_map(|&index| scene.volume.session_colors.get(index).copied())
+            .map(|color| color.map(finite))
+            .collect(),
     };
     let json = serde_json::to_vec(&header).map_err(|err| err.to_string())?;
     let mut out = Vec::with_capacity(
         4 + json.len()
-            + marks.lines.len() * LINE_STRIDE as usize
+            + line_count as usize * LINE_STRIDE as usize
             + marks.points.len() * POINT_STRIDE as usize
             + marks.quads.len() * QUAD_STRIDE as usize
-            + marks.heatmaps.iter().map(Vec::len).sum::<usize>(),
+            + marks
+                .heatmaps
+                .iter()
+                .map(|pixels| pixels.len())
+                .sum::<usize>(),
     );
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(&json);
-    out.extend_from_slice(&encode_lines(&marks.lines));
+    if reuse {
+        out.extend_from_slice(&encode_lines(&marks.lines));
+    } else {
+        let before = out.len();
+        write_strokes(&scene.panels, &mut out);
+        debug_assert_eq!(
+            (out.len() - before) / LINE_STRIDE as usize,
+            line_count as usize
+        );
+    }
     out.extend_from_slice(&encode_points(&marks.points));
     out.extend_from_slice(&encode_quads(&marks.quads));
     for pixels in &marks.heatmaps {
-        out.extend_from_slice(pixels);
+        out.extend_from_slice(pixels.as_slice());
     }
-    let voxels = scene.volume.shape[0] as usize
-        * scene.volume.shape[1] as usize
-        * scene.volume.shape[2] as usize;
-    if voxels > 0 && scene.volume.values.len() >= voxels {
+    if voxels > 0
+        && voxels != usize::MAX
+        && voxels <= (1 << 28)
+        && scene.volume.values.len() >= voxels
+    {
         write_cube(&mut out, &scene.volume.values[..voxels]);
-        if !scene.volume.ct.is_empty() {
-            write_f32s(
-                &mut out,
-                &scene.volume.ct[..voxels.min(scene.volume.ct.len())],
-            );
+        if scene.volume.ct.len() >= voxels {
+            write_f32s(&mut out, &scene.volume.ct[..voxels]);
         }
-        if !scene.volume.labels.is_empty() {
-            out.extend_from_slice(&scene.volume.labels[..voxels.min(scene.volume.labels.len())]);
+        if scene.volume.labels.len() >= voxels {
+            out.extend_from_slice(&scene.volume.labels[..voxels]);
         }
         let shape = [
             scene.volume.shape[0] as usize,
@@ -220,11 +305,20 @@ pub fn encode_plot_reusing(
             scene.volume.shape[2] as usize,
         ];
         // The view would otherwise scan this cube again on the UI thread.
-        let mut scan = scan_kit_core::scan_grid(
-            &scene.volume.values[..voxels],
-            shape,
-            scene.volume.voxel.max(1e-3),
-        );
+        // A scene that already scanned the cube hands that result over.
+        let mut scan = match scene
+            .volume
+            .prepared
+            .as_ref()
+            .filter(|scan| scan.covers(shape))
+        {
+            Some(ready) => ready.clone(),
+            None => scan_kit_core::scan_spacing(
+                &scene.volume.values[..voxels],
+                shape,
+                scene.volume.axes(),
+            ),
+        };
         let given = &scene.volume.integrals;
         if given.len() == 3
             && given
@@ -239,12 +333,15 @@ pub fn encode_plot_reusing(
         }
         write_scan(&mut out, &scan);
     }
-    for session in scene
-        .volume
-        .sessions
+    for session in kept_sessions
         .iter()
-        .chain(&scene.volume.plans)
-        .chain(&scene.volume.companions)
+        .map(|&index| &scene.volume.sessions[index])
+        .chain(kept_plans.iter().map(|&index| &scene.volume.plans[index]))
+        .chain(
+            kept_companions
+                .iter()
+                .map(|&index| &scene.volume.companions[index]),
+        )
     {
         write_session(&mut out, session);
     }
@@ -254,6 +351,7 @@ pub fn encode_plot_reusing(
 fn read_sessions(
     reader: &mut Reader<'_>,
     count: u32,
+    voxel_budget: &mut usize,
 ) -> Result<Vec<scan_kit_core::SessionDose>, String> {
     let mut doses = Vec::new();
     for _ in 0..count {
@@ -269,6 +367,11 @@ fn read_sessions(
         ];
         let voxel = f32::from_le_bytes(reader.take(4)?.try_into().unwrap());
         let n = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
+        // Each ~40-byte record can demand a ~1 GiB alloc — bound the
+        // cumulative total, not just each cube.
+        *voxel_budget = voxel_budget
+            .checked_sub(n)
+            .ok_or("plot payload volume is too large")?;
         let values = read_cube(reader, n)?;
         doses.push(scan_kit_core::SessionDose {
             values,
@@ -324,6 +427,13 @@ fn write_cube(out: &mut Vec<u8>, values: &[f32]) {
 }
 
 fn read_cube(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f32>, String> {
+    // ponytail: hard cap so a crafted header cannot force a giant alloc.
+    // Real patient scenes ship the full CT grid (512^2 x ~300 slices is
+    // routine); 2^28 voxels is ~1 GiB of f32 and still bounded for wasm32.
+    // Reject before the block walk — its per-block tuples amplify ~4x.
+    if count > 1 << 28 {
+        return Err("plot payload volume is too large".into());
+    }
     // Walk the blocks first, so a bad count fails before the cube is allocated.
     let mut walk = Reader {
         bytes: reader.bytes,
@@ -339,7 +449,10 @@ fn read_cube(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f32>, String> 
         if end > count || end == at {
             return Err("plot payload cube is malformed".into());
         }
-        blocks.push((start, end, walk.take(literal * 4)?));
+        let bytes = literal
+            .checked_mul(4)
+            .ok_or("plot payload cube is malformed")?;
+        blocks.push((start, end, walk.take(bytes)?));
         at = end;
     }
     let mut values = vec![0.0f32; count];
@@ -352,8 +465,9 @@ fn read_cube(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f32>, String> 
 
 fn read_f32s(reader: &mut Reader<'_>, count: usize) -> Result<Vec<f32>, String> {
     let bytes = count.checked_mul(4).ok_or("plot payload is truncated")?;
+    let raw = reader.take(bytes)?;
     let mut values = vec![0.0f32; count];
-    copy_le(reader.take(bytes)?, &mut values);
+    copy_le(raw, &mut values);
     Ok(values)
 }
 
@@ -461,7 +575,25 @@ fn write_f32s(out: &mut Vec<u8>, values: &[f32]) {
 }
 
 pub fn plot_header(bytes: &[u8]) -> Result<PlotHeader, String> {
-    decode_plot(bytes).map(|(header, _, _, _, _)| header)
+    // The header is the leading JSON — decoding the whole payload would
+    // allocate every dose cube just to answer this.
+    if bytes.len() < 4 {
+        return Err("plot payload is truncated".into());
+    }
+    let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let end = 4usize
+        .checked_add(json_len)
+        .filter(|end| *end <= bytes.len())
+        .ok_or("plot payload is truncated")?;
+    serde_json::from_slice(&bytes[4..end]).map_err(|err| err.to_string())
+}
+
+impl PlotHeader {
+    /// The payload defers its line prefix to the previous plot — a stateless
+    /// decode cannot render it.
+    pub fn reuses_lines(&self) -> bool {
+        self.reuse_lines
+    }
 }
 
 /// GPU bytes already packed by [`encode_plot_quality`]. Uploading these skips a
@@ -489,22 +621,38 @@ pub(crate) fn decode_plot(
     let json_len = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
     let header: PlotHeader =
         serde_json::from_slice(reader.take(json_len)?).map_err(|err| err.to_string())?;
-    let line_bytes = reader
-        .take(header.lines as usize * LINE_STRIDE as usize)?
-        .to_vec();
-    let point_bytes = reader
-        .take(header.points as usize * POINT_STRIDE as usize)?
-        .to_vec();
-    let quad_bytes = reader
-        .take(header.quads as usize * QUAD_STRIDE as usize)?
-        .to_vec();
+    let mut take_marks = |count: u32, stride: u64| -> Result<&[u8], String> {
+        let bytes = (count as u64)
+            .checked_mul(stride)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| "plot payload marks are too large".to_string())?;
+        reader.take(bytes)
+    };
+    let line_bytes = take_marks(header.lines, LINE_STRIDE)?.to_vec();
+    let point_bytes = take_marks(header.points, POINT_STRIDE)?.to_vec();
+    let quad_bytes = take_marks(header.quads, QUAD_STRIDE)?.to_vec();
     let lines = decode_lines(&line_bytes);
     let points = decode_points(&point_bytes);
     let quads = decode_quads(&quad_bytes);
+    if header.heatmap_size.len() > 1024
+        || header
+            .heatmap_size
+            .iter()
+            .any(|(cols, rows)| *cols == 0 || *rows == 0 || *cols > 4096 || *rows > 4096)
+    {
+        return Err("plot payload heatmap size out of range".into());
+    }
     let heatmaps = header
         .heatmap_size
         .iter()
-        .map(|(cols, rows)| reader.take((cols * rows * 4) as usize).map(<[u8]>::to_vec))
+        .map(|(cols, rows)| {
+            let bytes = (*cols as u64)
+                .checked_mul(*rows as u64)
+                .and_then(|texels| texels.checked_mul(4))
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .ok_or_else(|| "plot payload heatmap is too large".to_string())?;
+            reader.take(bytes).map(|bytes| Arc::new(bytes.to_vec()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let marks = Marks {
         lines,
@@ -517,6 +665,88 @@ pub(crate) fn decode_plot(
     if marks.panels.len() != header.panels.len() {
         return Err("plot payload panel count mismatch".into());
     }
+    // Each panel costs a bind group, a uniform slot, and per-frame draws —
+    // a crafted header must not mint them unbounded.
+    if header.panels.len() > 1024 {
+        return Err("plot payload panel count out of range".into());
+    }
+    let fits = |start: u32, count: u32, len: usize| {
+        (start as usize)
+            .checked_add(count as usize)
+            .is_some_and(|end| end <= len)
+    };
+    // Line ranges address the full logical buffer: this payload's records
+    // after the `line_prefix` records an earlier payload already stored. A
+    // non-reuse payload owns the whole buffer — its records ARE the bound.
+    let line_len = if header.reuse_lines {
+        (header.line_prefix as usize).saturating_add(marks.lines.len())
+    } else {
+        marks.lines.len()
+    };
+    for batch in &marks.panels {
+        if batch.heats.len() > 4096
+            || batch.line_runs.len() > 4096
+            || batch.point_runs.len() > 4096
+            || batch.clouds.len() > 4096
+        {
+            return Err("plot payload run count out of range".into());
+        }
+        if !fits(batch.line_start, batch.line_count, line_len)
+            || !fits(batch.point_start, batch.point_count, marks.points.len())
+            || !fits(batch.quad_start, batch.quad_count, marks.quads.len())
+            || batch.heats.iter().any(|(quad, texture)| {
+                // Heats are appended past the batch's solid quads — an index
+                // inside the solid range would draw the quad twice.
+                let solid_end = batch.quad_start as usize + batch.quad_count as usize;
+                (*quad as usize) < solid_end
+                    || *quad as usize >= marks.quads.len()
+                    || *texture >= marks.heatmaps.len()
+                    // The GPU draws the pair's texture; the CPU sampler
+                    // reads the quad's own heatmap — they must agree.
+                    || marks.quads[*quad as usize].heatmap != Some(*texture)
+            })
+            || batch
+                .line_runs
+                .iter()
+                .any(|run| !fits(run.start, run.count, line_len))
+            || batch
+                .point_runs
+                .iter()
+                .any(|run| !fits(run.start, run.count, marks.points.len()))
+            || batch.point_runs.iter().any(|run| {
+                run.timed && {
+                    let run = &marks.points[run.start as usize..(run.start + run.count) as usize];
+                    run.iter().any(|point| !point.time.is_finite())
+                        || run.windows(2).any(|pair| pair[0].time > pair[1].time)
+                }
+            })
+            || batch.clouds.iter().any(|cloud| {
+                !fits(cloud.start, cloud.count, marks.points.len())
+                    || cloud.heatmap.is_some_and(|index| {
+                        marks.heatmap_size.get(index as usize) != Some(&(cloud.cols, cloud.rows))
+                    })
+            })
+        {
+            return Err("plot payload index out of range".into());
+        }
+    }
+    let heated: std::collections::HashSet<u32> = marks
+        .panels
+        .iter()
+        .flat_map(|batch| batch.heats.iter().map(|(quad, _)| *quad))
+        .collect();
+    if marks.quads.iter().any(|quad| {
+        quad.heatmap
+            .is_some_and(|index| index >= marks.heatmaps.len())
+    }) || marks.quads.iter().enumerate().any(|(index, quad)| {
+        // Solid is heat (-0.5,0.5]; a textured or dose heat (0.5,2.5) is
+        // only coherent on a heats-referenced quad — anything else reads
+        // screen-space on the GPU but fills data-space on the CPU.
+        !(-0.5..=0.5).contains(&quad.heat)
+            && !(heated.contains(&(index as u32)) && (0.5..2.5).contains(&quad.heat))
+    }) {
+        return Err("plot payload quad value out of range".into());
+    }
     let voxels = header
         .volume_shape
         .iter()
@@ -526,6 +756,7 @@ pub(crate) fn decode_plot(
         shape: header.volume_shape,
         origin: header.volume_origin,
         voxel: header.volume_voxel,
+        spacing: header.volume_spacing,
         ramp: header.volume_ramp,
         lo: header.volume_lo,
         hi: header.volume_hi,
@@ -543,6 +774,17 @@ pub(crate) fn decode_plot(
         session_focus: header.volume_session_focus,
         ..VolumeMark::default()
     };
+    // Real scenes ship a handful of session cubes; a crafted count is a
+    // ~40-byte-per-GiB allocation amplifier. Header-known — check before
+    // the volume decode pays for a reject.
+    if header
+        .volume_sessions
+        .saturating_add(header.volume_plans)
+        .saturating_add(header.volume_companions)
+        > 64
+    {
+        return Err("plot payload session count out of range".into());
+    }
     let mut scan = None;
     if voxels > 0 {
         volume.values = read_cube(&mut reader, voxels)?;
@@ -561,9 +803,10 @@ pub(crate) fn decode_plot(
             ],
         )?);
     }
-    volume.sessions = read_sessions(&mut reader, header.volume_sessions)?;
-    volume.plans = read_sessions(&mut reader, header.volume_plans)?;
-    volume.companions = read_sessions(&mut reader, header.volume_companions)?;
+    let mut voxel_budget = 1usize << 30;
+    volume.sessions = read_sessions(&mut reader, header.volume_sessions, &mut voxel_budget)?;
+    volume.plans = read_sessions(&mut reader, header.volume_plans, &mut voxel_budget)?;
+    volume.companions = read_sessions(&mut reader, header.volume_companions, &mut voxel_budget)?;
     Ok((
         header,
         marks,
@@ -623,14 +866,16 @@ impl Plot {
             header.foreground,
         );
         plot.encoded = Some(encoded);
-        if let Some(parts) = dose {
-            plot.attach_parts(parts);
-        }
+        // carry_lines must precede attach_parts so guide capture can tell a
+        // suffix-only reuse_lines buffer from a complete one.
         plot.carry_lines(
             header.line_token.parse::<u64>().unwrap_or(0),
             header.reuse_lines,
             header.line_prefix,
         );
+        if let Some(parts) = dose {
+            plot.attach_parts(parts);
+        }
         plot
     }
 }
@@ -659,6 +904,7 @@ mod tests {
     use scan_kit_core::Series;
 
     use super::*;
+    use crate::render::build_marks;
 
     #[test]
     fn payload_round_trips_marks_and_panel_frames() {
@@ -727,6 +973,131 @@ mod tests {
         assert_eq!(header.side, 1);
         assert!(marks.quads.iter().any(|quad| quad.heatmap == Some(0)));
         assert!(decode_plot(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn a_guide_with_duplicate_vertices_round_trips_aligned() {
+        // The marks writer used to drop consecutive duplicates while the
+        // byte writer emitted them — header.lines under-counted and every
+        // section after the lines decoded at the wrong offset.
+        let scene = PlotScene {
+            title: "dup".into(),
+            panels: vec![Panel {
+                title: "a".into(),
+                y_label: String::new(),
+                x_label: String::new(),
+                xmin: 0.0,
+                xmax: 4.0,
+                ymin: 0.0,
+                ymax: 4.0,
+                series: vec![
+                    Series::Guide {
+                        xs: vec![0.0, 0.0, 1.0],
+                        ys: vec![0.0, 0.0, 1.0],
+                        color: [0.5, 0.5, 0.5, 1.0],
+                        thickness: 1.0,
+                    },
+                    Series::Points {
+                        xs: vec![1.0],
+                        ys: vec![2.0],
+                        color: [0.0, 1.0, 0.0, 1.0],
+                        radius: 3.0,
+                        times: Vec::new(),
+                    },
+                ],
+                x_labels: Vec::new(),
+                equal: false,
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: vec![1.0],
+            row_weights: vec![1.0],
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let bytes = encode_plot(&scene, [0.1, 0.1, 0.1, 1.0], [0.9, 0.9, 0.9, 1.0]).unwrap();
+        let (header, marks, _, _, _) = decode_plot(&bytes).unwrap();
+        let built = build_marks(&scene.panels);
+        // NaN break records never `==`, so compare counts and placement.
+        assert_eq!(marks.lines.len(), built.lines.len());
+        assert_eq!(header.lines as usize, marks.lines.len());
+        assert_eq!(
+            marks
+                .lines
+                .iter()
+                .map(|l| l.a[0].is_nan())
+                .collect::<Vec<_>>(),
+            built
+                .lines
+                .iter()
+                .map(|l| l.a[0].is_nan())
+                .collect::<Vec<_>>()
+        );
+        assert!(marks.lines.iter().any(|l| l.a[0].is_nan()));
+        assert_eq!(marks.points, built.points);
+    }
+
+    #[test]
+    fn a_payload_with_an_out_of_range_batch_is_rejected() {
+        let scene = PlotScene {
+            title: "t".into(),
+            panels: vec![Panel {
+                title: String::new(),
+                y_label: String::new(),
+                x_label: String::new(),
+                xmin: 0.0,
+                xmax: 4.0,
+                ymin: 0.0,
+                ymax: 4.0,
+                series: vec![Series::Polyline {
+                    xs: vec![0.0, 1.0],
+                    ys: vec![0.0, 1.0],
+                    color: [1.0; 4],
+                    thickness: 1.0,
+                }],
+                x_labels: Vec::new(),
+                equal: false,
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: vec![1.0],
+            row_weights: vec![1.0],
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let tamper = |field: &str, value: serde_json::Value| -> Vec<u8> {
+            let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            let mut header: serde_json::Value =
+                serde_json::from_slice(&bytes[4..4 + json_len]).unwrap();
+            header["batches"][0][field] = value;
+            let json = serde_json::to_vec(&header).unwrap();
+            let mut out = (json.len() as u32).to_le_bytes().to_vec();
+            out.extend(&json);
+            out.extend(&bytes[4 + json_len..]);
+            out
+        };
+        for (field, value) in [
+            ("quad_start", serde_json::json!(4_000_000_000u64)),
+            ("line_count", serde_json::json!(u32::MAX)),
+        ] {
+            assert!(decode_plot(&tamper(field, value)).is_err(), "{field}");
+        }
+        // A heatmap texture index past the texture list is caught too.
+        let mut header: serde_json::Value = {
+            let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            serde_json::from_slice(&bytes[4..4 + json_len]).unwrap()
+        };
+        header["batches"][0]["heats"] = serde_json::json!([[0, 9]]);
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut out = (json.len() as u32).to_le_bytes().to_vec();
+        out.extend(&json);
+        out.extend(&bytes[4 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize..]);
+        assert!(decode_plot(&out).is_err());
     }
 
     #[test]
@@ -809,14 +1180,22 @@ mod tests {
         scene.volume.gain = 1.0;
         scene.volume.ct = vec![12.0];
         scene.volume.labels = vec![3];
-        scene.volume.session_colors = vec![[0.2, 0.3, 0.8, 1.0]];
+        scene.volume.session_colors = vec![[0.2, 0.3, 0.8, 1.0], [0.9, 0.4, 0.1, 1.0]];
         scene.volume.session_focus = 1;
-        scene.volume.sessions = vec![scan_kit_core::SessionDose {
-            values: vec![4.0, 5.0],
-            shape: [1, 1, 2],
-            origin: [1.0, 2.0, 3.0],
-            voxel: 2.0,
-        }];
+        scene.volume.sessions = vec![
+            scan_kit_core::SessionDose {
+                values: vec![4.0, 5.0],
+                shape: [1, 1, 2],
+                origin: [1.0, 2.0, 3.0],
+                voxel: 2.0,
+            },
+            scan_kit_core::SessionDose {
+                values: vec![6.0],
+                shape: [1, 1, 1],
+                origin: [0.0; 3],
+                voxel: 1.0,
+            },
+        ];
         scene.volume.plans = vec![scan_kit_core::SessionDose {
             values: vec![7.0],
             shape: [1, 1, 1],
@@ -838,7 +1217,10 @@ mod tests {
         assert_eq!(scan.integrals, fresh.integrals);
         assert!((volume.gantry - 90.0).abs() < 1e-4);
         assert_eq!(volume.session_focus, 1);
-        assert_eq!(volume.session_colors, vec![[0.2, 0.3, 0.8, 1.0]]);
+        assert_eq!(
+            volume.session_colors,
+            vec![[0.2, 0.3, 0.8, 1.0], [0.9, 0.4, 0.1, 1.0]]
+        );
         assert_eq!(volume.sessions[0].values, vec![4.0, 5.0]);
         assert_eq!(volume.plans[0].values, vec![7.0]);
         assert_eq!(volume.companions[0].values, vec![8.0]);
@@ -948,5 +1330,229 @@ mod tests {
             row_splits: Vec::new(),
             volume: scan_kit_core::VolumeMark::default(),
         }
+    }
+
+    #[test]
+    fn a_prepared_scan_is_the_one_the_picture_ships() {
+        let scanned = scan_kit_core::Volume {
+            origin: [0.0; 3],
+            shape: [2, 2, 1],
+            spacing: [1.0; 3],
+            values: vec![5.0, 0.0, 0.0, 0.0],
+        };
+        let scan = scan_kit_core::scan_volume(&scanned);
+        let mut scene = PlotScene {
+            title: "dose".into(),
+            panels: Vec::new(),
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: Vec::new(),
+            row_weights: Vec::new(),
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark {
+                values: vec![0.0, 4.0, 0.0, 0.0],
+                shape: [2, 2, 1],
+                origin: [0.0; 3],
+                voxel: 1.0,
+                spacing: [1.0; 3],
+                prepared: Some(scan.clone()),
+                ..scan_kit_core::VolumeMark::default()
+            },
+        };
+        let bytes = encode_plot(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]).unwrap();
+        let (_, _, _, volume, shipped) = decode_plot(&bytes).unwrap();
+        let shipped = shipped.expect("scan");
+        assert_eq!(volume.values, vec![0.0, 4.0, 0.0, 0.0]);
+        assert_eq!(shipped.peak_at, scan.peak_at);
+        assert_eq!(shipped.peak_at, [0, 0, 0]);
+        scene.volume.prepared = None;
+        let again = encode_plot(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]).unwrap();
+        let (_, _, _, _, fresh) = decode_plot(&again).unwrap();
+        assert_eq!(fresh.expect("fresh scan").peak_at, [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_gapped_polyline_packs_the_same_line_bytes() {
+        let mut ys = vec![1.0f32; 64];
+        ys[10] = f32::NAN;
+        ys[11] = f32::NAN;
+        ys[40] = 3.5;
+        let xs: Vec<f32> = (0..ys.len()).map(|index| index as f32 * 0.001).collect();
+        let mut scene = PlotScene::empty("timeline");
+        scene.panels = vec![Panel {
+            title: String::new(),
+            y_label: "nA".into(),
+            x_label: String::new(),
+            xmin: 0.0,
+            xmax: xs[xs.len() - 1],
+            ymin: 0.0,
+            ymax: 4.0,
+            series: vec![
+                Series::Polyline {
+                    xs: (0..50_001).map(|index| index as f32).collect(),
+                    ys: vec![0.25; 50_001],
+                    color: [0.1, 0.6, 0.3, 1.0],
+                    thickness: 2.0,
+                },
+                Series::Polyline {
+                    xs,
+                    ys,
+                    color: [0.2, 0.4, 0.8, 1.0],
+                    thickness: 1.5,
+                },
+                Series::Guide {
+                    xs: vec![0.0, 0.02],
+                    ys: vec![0.5, 0.5],
+                    color: [0.9, 0.2, 0.1, 1.0],
+                    thickness: 1.0,
+                },
+            ],
+            x_labels: Vec::new(),
+            equal: false,
+        }];
+        let packed = encode_plot(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]).unwrap();
+        let marks = build_marks(&scene.panels);
+        let classic = encode_lines(&marks.lines);
+        let (header, decoded, _, _, _) = decode_plot(&packed).unwrap();
+        assert_eq!(header.lines as usize, marks.lines.len());
+        assert_eq!(decoded.lines, marks.lines);
+        let json_len = u32::from_le_bytes(packed[..4].try_into().unwrap()) as usize;
+        let start = 4 + json_len;
+        let end = start + classic.len();
+        assert_eq!(&packed[start..end], classic.as_slice());
+    }
+
+    #[test]
+    fn a_prefix_does_not_extend_the_range_of_a_non_reuse_payload() {
+        let scene = PlotScene {
+            title: "t".into(),
+            panels: vec![Panel {
+                title: String::new(),
+                y_label: String::new(),
+                x_label: String::new(),
+                xmin: 0.0,
+                xmax: 4.0,
+                ymin: 0.0,
+                ymax: 4.0,
+                series: vec![Series::Polyline {
+                    xs: vec![0.0, 1.0],
+                    ys: vec![0.0, 1.0],
+                    color: [1.0; 4],
+                    thickness: 1.0,
+                }],
+                x_labels: Vec::new(),
+                equal: false,
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: vec![1.0],
+            row_weights: vec![1.0],
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&bytes[4..4 + json_len]).unwrap();
+        assert_eq!(header["reuse_lines"], false);
+        // A nonzero prefix with reuse off must not widen the line range —
+        // the GPU would draw past the uploaded buffer.
+        header["line_prefix"] = serde_json::json!(1_000_000u64);
+        header["batches"][0]["line_start"] = serde_json::json!(u32::MAX - 1);
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut out = (json.len() as u32).to_le_bytes().to_vec();
+        out.extend(&json);
+        out.extend(&bytes[4 + json_len..]);
+        assert!(decode_plot(&out).is_err());
+    }
+
+    #[test]
+    fn a_heat_index_inside_the_solid_quads_is_rejected() {
+        // Heats are appended past the batch's solid quads — an index into
+        // the solid range would draw that quad twice.
+        let scene = PlotScene {
+            title: "t".into(),
+            panels: vec![Panel {
+                title: String::new(),
+                y_label: String::new(),
+                x_label: String::new(),
+                xmin: 0.0,
+                xmax: 4.0,
+                ymin: 0.0,
+                ymax: 4.0,
+                series: vec![
+                    Series::Rects {
+                        x: vec![0.0],
+                        y: vec![0.0],
+                        w: vec![1.0],
+                        h: vec![1.0],
+                        color: [1.0; 4],
+                    },
+                    Series::Heatmap {
+                        values: vec![0.0, 1.0, 1.0, 0.0],
+                        cols: 2,
+                        rows: 2,
+                        ramp: 0,
+                        color: [1.0; 4],
+                        lo: 0.0,
+                        hi: 1.0,
+                    },
+                ],
+                x_labels: Vec::new(),
+                equal: false,
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 1,
+            column_weights: vec![1.0],
+            row_weights: vec![1.0],
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&bytes[4..4 + json_len]).unwrap();
+        let batch = &header["batches"][0];
+        let quad_start = batch["quad_start"].as_u64().unwrap();
+        // The encoded heat points past the solid quads — point it inside.
+        let heat = header["batches"][0]["heats"][0][0].as_u64().unwrap();
+        assert!(heat >= quad_start + batch["quad_count"].as_u64().unwrap());
+        header["batches"][0]["heats"][0][0] = serde_json::json!(quad_start);
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut out = (json.len() as u32).to_le_bytes().to_vec();
+        out.extend(&json);
+        out.extend(&bytes[4 + json_len..]);
+        assert!(decode_plot(&out).is_err());
+    }
+
+    #[test]
+    fn session_cubes_share_a_voxel_budget() {
+        // Two small records can each demand a ~0.5 GiB cube — individually
+        // legal, but the cumulative budget must stop the second one.
+        let mut bytes = Vec::new();
+        for n in [1u32, 1 << 29] {
+            for value in [1u32, 1, 1] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in [0f32, 0.0, 0.0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&1f32.to_le_bytes());
+            bytes.extend_from_slice(&n.to_le_bytes());
+            bytes.extend_from_slice(&n.to_le_bytes()); // zeros run
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // literal run
+        }
+        let mut reader = Reader {
+            bytes: &bytes,
+            at: 0,
+        };
+        let mut budget = 1usize << 20;
+        assert!(read_sessions(&mut reader, 2, &mut budget).is_err());
     }
 }

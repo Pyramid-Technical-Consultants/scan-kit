@@ -33,7 +33,7 @@ impl std::error::Error for GpuError {}
 
 /// Default adapter and device. Kernels and the offscreen plot both use it.
 pub async fn request_device() -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions::default())
         .await
@@ -58,20 +58,37 @@ pub async fn request_device() -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
 /// The process-wide offscreen plot device, or `NoAdapter` for the CPU picture.
 #[cfg(not(target_arch = "wasm32"))]
 fn native_gpu() -> Result<&'static render::PlotGpu, GpuError> {
-    static GPU: std::sync::OnceLock<Option<render::PlotGpu>> = std::sync::OnceLock::new();
-    GPU.get_or_init(|| {
-        let (device, queue) = block_on(request_device()).ok()?;
-        render::PlotGpu::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).ok()
-    })
-    .as_ref()
-    .ok_or(GpuError::NoAdapter)
+    // Cache only successes — a transient request_device failure must not be
+    // remembered as NoAdapter for the rest of the process. Serialize the
+    // cold-start init so parallel callers/tests do not build N duplicate
+    // GPU devices at once.
+    static GPU: std::sync::OnceLock<render::PlotGpu> = std::sync::OnceLock::new();
+    static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(gpu) = GPU.get() {
+        return Ok(gpu);
+    }
+    let _opening = OPENING.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(gpu) = GPU.get() {
+        return Ok(gpu);
+    }
+    let gpu = block_on(request_device())
+        .and_then(|result| result.ok())
+        .and_then(|(device, queue)| {
+            render::PlotGpu::new(device, queue, wgpu::TextureFormat::Rgba8Unorm).ok()
+        })
+        .ok_or(GpuError::NoAdapter)?;
+    Ok(GPU.get_or_init(|| gpu))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(future)
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
+    // A failed runtime build (fd exhaustion) must degrade to the CPU
+    // fallback, not panic inside get_or_init.
+    Some(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(future),
+    )
 }

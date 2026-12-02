@@ -12,7 +12,7 @@ pub use mc::run_mc;
 pub use task::{cancel_task, poll_task, start_task};
 
 pub use kernels::compile_scientific_shaders;
-pub use present::{invoke, open_plot, run_view, tool_input_schema, tools};
+pub use present::{invoke, invoke_flag, open_plot, run_view, tool_input_schema, tools};
 pub use scan_kit_plot::{
     compile_plot_shader, plot_shader_source, render_plot, request_device, GpuError as ComputeError,
 };
@@ -48,6 +48,14 @@ pub fn compile_shader() -> Result<(), String> {
 
 /// Add one to each element of a storage buffer and read it back.
 pub async fn round_trip_add_one(input: &[f32]) -> Result<Vec<f32>, ComputeError> {
+    // One thread per element — past 65535 workgroups the dispatch fails
+    // validation (a panic), and a zero-size buffer is invalid as well.
+    if input.is_empty() || input.len() > 65535 * 64 {
+        return Err(ComputeError::Message(format!(
+            "input length {} is out of dispatch range",
+            input.len()
+        )));
+    }
     let (device, queue) = request_device().await?;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("round-trip"),
@@ -66,7 +74,10 @@ pub async fn round_trip_add_one(input: &[f32]) -> Result<Vec<f32>, ComputeError>
         mapped_at_creation: true,
     });
     {
-        let mut mapped = buffer.slice(..).get_mapped_range_mut();
+        let mut mapped = buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .map_err(|err| ComputeError::Message(err.to_string()))?;
         mapped.copy_from_slice(&bytes);
     }
     buffer.unmap();
@@ -86,8 +97,8 @@ pub async fn round_trip_add_one(input: &[f32]) -> Result<Vec<f32>, ComputeError>
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -116,7 +127,7 @@ pub async fn round_trip_add_one(input: &[f32]) -> Result<Vec<f32>, ComputeError>
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
+        pass.dispatch_workgroups((input.len() as u32).div_ceil(64).max(1), 1, 1);
     }
     encoder.copy_buffer_to_buffer(&buffer, 0, &staging, 0, bytes.len() as u64);
     queue.submit(Some(encoder.finish()));
@@ -127,14 +138,31 @@ pub async fn round_trip_add_one(input: &[f32]) -> Result<Vec<f32>, ComputeError>
         .map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
+    let started = std::time::Instant::now();
+    loop {
+        match device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(50)),
+        }) {
+            Ok(_) | Err(wgpu::PollError::Timeout) => {}
+            Err(err) => return Err(ComputeError::Message(err.to_string())),
+        }
+        match receiver.try_recv() {
+            Ok(result) => {
+                result.map_err(|err| ComputeError::Message(err.to_string()))?;
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(err) => return Err(ComputeError::Message(err.to_string())),
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Err(ComputeError::Message("GPU readback timed out".into()));
+        }
+    }
+    let mapped = staging
+        .slice(..)
+        .get_mapped_range()
         .map_err(|err| ComputeError::Message(err.to_string()))?;
-    receiver
-        .recv()
-        .map_err(|err| ComputeError::Message(err.to_string()))?
-        .map_err(|err| ComputeError::Message(err.to_string()))?;
-    let mapped = staging.slice(..).get_mapped_range();
     let output = mapped
         .as_chunks::<4>()
         .0
@@ -165,8 +193,25 @@ mod tests {
         compile_shader().expect("shader");
         match block_on(round_trip_add_one(&[1.0, 2.0, 3.0, 4.0])) {
             Ok(values) => assert_eq!(values, vec![2.0, 3.0, 4.0, 5.0]),
-            Err(ComputeError::NoAdapter) => {}
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+            }
             Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn an_oversized_or_empty_dispatch_errors_before_the_device() {
+        // Past 65535 workgroups the dispatch fails validation — an Err must
+        // come back, not a device-side panic, and it must hold with no GPU.
+        let input = vec![0.0f32; 65535 * 64 + 1];
+        match block_on(round_trip_add_one(&input)) {
+            Err(ComputeError::Message(err)) => assert!(err.contains("dispatch"), "{err}"),
+            _ => panic!("an oversized dispatch must fail fast"),
+        }
+        match block_on(round_trip_add_one(&[])) {
+            Err(ComputeError::Message(_)) => {}
+            _ => panic!("an empty dispatch must fail fast"),
         }
     }
 }

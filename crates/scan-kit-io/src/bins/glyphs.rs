@@ -180,11 +180,18 @@ fn violin_marks(shapes: &[Vec<(f32, f32)>], color: [f32; 4]) -> Vec<Series> {
     ]
 }
 
+/// Sideways offset for one session's marks inside a category. The group is
+/// centered on the tick: n sessions spread over (n-1) * OFFSET.
+fn dodge(session: usize, sessions: usize) -> f32 {
+    (session as f32 + 0.5 - sessions as f32 * 0.5) * OFFSET
+}
+
 pub(super) fn box_series(
     table: &BTreeMap<String, Vec<f32>>,
     y: &[f32],
     categories: &[f32],
     session: usize,
+    sessions: usize,
     color: [f32; 4],
 ) -> Vec<Series> {
     let bins = table.get("_bin");
@@ -199,20 +206,20 @@ pub(super) fn box_series(
         let Some(stats) = box_stats(samples) else {
             continue;
         };
-        let center = index as f32 + (session as f32 - 0.5) * OFFSET;
+        let center = index as f32 + dodge(session, sessions);
         let left = center - BOX_WIDTH * 0.5;
         x.push(left);
         bottom.push(stats.q1);
         w.push(BOX_WIDTH);
-        h.push((stats.q3 - stats.q1).max(0.0));
+        h.push(((stats.q3 as f64 - stats.q1 as f64).clamp(0.0, f32::MAX as f64)) as f32);
         x.push(center - 0.01);
         bottom.push(stats.whisker_lo);
         w.push(0.02);
-        h.push((stats.q1 - stats.whisker_lo).max(0.0));
+        h.push(((stats.q1 as f64 - stats.whisker_lo as f64).clamp(0.0, f32::MAX as f64)) as f32);
         x.push(center - 0.01);
         bottom.push(stats.q3);
         w.push(0.02);
-        h.push((stats.whisker_hi - stats.q3).max(0.0));
+        h.push(((stats.whisker_hi as f64 - stats.q3 as f64).clamp(0.0, f32::MAX as f64)) as f32);
         med_x.extend([left, left + BOX_WIDTH]);
         med_y.extend([stats.median, stats.median]);
         med_x.push(f32::NAN);
@@ -240,6 +247,7 @@ pub(super) fn mean_series(
     y: &[f32],
     categories: &[f32],
     session: usize,
+    sessions: usize,
     color: [f32; 4],
 ) -> Vec<Series> {
     let bins = table.get("_bin");
@@ -250,8 +258,10 @@ pub(super) fn mean_series(
         if samples.is_empty() {
             continue;
         }
-        xs.push(index as f32 + (session as f32 - 0.5) * OFFSET);
-        ys.push(samples.iter().sum::<f32>() / samples.len() as f32);
+        xs.push(index as f32 + dodge(session, sessions));
+        // f64 accumulation — 2+ samples near f32::MAX overflow an f32 sum
+        // and hand pchip a NaN slope.
+        ys.push((samples.iter().map(|v| f64::from(*v)).sum::<f64>() / samples.len() as f64) as f32);
     }
     let curve = pchip(&xs, &ys);
     vec![
@@ -289,26 +299,67 @@ pub(super) fn scatter_series(
     scatter_cloud(xs, ys, Vec::new(), color, 2.5)
 }
 
+/// One empty consuming series — palette slots are positional per session,
+/// so a session that draws nothing must still hold its slot or the next
+/// session paints in its color.
+pub(super) fn empty_mark() -> Series {
+    Series::Polyline {
+        xs: Vec::new(),
+        ys: Vec::new(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        thickness: 1.0,
+    }
+}
+
+/// The marks a missing column emits — contour holds its slots in
+/// `contour_series`; every other glyph needs a placeholder here.
+pub(super) fn empty_slot_marks(glyph: &str) -> Vec<Series> {
+    if glyph == "contour" {
+        Vec::new()
+    } else {
+        vec![empty_mark()]
+    }
+}
+
+/// Whether the series takes the next palette slot (alpha>0 marks and
+/// session-ramp heatmaps do; alpha-0 linked marks and guides do not) —
+/// apply_palette's rule.
+pub(super) fn consumes_slot(series: &Series) -> bool {
+    match series {
+        Series::Polyline { color, .. }
+        | Series::Points { color, .. }
+        | Series::Bars { color, .. }
+        | Series::Rects { color, .. }
+        | Series::Triangles { color, .. } => color[3] > 0.0,
+        Series::Heatmap { ramp, .. } => scan_kit_core::is_session(*ramp),
+        Series::Guide { .. } | Series::Cloud { .. } => false,
+    }
+}
+
+/// Per-session contour marks, one entry per table — a session whose marks
+/// consume no slot gets a placeholder so the palette stays aligned.
 pub(super) fn contour_series(
     tables: &[BTreeMap<String, Vec<f32>>],
     key: &str,
     x_column: &str,
     cutoff_pct: f32,
-) -> Vec<Series> {
-    let mut drawn = Vec::new();
-    for table in tables {
-        let Some(xs) = table.get(x_column) else {
-            continue;
-        };
-        let Some(ys) = table.get(key) else { continue };
-        drawn.extend(cloud_series(
-            xs,
-            ys,
-            &[],
-            CloudDraw::Contour { cutoff: cutoff_pct },
-        ));
-    }
-    drawn
+) -> Vec<Vec<Series>> {
+    tables
+        .iter()
+        .map(|table| {
+            let marks = match (table.get(x_column), table.get(key)) {
+                (Some(xs), Some(ys)) => {
+                    cloud_series(xs, ys, &[], CloudDraw::Contour { cutoff: cutoff_pct })
+                }
+                _ => Vec::new(),
+            };
+            if marks.iter().any(consumes_slot) {
+                marks
+            } else {
+                vec![empty_mark()]
+            }
+        })
+        .collect()
 }
 
 pub(super) fn binned_trend(
@@ -316,6 +367,7 @@ pub(super) fn binned_trend(
     y: &[f32],
     categories: &[f32],
     session: usize,
+    sessions: usize,
     xmin: f32,
     xmax: f32,
     trend: Trend,
@@ -336,10 +388,10 @@ pub(super) fn binned_trend(
     }
     let coef = fit_trend(&phys, &medians, trend == Trend::Polynomial)?;
     let knots: Vec<f32> = (0..categories.len())
-        .map(|index| index as f32 + (session as f32 - 0.5) * OFFSET)
+        .map(|index| index as f32 + dodge(session, sessions))
         .collect();
     curve_across(xmin, xmax, &knots, coef[2] != 0.0, |plot_x| {
-        eval_trend(coef, phys_at_plot_x(plot_x, categories, session))
+        eval_trend(coef, phys_at_plot_x(plot_x, categories, session, sessions))
     })
 }
 
@@ -452,8 +504,13 @@ pub(super) fn eval_trend(coef: [f64; 3], x: f32) -> f32 {
     (coef[0] + coef[1] * x + coef[2] * x * x) as f32
 }
 
-pub(super) fn phys_at_plot_x(plot_x: f32, categories: &[f32], session: usize) -> f32 {
-    let index = plot_x - (session as f32 - 0.5) * OFFSET;
+pub(super) fn phys_at_plot_x(
+    plot_x: f32,
+    categories: &[f32],
+    session: usize,
+    sessions: usize,
+) -> f32 {
+    let index = plot_x - dodge(session, sessions);
     let n = categories.len();
     if n == 0 {
         return index;
@@ -528,10 +585,18 @@ pub(super) fn hist_panel(
     range: Option<(f32, f32)>,
     position_guides: bool,
 ) -> Panel {
+    // Missing and all-non-finite columns stay as empty slices — dropping
+    // them would shift every later session off its palette slot.
     let columns: Vec<&[f32]> = tables
         .iter()
-        .filter_map(|table| table.get(series.key).map(Vec::as_slice))
-        .filter(|column| column.iter().any(|value| value.is_finite()))
+        .map(|table| {
+            let column = table.get(series.key).map(Vec::as_slice).unwrap_or(&[]);
+            if column.iter().any(|value| value.is_finite()) {
+                column
+            } else {
+                &[]
+            }
+        })
         .collect();
     let guides: Vec<f32> = if !position_guides {
         Vec::new()
@@ -555,7 +620,7 @@ pub(super) fn hist_panel(
     } else {
         Vec::new()
     };
-    histogram_panel("", &columns, bins, shared, range, &guides)
+    histogram_panel(series.label, &columns, bins, shared, range, &guides)
 }
 
 pub(super) fn corr_panel(
@@ -563,12 +628,13 @@ pub(super) fn corr_panel(
     b: &YSeries,
     tables: &[BTreeMap<String, Vec<f32>>],
     group_label: &str,
-) -> Panel {
+) -> Option<Panel> {
     let mut series = Vec::new();
     let mut all_x = Vec::new();
     let mut all_y = Vec::new();
     for table in tables {
         let (Some(left), Some(right)) = (table.get(a.key), table.get(b.key)) else {
+            series.push(empty_mark());
             continue;
         };
         let mut xs = Vec::new();
@@ -580,6 +646,7 @@ pub(super) fn corr_panel(
             }
         }
         if xs.is_empty() {
+            series.push(empty_mark());
             continue;
         }
         all_x.extend(xs.iter().copied());
@@ -597,12 +664,20 @@ pub(super) fn corr_panel(
             let (x0, x1) = span(&xs);
             series.push(Series::Polyline {
                 xs: vec![x0, x1],
-                ys: vec![slope * x0 + intercept, slope * x1 + intercept],
+                ys: [
+                    f64::from(slope) * f64::from(x0) + f64::from(intercept),
+                    f64::from(slope) * f64::from(x1) + f64::from(intercept),
+                ]
+                .map(|y| (y.clamp(-f64::from(f32::MAX), f64::from(f32::MAX))) as f32)
+                .to_vec(),
                 color: [0.8, 0.8, 0.8, 0.0],
                 thickness: 1.5,
             });
         }
     }
+    // Each key can exist in a different table. Even then the slot is real -
+    // a skipped panel shifts every later panel one grid column, so a pair
+    // with no shared table still returns its diagonal guide.
     let (xmin, xmax) = span(&all_x);
     let (ymin, ymax) = span(&all_y);
     let lo = xmin.min(ymin);
@@ -613,7 +688,7 @@ pub(super) fn corr_panel(
         color: [0.6, 0.6, 0.6, 0.8],
         thickness: 1.0,
     });
-    Panel {
+    Some(Panel {
         title: String::new(),
         y_label: axis_label(b.label, group_label),
         x_label: axis_label(a.label, group_label),
@@ -624,13 +699,14 @@ pub(super) fn corr_panel(
         series,
         x_labels: Vec::new(),
         equal: false,
-    }
+    })
 }
 
 pub(super) fn interlock_guides(
     tables: &[BTreeMap<String, Vec<f32>>],
     categories: &[f32],
     metric: &str,
+    series_key: &str,
     x_column: &str,
     glyph: &str,
     xmin: f32,
@@ -667,11 +743,16 @@ pub(super) fn interlock_guides(
         && glyph != "scatter"
         && glyph != "contour"
     {
-        if let Some(expected) = tables
-            .iter()
-            .find_map(|table| table.get("expected_sigma").cloned())
-        {
-            guides.extend(sigma_bands(&expected, categories, metric == "sigma"));
+        // Each sigma panel draws its own device's band - sigma_error items
+        // share the base device's expected values.
+        let band_key = format!(
+            "expected_sigma_{}",
+            series_key.strip_suffix("_err").unwrap_or(series_key)
+        );
+        if tables.len() == 1 {
+            if let Some(expected) = tables[0].get(&band_key) {
+                guides.extend(sigma_bands(expected, categories, metric == "sigma"));
+            }
         }
     }
     guides
@@ -679,11 +760,14 @@ pub(super) fn interlock_guides(
 
 pub(super) fn dose_gates(categories: &[f32], glyph: &str, xmin: f32, xmax: f32) -> Vec<Series> {
     let samples: Vec<f32> = if glyph == "scatter" || glyph == "contour" {
+        // A non-finite step (xmax = +inf from a degenerate span) would loop
+        // forever — iterate the fixed 41 points the condition produced.
+        let step = (xmax - xmin).max(1e-3) / 40.0;
         let mut values = Vec::new();
-        let mut mu = xmin.max(1e-4);
-        while mu <= xmax {
-            values.push(mu);
-            mu += (xmax - xmin).max(1e-3) / 40.0;
+        if step.is_finite() {
+            for i in 0..=40 {
+                values.push(xmin.max(1e-4) + i as f32 * step);
+            }
         }
         values
     } else {
@@ -705,9 +789,9 @@ pub(super) fn dose_gates(categories: &[f32], glyph: &str, xmin: f32, xmax: f32) 
                 index as f32
             };
             let gate = ((GATE_ABS_MU + frac * f64::from(*mu)) / f64::from(*mu) * 100.0) as f32;
-            // mu = 0 (or NaN) makes the gate infinite/NaN — a guide at ±inf
-            // would poison the panel's y-range, so skip it.
-            if !gate.is_finite() {
+            // mu <= 0 (or NaN) makes the gate negative/infinite — a crossed
+            // or ±inf guide pair would poison the panel's y-range, so skip it.
+            if *mu <= 0.0 || !gate.is_finite() {
                 continue;
             }
             xs.push(x);
@@ -737,15 +821,13 @@ pub(super) fn sigma_bands(expected: &[f32], categories: &[f32], absolute: bool) 
         let mut hi = Vec::new();
         let mut lo = Vec::new();
         for (index, energy) in categories.iter().enumerate() {
-            let Some(mm) = expected.iter().copied().find(|value| same(*value, *energy)) else {
-                // expected is stored as parallel (energy, mm) pairs: energy, mm, energy, mm
+            // expected is stored as parallel (energy, mm) pairs.
+            let Some(center) = expected_at(expected, *energy) else {
                 continue;
             };
-            let _ = mm;
             xs.push(index as f32);
-            let band = expected_at(expected, *energy).unwrap_or(0.0) * frac;
+            let band = center * frac;
             if absolute {
-                let center = expected_at(expected, *energy).unwrap_or(0.0);
                 hi.push(center + band);
                 lo.push((center - band).max(0.0));
             } else {
@@ -806,7 +888,11 @@ pub(super) fn kde(values: &[f32], half: f32) -> Vec<(f32, f32)> {
     if values.is_empty() {
         return Vec::new();
     }
-    if values.len() == 1 || values.iter().all(|value| same(*value, values[0])) {
+    let lo = values.iter().copied().fold(f32::MAX, f32::min);
+    let hi = values.iter().copied().fold(f32::MIN, f32::max);
+    // "Flat" is relative to the data's scale — `same()`'s absolute 1e-4
+    // floor flattens every column under coulomb scale into a bare tick.
+    if values.len() == 1 || (hi - lo).abs() <= 1e-12 * hi.abs().max(lo.abs()).max(1e-30) {
         return vec![(values[0], half * 0.7)];
     }
     let n = values.len() as f64;
@@ -820,11 +906,9 @@ pub(super) fn kde(values: &[f32], half: f32) -> Vec<(f32, f32)> {
         .sum::<f64>()
         / (n - 1.0);
     let bw = n.powf(-0.2) * var.sqrt();
-    if bw < 1e-9 {
+    if bw.is_nan() || bw <= 0.0 {
         return vec![(values[0], half * 0.7)];
     }
-    let lo = values.iter().copied().fold(f32::MAX, f32::min);
-    let hi = values.iter().copied().fold(f32::MIN, f32::max);
     const STEPS: usize = 48;
     // ponytail: a long bin is a 256-bin histogram, gaussian cut at 4 bandwidths.
     // Under 512 samples the kernel still visits every point, which is what the
@@ -849,7 +933,11 @@ pub(super) fn kde(values: &[f32], half: f32) -> Vec<(f32, f32)> {
         .into_iter()
         .enumerate()
         .map(|(step, value)| {
-            let y = lo + (hi - lo) * step as f32 / (STEPS - 1) as f32;
+            // f64 span math like the grid eval above — hi - lo overflows
+            // f32 on mixed-sign extreme samples.
+            let y = (f64::from(lo)
+                + (f64::from(hi) - f64::from(lo)) * step as f64 / (STEPS - 1) as f64)
+                as f32;
             (y, half * (value / peak) as f32)
         })
         .collect()
@@ -898,8 +986,8 @@ pub(super) fn pchip(xs: &[f32], ys: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut h = vec![0.0f64; n - 1];
     let mut delta = vec![0.0f64; n - 1];
     for i in 0..n - 1 {
-        h[i] = f64::from(xs[i + 1] - xs[i]).max(1e-9);
-        delta[i] = f64::from(ys[i + 1] - ys[i]) / h[i];
+        h[i] = (f64::from(xs[i + 1]) - f64::from(xs[i])).max(1e-9);
+        delta[i] = (f64::from(ys[i + 1]) - f64::from(ys[i])) / h[i];
     }
     let mut slope = vec![0.0f64; n];
     slope[0] = delta[0];
@@ -934,4 +1022,111 @@ pub(super) fn pchip(xs: &[f32], ys: &[f32]) -> (Vec<f32>, Vec<f32>) {
     out_x.push(*xs.last().unwrap_or(&0.0));
     out_y.push(*ys.last().unwrap_or(&0.0));
     (out_x, out_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pchip_keeps_opposite_extreme_means_finite() {
+        // Midpoint means of +-3e38 fit f32; a plain mean overflows to inf.
+        let (_xs, ys) = pchip(&[0.0, 1.0, 2.0], &[-3.0e38, 0.0, 3.0e38]);
+        assert_eq!(
+            ys,
+            vec![
+                -3.0e38, -2.625e38, -2.25e38, -1.875e38, -1.5e38, -1.125e38, -7.5e37, -3.75e37,
+                0.0, 3.75e37, 7.5e37, 1.125e38, 1.5e38, 1.875e38, 2.25e38, 2.625e38, 3.0e38
+            ]
+        );
+    }
+
+    #[test]
+    fn kde_and_mean_series_survive_extreme_finite_samples() {
+        let curve = kde(&[f32::MAX, -f32::MAX], 1.0);
+        assert!(!curve.is_empty());
+        // (position, half-width) — extreme samples can corrupt either.
+        assert!(curve.iter().all(|(y, w)| y.is_finite() && w.is_finite()));
+        // Two f32::MAX samples overflow an f32 sum — the f64 mean stays
+        // finite instead of handing pchip a NaN.
+        let mut table = BTreeMap::new();
+        table.insert("_bin".to_string(), vec![0.0]);
+        let series = mean_series(
+            &table,
+            &[f32::MAX, f32::MAX],
+            &[0.0, 0.0],
+            0,
+            1,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        // serde_json writes non-finite floats as null — a text scan can't
+        // see them. The values themselves have to be checked.
+        assert!(!series.is_empty());
+        let mut checked = 0;
+        for item in &series {
+            let (xs, ys) = match item {
+                Series::Polyline { xs, ys, .. } | Series::Points { xs, ys, .. } => (xs, ys),
+                _ => continue,
+            };
+            checked += 1;
+            assert!(xs.iter().chain(ys.iter()).all(|v| v.is_finite()));
+        }
+        assert!(checked >= 1);
+    }
+
+    #[test]
+    fn a_correlation_pair_with_no_shared_table_keeps_its_grid_slot() {
+        // Either key can exist in a different session's table. The slot is
+        // still fixed in the scene grid — a missing panel would shift every
+        // later panel a column left, so the pair draws its diagonal guide
+        // alone rather than dropping out.
+        let a = YSeries {
+            key: "ic1_x_err",
+            label: "IC1",
+        };
+        let b = YSeries {
+            key: "ic2_x_err",
+            label: "IC2",
+        };
+        let mut table = std::collections::BTreeMap::new();
+        table.insert("ic1_x_err".to_string(), vec![1.0, 2.0]);
+        let panel = corr_panel(&a, &b, &[table], "Position").unwrap();
+        // The missing session still holds its palette slot — an empty
+        // mark alongside the diagonal guide.
+        assert!(panel.series.iter().all(|item| {
+            matches!(item, Series::Guide { .. })
+                || matches!(item, Series::Polyline { xs, .. } if xs.is_empty())
+        }));
+    }
+    #[test]
+    fn sigma_bands_only_draw_for_a_single_session() {
+        // expected_sigma_* is per-session devices.xml — over pooled
+        // categories one session's band on another's points is wrong.
+        let table: BTreeMap<String, Vec<f32>> = BTreeMap::from([(
+            "expected_sigma_ic1_x".to_string(),
+            vec![70.0, 2.0, 90.0, 3.0],
+        )]);
+        let guides = interlock_guides(
+            &[table.clone(), table.clone()],
+            &[70.0, 90.0],
+            "sigma",
+            "ic1_x",
+            "energy",
+            "band",
+            0.0,
+            1.0,
+        );
+        assert!(guides.is_empty());
+        let guides = interlock_guides(
+            &[table],
+            &[70.0, 90.0],
+            "sigma",
+            "ic1_x",
+            "energy",
+            "band",
+            0.0,
+            1.0,
+        );
+        assert!(!guides.is_empty());
+    }
 }

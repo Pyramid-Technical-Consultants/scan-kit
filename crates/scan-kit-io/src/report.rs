@@ -62,14 +62,23 @@ pub fn sig6(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }
-    let exponent = value.abs().log10().floor() as i32;
+    // `{:.5e}` of a non-finite value has no exponent, so splitting on `e` would panic.
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    // %g picks the notation from the exponent AFTER rounding — 999999.5
+    // rounds to 1e6, so the pre-round log10 can pick the wrong branch.
+    let text = format!("{value:.5e}");
+    let (mantissa, exp_text) = text.split_once('e').unwrap();
+    let exponent: i32 = exp_text.parse().unwrap_or(0);
     // printf %g prints scientific outside [1e-4, 1e6).
     if !(-4..6).contains(&exponent) {
-        let text = format!("{value:.5e}");
-        let (mantissa, exp) = text.split_once('e').unwrap();
+        // Python %g exponents are signed and at least two digits (e+06/e-05).
         return format!(
-            "{}e{exp}",
-            mantissa.trim_end_matches('0').trim_end_matches('.')
+            "{}e{}{:02}",
+            mantissa.trim_end_matches('0').trim_end_matches('.'),
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
         );
     }
     let decimals = (5 - exponent).max(0) as usize;
@@ -86,26 +95,55 @@ pub fn sig6(value: f64) -> String {
 }
 
 /// `name_dvh.csv`: dose in Gy(RBE), one volume-% column per structure.
-pub fn dvh_csv(curves: &[DvhCurve]) -> String {
+pub fn dvh_csv(curves: &[DvhCurve], effective: bool) -> Result<String, String> {
     let Some(first) = curves.first() else {
-        return String::new();
+        return Ok(String::new());
     };
-    let mut out = String::from("dose_gy_rbe");
+    // Every curve's cumulative[i] is read against first.edges[i] - curves
+    // with different bins would report volumes against the wrong dose.
+    if curves
+        .iter()
+        .any(|curve| curve.edges != first.edges || curve.cumulative.len() > curve.edges.len())
+    {
+        return Err("dvh curves do not share the same dose bins".into());
+    }
+    // Row i is indexed positionally against first.edges; shorter curves fill
+    // the remaining cells empty rather than fabricating zeros.
+    let mut out = String::from(if effective { "dose_gy_rbe" } else { "dose_gy" });
     for curve in curves {
         out.push(',');
-        out.push_str(&curve.name.replace(',', " "));
+        // A stray quote would open a quoted field on re-parse and swallow the
+        // rest of the header line.
+        let mut name = curve.name.replace([',', '\n', '\r', '"'], " ");
+        // A leading formula char would evaluate when the CSV lands in a
+        // spreadsheet — the ' prefix keeps the name legible and inert.
+        // A leading tab/space lets `=…` still evaluate in a spreadsheet —
+        // check the first non-whitespace char, not just the literal first.
+        if name
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+        {
+            name.insert(0, '\'');
+        }
+        out.push_str(&name);
         out.push_str(" volume %");
     }
     out.push('\n');
     for (row, edge) in first.edges.iter().enumerate() {
         out.push_str(&sig6(*edge as f64));
         for curve in curves {
-            let volume = curve.cumulative.get(row).copied().unwrap_or(0.0);
-            out.push_str(&format!(",{}", sig6(100.0 * volume as f64)));
+            // A shorter curve has no bin here — emit an empty cell, never
+            // a fabricated 0%.
+            out.push(',');
+            if let Some(volume) = curve.cumulative.get(row).copied() {
+                out.push_str(&sig6(100.0 * volume as f64));
+            }
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn text_width(text: &str, size: f32) -> f32 {
@@ -122,15 +160,42 @@ fn text_width(text: &str, size: f32) -> f32 {
 fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
+    // Split over-long tokens by characters first - provenance text (UIDs,
+    // digests, paths) has no spaces to wrap on and would run off the page.
+    // bool: piece continues the previous one (char-split token) — it must
+    // re-join without the space a real word break inserts.
+    let mut pieces: Vec<(String, bool)> = Vec::new();
     for word in text.split(' ') {
+        if text_width(word, size) <= width {
+            pieces.push((word.to_owned(), false));
+            continue;
+        }
+        let mut chunk = String::new();
+        let mut continued = false;
+        for c in word.chars() {
+            let mut trial = chunk.clone();
+            trial.push(c);
+            if !chunk.is_empty() && text_width(&trial, size) > width {
+                pieces.push((std::mem::take(&mut chunk), continued));
+                continued = true;
+            }
+            chunk.push(c);
+        }
+        if !chunk.is_empty() {
+            pieces.push((chunk, continued));
+        }
+    }
+    for (word, continued) in &pieces {
         let candidate = if line.is_empty() {
-            word.to_owned()
+            word.clone()
+        } else if *continued {
+            format!("{line}{word}")
         } else {
             format!("{line} {word}")
         };
         if !line.is_empty() && text_width(&candidate, size) > width {
             lines.push(std::mem::take(&mut line));
-            line = word.to_owned();
+            line = word.clone();
         } else {
             line = candidate;
         }
@@ -175,7 +240,7 @@ enum Op {
 impl Op {
     fn bottom(&self) -> f32 {
         match *self {
-            Op::Text { y, .. } => y + 3.0,
+            Op::Text { y, size, .. } => y + size * 0.3,
             Op::Rule { y } => y + 1.0,
             Op::Image { y, h, .. } => y + h,
         }
@@ -183,7 +248,7 @@ impl Op {
 }
 
 /// Lay `report` out into ops and split them into pages.
-fn lay_out(report: &Report) -> Vec<Vec<Op>> {
+fn lay_out(report: &Report) -> Result<Vec<Vec<Op>>, String> {
     fn text(ops: &mut Vec<Op>, x: f32, baseline: f32, size: f32, ink: Ink, text: &str) {
         ops.push(Op::Text {
             x,
@@ -225,22 +290,34 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
             Section::KeyValues(pairs) => {
                 let key_w = pairs
                     .iter()
-                    .map(|(key, _)| text_width(&format!("{key}  "), 10.0))
+                    .map(|(key, _)| text_width(&format!("{key} "), 10.0))
                     .fold(0.0f32, f32::max)
                     .min(200.0);
                 for (key, value) in pairs {
-                    for line in wrap(value, 10.0, TEXT_W - key_w - 8.0) {
-                        text(&mut ops, MARGIN, y + 9.0, 10.0, Ink::Faint, key);
+                    let row_y = y;
+                    let key_lines = wrap(key, 10.0, key_w);
+                    for (i, line) in key_lines.iter().enumerate() {
+                        text(
+                            &mut ops,
+                            MARGIN,
+                            row_y + 9.0 + i as f32 * 14.0,
+                            10.0,
+                            Ink::Faint,
+                            line,
+                        );
+                    }
+                    let value_lines = wrap(value, 10.0, TEXT_W - key_w - 8.0);
+                    for (i, line) in value_lines.iter().enumerate() {
                         text(
                             &mut ops,
                             MARGIN + key_w + 8.0,
-                            y + 9.0,
+                            row_y + 9.0 + i as f32 * 14.0,
                             10.0,
                             Ink::Body,
-                            &line,
+                            line,
                         );
-                        y += 14.0;
                     }
+                    y += 14.0 * key_lines.len().max(value_lines.len()).max(1) as f32;
                 }
                 y += 4.0;
             }
@@ -260,22 +337,46 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
                 let sum: f32 = natural.iter().sum();
                 let widths: Vec<f32> = natural.iter().map(|w| w * TEXT_W / sum).collect();
                 let mut x = MARGIN;
+                let mut head_height = ROW_H;
                 for (col, label) in head.iter().enumerate() {
-                    text(&mut ops, x + 4.0, y + 10.0, 9.0, Ink::Faint, label);
+                    let label_lines = wrap(label, 9.0, (widths[col] - 8.0).max(20.0));
+                    head_height = head_height.max(ROW_H * label_lines.len() as f32);
+                    for (line_no, line) in label_lines.iter().enumerate() {
+                        text(
+                            &mut ops,
+                            x + 4.0,
+                            y + 10.0 + line_no as f32 * ROW_H,
+                            9.0,
+                            Ink::Faint,
+                            line,
+                        );
+                    }
                     x += widths[col];
                 }
-                y += ROW_H;
+                y += head_height;
                 ops.push(Op::Rule { y });
                 for row in rows {
                     let mut x = MARGIN;
+                    let mut height = ROW_H;
                     for (col, cell) in row.iter().enumerate() {
                         if col >= cols {
                             break;
                         }
-                        text(&mut ops, x + 4.0, y + 10.0, 9.0, Ink::Body, cell);
+                        let cell_lines = wrap(cell, 9.0, (widths[col] - 8.0).max(20.0));
+                        height = height.max(ROW_H * cell_lines.len() as f32);
+                        for (line_no, line) in cell_lines.iter().enumerate() {
+                            text(
+                                &mut ops,
+                                x + 4.0,
+                                y + 10.0 + line_no as f32 * ROW_H,
+                                9.0,
+                                Ink::Body,
+                                line,
+                            );
+                        }
                         x += widths[col];
                     }
-                    y += ROW_H;
+                    y += height;
                 }
                 ops.push(Op::Rule { y });
                 y += 8.0;
@@ -285,6 +386,12 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
                 width,
                 height,
             } => {
+                let expected = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4));
+                if *width == 0 || *height == 0 || expected != Some(rgba.len()) {
+                    return Err("a report figure has invalid dimensions".into());
+                }
                 let scale = TEXT_W / *width as f32;
                 let h = *height as f32 * scale;
                 ops.push(Op::Image {
@@ -305,8 +412,10 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
     y += 20.0;
     let dump = serde_json::to_string_pretty(&report.provenance).unwrap_or_default();
     for line in dump.lines() {
-        text(&mut ops, MARGIN, y + 7.0, 7.5, Ink::Faint, line);
-        y += 11.0;
+        for piece in wrap(line, 7.5, TEXT_W) {
+            text(&mut ops, MARGIN, y + 7.0, 7.5, Ink::Faint, &piece);
+            y += 11.0;
+        }
     }
 
     // Greedy pagination: an op moves to the next page when it no longer fits,
@@ -317,6 +426,11 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
         if !pages.last().unwrap().is_empty() && op.bottom() - offset > PAGE_H - MARGIN {
             offset += PAGE_H - 2.0 * MARGIN;
             pages.push(Vec::new());
+        }
+        // A figure taller than an empty page used to draw mostly off-page
+        // and still report success.
+        if op.bottom() - offset > PAGE_H - MARGIN {
+            return Err("a figure does not fit on a page".into());
         }
         pages.last_mut().unwrap().push(op);
     }
@@ -329,7 +443,7 @@ fn lay_out(report: &Report) -> Vec<Vec<Op>> {
         }
         cursor += PAGE_H - 2.0 * MARGIN;
     }
-    pages
+    Ok(pages)
 }
 
 fn fill(ink: Ink) -> Fill {
@@ -350,7 +464,7 @@ pub fn write_pdf(report: &Report, dest: &Path) -> Result<PathBuf, String> {
     let font = Font::new(FONT.to_vec().into(), 0).ok_or("the report font did not load")?;
     let settings = PageSettings::from_wh(PAGE_W, PAGE_H).unwrap();
     let mut doc = Document::new();
-    for ops in lay_out(report) {
+    for ops in lay_out(report)? {
         let mut page = doc.start_page_with(settings.clone());
         {
             let mut surface = page.surface();
@@ -365,7 +479,7 @@ pub fn write_pdf(report: &Report, dest: &Path) -> Result<PathBuf, String> {
                     } => {
                         surface.set_fill(Some(fill(ink)));
                         surface.draw_text(
-                            Point::from_xy(x, PAGE_H - y),
+                            Point::from_xy(x, y),
                             font.clone(),
                             size,
                             &text,
@@ -381,9 +495,10 @@ pub fn write_pdf(report: &Report, dest: &Path) -> Result<PathBuf, String> {
                             ..Default::default()
                         }));
                         let mut path = PathBuilder::new();
-                        path.move_to(MARGIN, PAGE_H - y);
-                        path.line_to(PAGE_W - MARGIN, PAGE_H - y);
+                        path.move_to(MARGIN, y);
+                        path.line_to(PAGE_W - MARGIN, y);
                         surface.draw_path(&path.finish().unwrap());
+                        surface.set_stroke(None);
                     }
                     Op::Image {
                         y,
@@ -393,8 +508,7 @@ pub fn write_pdf(report: &Report, dest: &Path) -> Result<PathBuf, String> {
                         height,
                     } => {
                         let image = Image::from_rgba8(rgba, width, height);
-                        surface
-                            .push_transform(&Transform::from_translate(MARGIN, PAGE_H - (y + h)));
+                        surface.push_transform(&Transform::from_translate(MARGIN, y));
                         surface.draw_image(image, Size::from_wh(TEXT_W, h).unwrap());
                         surface.pop();
                     }
@@ -408,7 +522,7 @@ pub fn write_pdf(report: &Report, dest: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
-    std::fs::write(dest, &pdf).map_err(|err| format!("{}: {err}", dest.display()))?;
+    scan_kit_core::atomic_write(dest, &pdf)?;
     Ok(dest.to_path_buf())
 }
 
@@ -429,6 +543,7 @@ pub fn patient_report(
     title: &str,
     metrics: &crate::patient_view::PatientMetrics,
     rbe_label: &str,
+    effective: bool,
     figure: Option<Figure>,
     provenance: Value,
 ) -> (Report, Vec<DvhCurve>) {
@@ -443,6 +558,12 @@ pub fn patient_report(
             sections.push(Section::Paragraph(figure.caption));
         }
     }
+    if !metrics.dropped.is_empty() {
+        sections.push(Section::Paragraph(format!(
+            "Sessions with no usable plan match — excluded from the metrics: {}",
+            metrics.dropped.join(", ")
+        )));
+    }
     if !metrics.matches.is_empty() {
         sections.push(Section::Heading("Delivery".into()));
         sections.push(Section::Table {
@@ -452,7 +573,7 @@ pub fn patient_report(
                 "Delivered MU",
                 "Ratio",
                 "Unmatched spots",
-                "Worst energy (MeV)",
+                "Worst energy err (MeV)",
                 "Position RMS (mm)",
             ]
             .iter()
@@ -472,8 +593,16 @@ pub fn patient_report(
                             String::new()
                         },
                         m.unmatched.to_string(),
-                        format!("{:.2}", m.energy_error),
-                        format!("{:.2}", m.position_rms),
+                        if m.energy_error.is_finite() {
+                            format!("{:.2}", m.energy_error)
+                        } else {
+                            String::new()
+                        },
+                        if m.position_rms.is_finite() {
+                            format!("{:.2}", m.position_rms)
+                        } else {
+                            String::new()
+                        },
                     ]
                 })
                 .collect(),
@@ -481,13 +610,18 @@ pub fn patient_report(
     }
     if let Some(gamma) = &metrics.gamma {
         sections.push(Section::Heading("Gamma vs TPS".into()));
+        let outcome = if gamma.rate.is_finite() {
+            format!("{:.2} % of {} voxels pass", gamma.rate, gamma.scored)
+        } else {
+            // scored == 0 — the comparison never ran; "0% fail" would be a
+            // verdict on an unevaluated dose pair.
+            "no voxels scored above the cutoff".to_owned()
+        };
         sections.push(Section::Paragraph(format!(
-            "{} % / {} mm, {} % cutoff: {:.2} % of {} voxels pass",
+            "{} % / {} mm, {} % cutoff: {outcome}",
             sig6(f64::from(gamma.dose_pct)),
             sig6(f64::from(gamma.dta_mm)),
             sig6(f64::from(gamma.cutoff_pct)),
-            gamma.rate,
-            gamma.scored,
         )));
     }
     let goal_rows: Vec<Vec<String>> = metrics
@@ -495,14 +629,20 @@ pub fn patient_report(
         .iter()
         .flat_map(|structure| {
             structure.goals.iter().map(|(goal, check)| {
-                let text = format!(
-                    "{}: {} {} {} {}",
-                    goal.roi,
-                    goal.metric_text,
-                    goal.op,
-                    sig6(f64::from(goal.value)),
-                    goal.unit
-                );
+                let text = if goal.value.is_finite() {
+                    format!(
+                        "{}: {} {} {} {}",
+                        goal.roi,
+                        goal.metric_text,
+                        goal.op,
+                        sig6(f64::from(goal.value)),
+                        goal.unit
+                    )
+                } else {
+                    // A goal the grammar rejected carries NaN — render the
+                    // raw line, not a leaked "NaN" literal.
+                    format!("{}: {}", goal.roi, goal.metric_text)
+                };
                 match check {
                     Ok((measured, pass)) => vec![
                         text,
@@ -534,9 +674,11 @@ pub fn patient_report(
         })
         .collect();
     if !curves.is_empty() {
-        sections.push(Section::Heading(format!(
-            "Dose statistics (Gy(RBE), {rbe_label})"
-        )));
+        sections.push(Section::Heading(if effective {
+            format!("Dose statistics (Gy(RBE), {rbe_label})")
+        } else {
+            "Dose statistics (Gy, physical — LET scoring unavailable)".to_owned()
+        }));
         sections.push(dose_stats(
             &metrics
                 .structures
@@ -661,18 +803,22 @@ mod tests {
         let bytes = std::fs::read(&out).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
         assert!(bytes.len() > 2000);
-        let csv = dvh_csv(&[
-            DvhCurve {
-                name: "PTV".into(),
-                edges: vec![0.0, 1.0, 2.0],
-                cumulative: vec![1.0, 0.5, 0.0],
-            },
-            DvhCurve {
-                name: "a, b".into(),
-                edges: vec![0.0, 1.0, 2.0],
-                cumulative: vec![1.0, 1.0, 0.25],
-            },
-        ]);
+        let csv = dvh_csv(
+            &[
+                DvhCurve {
+                    name: "PTV".into(),
+                    edges: vec![0.0, 1.0, 2.0],
+                    cumulative: vec![1.0, 0.5, 0.0],
+                },
+                DvhCurve {
+                    name: "a, b".into(),
+                    edges: vec![0.0, 1.0, 2.0],
+                    cumulative: vec![1.0, 1.0, 0.25],
+                },
+            ],
+            true,
+        )
+        .unwrap();
         assert!(csv.starts_with("dose_gy_rbe,PTV volume %,a  b volume %"));
         assert!(csv.contains("\n2,0,25\n"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -685,10 +831,13 @@ mod tests {
         let goal = crate::patient_view::Goal::parse("PTV: Dmean >= 1.9 Gy").unwrap();
         let metrics = crate::patient_view::PatientMetrics {
             matches: Vec::new(),
+            dropped: Vec::new(),
             structures: vec![crate::patient_view::StructureMetric {
                 id: 0,
                 name: "PTV".into(),
                 mask: vec![true; 8],
+                lo: [0, 0, 0],
+                hi: [8, 1, 1],
                 dvh,
                 goals: vec![(goal, Ok((2.0, true)))],
                 let_stats: Some((4.2, 1.14)),
@@ -697,7 +846,7 @@ mod tests {
                 display: scan_kit_core::Volume {
                     origin: [0.0; 3],
                     shape: [1, 1, 1],
-                    voxel: 1.0,
+                    spacing: [1.0; 3],
                     values: vec![0.5],
                 },
                 rate: 98.5,
@@ -712,6 +861,7 @@ mod tests {
             "Patient QA",
             &metrics,
             "McNamara 2015",
+            true,
             None,
             serde_json::json!({"histories": 1000}),
         );
@@ -759,7 +909,101 @@ mod tests {
         assert_eq!(sig6(2.0), "2");
         assert_eq!(sig6(1.99975), "1.99975");
         assert_eq!(sig6(12.345678), "12.3457");
-        assert_eq!(sig6(1234567.0), "1.23457e6");
+        assert_eq!(sig6(1234567.0), "1.23457e+06");
         assert_eq!(sig6(0.00123), "0.00123");
+        assert_eq!(sig6(f64::NAN), "NaN");
+        assert_eq!(sig6(f64::INFINITY), "inf");
+        assert_eq!(sig6(f64::NEG_INFINITY), "-inf");
+    }
+
+    #[test]
+    fn a_structure_name_cannot_break_the_csv_header() {
+        let curves = vec![DvhCurve {
+            name: "PTV\nCord".to_owned(),
+            edges: vec![0.0],
+            cumulative: vec![100.0],
+        }];
+        let csv = dvh_csv(&curves, true).unwrap();
+        // An interior newline would add a bogus column row.
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+        assert!(csv.starts_with("dose_gy_rbe,PTV Cord volume %"));
+    }
+
+    #[test]
+    fn sig6_matches_the_python_g_format_exponent() {
+        // Python %.6g exponents are signed and at least two digits.
+        assert_eq!(sig6(1234567.0), "1.23457e+06");
+        assert_eq!(sig6(1e-5), "1e-05");
+        assert_eq!(sig6(0.5), "0.5");
+        // Rounding can move the exponent across the notation boundary.
+        assert_eq!(sig6(999999.5), "1e+06");
+        assert_eq!(sig6(9.999999e-5), "0.0001");
+    }
+
+    #[test]
+    fn a_short_curve_gets_empty_cells_not_fabricated_zero() {
+        let curves = vec![
+            DvhCurve {
+                name: "PTV".into(),
+                edges: vec![0.0, 1.0, 2.0],
+                cumulative: vec![1.0, 0.5, 0.0],
+            },
+            DvhCurve {
+                name: "short".into(),
+                edges: vec![0.0, 1.0, 2.0],
+                cumulative: vec![1.0],
+            },
+        ];
+        let csv = dvh_csv(&curves, true).unwrap();
+        // Rows past the short curve's bins stay empty — a fabricated "0"
+        // would report the structure as fully missed at every dose.
+        assert!(
+            csv.contains(
+                "
+1,50,
+"
+            ),
+            "{csv}"
+        );
+        assert!(
+            csv.contains(
+                "
+2,0,
+"
+            ),
+            "{csv}"
+        );
+    }
+
+    #[test]
+    fn dvh_csv_keeps_structure_names_inside_the_cell() {
+        let curves = vec![DvhCurve {
+            name: r#""boost" PTV"#.to_owned(),
+            edges: vec![0.0, 1.0],
+            cumulative: vec![100.0, 50.0],
+        }];
+        let csv = dvh_csv(&curves, true).unwrap();
+        // A stray quote would open a quoted field on re-parse and swallow the
+        // rest of the header line.
+        assert_eq!(csv.lines().next().unwrap().split(',').count(), 2, "{csv}");
+        assert!(!csv.contains('"'), "{csv}");
+    }
+
+    #[test]
+    fn a_degenerate_figure_errors_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("sk_report_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = Report {
+            title: "QA".into(),
+            disclaimer: String::new(),
+            sections: vec![Section::Figure {
+                rgba: Vec::new(),
+                width: 0,
+                height: 0,
+            }],
+            provenance: serde_json::json!({}),
+        };
+        assert!(write_pdf(&report, &dir.join("out.pdf")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

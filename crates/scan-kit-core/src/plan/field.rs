@@ -66,19 +66,31 @@ pub(super) fn order_within_layers(
     order: &str,
     axis: &str,
 ) -> Vec<ImportSpot> {
+    // Single pass: `contains` + per-energy `filter` is O(spots x distinct
+    // energies) — a dense import with many energies would hang.
     let mut energies = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut by_energy: std::collections::HashMap<u64, Vec<ImportSpot>> =
+        std::collections::HashMap::new();
     for spot in spots {
-        if !energies.contains(&spot.energy) {
+        // A NaN energy forms an unreachable layer (`==` never matches); a
+        // NaN coordinate formats the literal "NaN" into the plan CSV.
+        if !spot.energy.is_finite() {
+            continue;
+        }
+        if seen.insert(spot.energy.to_bits()) {
             energies.push(spot.energy);
+        }
+        if spot.x.is_finite() && spot.y.is_finite() {
+            by_energy
+                .entry(spot.energy.to_bits())
+                .or_default()
+                .push(spot.clone());
         }
     }
     let mut ordered = Vec::with_capacity(spots.len());
     for energy in energies {
-        let layer: Vec<ImportSpot> = spots
-            .iter()
-            .filter(|spot| spot.energy == energy)
-            .cloned()
-            .collect();
+        let layer = by_energy.remove(&energy.to_bits()).unwrap_or_default();
         let indices = if order == "minimize_travel" {
             serpentine_indices(
                 &layer.iter().map(|spot| spot.x).collect::<Vec<_>>(),
@@ -142,10 +154,12 @@ pub(super) fn serpentine_indices(x: &[f64], y: &[f64], axis: &str) -> Vec<usize>
 }
 
 pub(super) fn row_tolerance(slow: &[f64], order: &[usize]) -> f64 {
+    // `order` walks slow-sorted indices, so equal values arrive adjacent —
+    // a last-value compare dedupes in O(n) where `contains` was O(n^2).
     let mut unique = Vec::new();
     for &index in order {
         let value = slow[index];
-        if !unique.contains(&value) {
+        if unique.last() != Some(&value) {
             unique.push(value);
         }
     }
@@ -242,9 +256,49 @@ pub(super) fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {
         return Vec::new();
     }
     if n == 1 {
-        return vec![start];
+        return vec![(start + stop) / 2.0];
     }
     (0..n)
         .map(|index| start + (stop - start) * index as f64 / (n - 1) as f64)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nonfinite_spot_is_dropped_instead_of_silently_vanishing() {
+        // A NaN energy formed an unreachable layer (== never matched) and a
+        // NaN coordinate wrote the literal "NaN" into the plan CSV.
+        let spots = vec![
+            ImportSpot {
+                x: f64::NAN,
+                y: 0.0,
+                energy: 100.0,
+                charge: 1.0,
+                beam_size: 1.0,
+                plan_index: 0,
+            },
+            ImportSpot {
+                x: 0.0,
+                y: 0.0,
+                energy: f64::NAN,
+                charge: 1.0,
+                beam_size: 1.0,
+                plan_index: 1,
+            },
+            ImportSpot {
+                x: 1.0,
+                y: 0.0,
+                energy: 100.0,
+                charge: 1.0,
+                beam_size: 1.0,
+                plan_index: 2,
+            },
+        ];
+        let ordered = order_within_layers(&spots, "as_planned", "x");
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].plan_index, 2);
+    }
 }

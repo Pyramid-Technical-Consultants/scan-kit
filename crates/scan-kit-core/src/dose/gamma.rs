@@ -106,9 +106,18 @@ pub fn gamma_index_norm(
     norm: f32,
 ) -> (Vec<f32>, u32, u32) {
     let [nx, ny, nz] = shape;
-    let n = nx * ny * nz;
+    let n = nx.saturating_mul(ny).saturating_mul(nz);
     let len = n.min(reference.len()).min(evaluated.len());
-    let mut gamma = vec![0.0f32; len];
+    // NaN marks an unevaluated voxel — a scored perfect match is 0.0, and the
+    // map's consumers (histogram, image) must tell the two apart.
+    let mut gamma = vec![f32::NAN; len];
+    // Scoring samples both operands by `shape` up to n - 1 — a short operand
+    // stays unscored rather than index out of bounds. Equal-length operands
+    // with a different layout are the caller's contract: shape must describe
+    // both buffers or the γ map scores scrambled positions.
+    if evaluated.len() < n || reference.len() < n {
+        return (gamma, 0, 0);
+    }
     let mut norm = norm.max(0.0);
     if norm <= 0.0 {
         for value in evaluated.iter().take(len) {
@@ -145,6 +154,12 @@ pub fn gamma_index_norm(
     // A one-voxel axis is a plane. Stepping off it blends in the zeros outside,
     // which a hot evaluated plane would score as a match.
     offsets.retain(|o| (0..3).all(|axis| shape[axis] > 1 || o[axis] == 0.0));
+    // Degenerate spacing or DTA produced no search offsets — every masked
+    // voxel would score the cap. Report not-evaluated like the other
+    // can't-score paths, not a confident 0% fail.
+    if offsets.is_empty() {
+        return (gamma, 0, 0);
+    }
     let cap2 = cap * cap;
     // Most voxels of a smooth pair settle within a millimetre. Only a noisy
     // cube leaves enough behind to pay for the local dose range.
@@ -202,11 +217,22 @@ pub fn projected_gamma(
     cutoff_pct: f32,
 ) -> [(Vec<f32>, f32); 3] {
     let [nx, ny, nz] = reference.shape;
-    let voxel = reference.voxel.max(1e-6);
-    let sums =
-        |volume: &Volume| super::ray::scan_grid(&volume.values, volume.shape, voxel).integrals;
+    // The reference's strides drive every index — equal-length volumes with
+    // different dims would score scrambled positions.
+    if evaluated.shape != reference.shape {
+        return [(Vec::new(), 0.0), (Vec::new(), 0.0), (Vec::new(), 0.0)];
+    }
+    let sums = |volume: &Volume| super::ray::scan_volume(volume).integrals;
     let (got, want) = (sums(reference), sums(evaluated));
     let planes = [[nx, ny, 1], [nx, nz, 1], [ny, nz, 1]];
+    // Axial is X-Y, coronal is X-Z, sagittal is Y-Z. The flat axis is only
+    // there because gamma wants a volume, and it keeps the old cubic search.
+    let pad = reference.axis(0);
+    let spacing = [
+        [reference.axis(0), reference.axis(1), pad],
+        [reference.axis(0), reference.axis(2), pad],
+        [reference.axis(1), reference.axis(2), pad],
+    ];
     std::array::from_fn(|plane| {
         let (gamma, passed, scored) = gamma_index(
             &got[plane],
@@ -214,11 +240,13 @@ pub fn projected_gamma(
             planes[plane],
             dose_percent,
             distance_mm,
-            [voxel; 3],
+            spacing[plane],
             cutoff_pct,
         );
+        // Zero scored voxels is "not evaluated", not a 0% fail — NaN
+        // keeps the readout from asserting a verdict.
         let rate = if scored == 0 {
-            0.0
+            f32::NAN
         } else {
             100.0 * passed as f32 / scored as f32
         };
@@ -400,11 +428,38 @@ pub(super) fn gamma_offsets(
     let reach = cap * dta;
     let mut axes = Vec::new();
     for (axis, &v) in spacing.iter().enumerate() {
+        // The 64-step cap must bound the offset list, not the reach — a
+        // spacing finer than reach/64 would silently under-search the DTA.
         let step = v / (v / (dta / 4.0)).ceil().max(1.0);
+        let step = if (reach / 64.0).is_finite() {
+            step.max(reach / 64.0)
+        } else {
+            step
+        };
         // A shift past the grid's own extent in this axis can never land on
         // another voxel — and it keeps a silly dta from looping forever.
-        let limit = shape[axis] as f64 * v as f64 / step as f64;
-        let n = ((reach as f64 / step as f64).ceil() as i64).clamp(0, limit.ceil() as i64 + 1);
+        // Extreme spacing can collapse step to 0, which makes limit inf -
+        // shifts past the grid extent are useless anyway, so fall back to it.
+        let raw = shape[axis] as f64 * v as f64 / step as f64;
+        let limit = if raw.is_finite() {
+            raw
+        } else {
+            shape[axis] as f64
+        };
+        // The +1 must not wrap the clamp's upper bound below its lower bound.
+        // An unclamped dta at tiny spacing would balloon the offset list
+        // into a multi-GB allocation — 64 steps per axis bounds the worst
+        // case near 34 MB and the far offsets die first.
+        let n = ((reach as f64 / step as f64).ceil() as i64)
+            .clamp(0, (limit.ceil() as i64).saturating_add(1))
+            .min(64);
+        // One step already overshoots the whole axis — only the zero
+        // shift can land on a voxel.
+        let n = if step as f64 > shape[axis] as f64 * v as f64 {
+            0
+        } else {
+            n
+        };
         let mut axis = Vec::new();
         for i in -n..=n {
             axis.push(i as f32 * step);
@@ -438,9 +493,9 @@ pub(super) fn sample_linear(vol: &[f32], shape: [usize; 3], x: f32, y: f32, z: f
     for dz in 0..2 {
         for dy in 0..2 {
             for dx in 0..2 {
-                let xx = x0 + dx;
-                let yy = y0 + dy;
-                let zz = z0 + dz;
+                let xx = x0.saturating_add(dx);
+                let yy = y0.saturating_add(dy);
+                let zz = z0.saturating_add(dz);
                 let value = if xx < 0
                     || yy < 0
                     || zz < 0
@@ -597,6 +652,14 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_dta_bounds_the_offset_list() {
+        // 512^3 at 1 mm with a 500 mm reach would enumerate ~10^9
+        // candidates without the per-axis step bound.
+        let offsets = gamma_offsets([1.0; 3], 500.0, 2.0, [512, 512, 512]);
+        assert!(offsets.len() <= (2usize * 64 + 1).pow(3));
+    }
+
+    #[test]
     fn a_plane_does_not_search_off_itself() {
         // 14% hot fails in the plane. Half a millimetre off a 4 mm plane blends
         // in 12.5% of the zeros outside, which would land on the reference.
@@ -617,7 +680,7 @@ mod tests {
         let volume = Volume {
             origin: [0.0; 3],
             shape,
-            voxel: 2.0,
+            spacing: [2.0; 3],
             values,
         };
         let planes = projected_gamma(&volume, &volume, 3.0, 2.0, 10.0);
@@ -632,6 +695,37 @@ mod tests {
         assert!(
             planes.iter().all(|(_, rate)| *rate < 50.0),
             "20% hot passed"
+        );
+    }
+
+    #[test]
+    fn a_short_reference_is_not_scored_with_its_strides() {
+        let shape = [4usize, 3, 2];
+        let n = shape.iter().product::<usize>();
+        let evaluated = vec![1.0f32; n];
+        let reference = vec![1.0f32; n - 1];
+        let (gamma, _, scored) =
+            gamma_index(&reference, &evaluated, shape, 3.0, 2.0, [1.0; 3], 10.0);
+        assert_eq!(scored, 0);
+        // Unscored voxels are NaN so a scored γ = 0 can be told apart.
+        assert!(gamma.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn extreme_spacing_bounds_the_shift_count() {
+        // 1e38 makes v/(dta/4) overflow f32 -> step 0, limit inf: the shift
+        // count must stay bounded rather than allocating reach/step rows.
+        let rows = gamma_offsets([1e38; 3], 2.0, 2.0, [2, 2, 2]);
+        assert!(rows.len() <= (2 * 64 + 1_usize).pow(3), "{}", rows.len());
+        // The whole gamma run over the same fixture must not hang either.
+        let _ = gamma_index(
+            &[1.0f32; 8],
+            &[1.0; 8],
+            [2, 2, 2],
+            3.0,
+            2.0,
+            [1e30; 3],
+            10.0,
         );
     }
 }

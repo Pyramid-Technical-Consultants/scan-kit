@@ -94,13 +94,20 @@ export function PlanRunner() {
   const [dest, setDest] = useState("");
   const [view, setView] = useState<RunnerView>(IDLE);
   const [busy, setBusy] = useState(false);
+  const browseRef = useRef(false);
+  const [copyBusy, setCopyBusy] = useState(false);
   const [copyReport, setCopyReport] = useState<Report | null>(null);
-  const copying = copyReport != null && !copyReport.finished;
+  const copying = copyBusy || (copyReport != null && !copyReport.finished);
   const [waiting, setWaiting] = useState(true);
   usePageLoad(waiting || busy || copying, copyReport?.done ?? 0, copyReport?.total ?? 0);
   const copyToken = useRef<object>({});
+  const copyBusyRef = useRef(false);
   const busyRef = useRef(false);
   const inflight = useRef(false);
+  const statusFailures = useRef(0);
+  // Bumped by every control/connect action — a status poll issued before the
+  // action must not overwrite the action's fresher view when it lands late.
+  const viewSeq = useRef(0);
   const hasPlan = useRef(false);
   const destRef = useRef("");
 
@@ -111,20 +118,37 @@ export function PlanRunner() {
   }, []);
 
   useEffect(() => {
+    let live = true;
+    // A Connect landing before the catalog resolves must not be stomped back
+    // to the Offline view — gate the remembered state on the poll sequence.
+    const seq = viewSeq.current;
     void invoke<Catalog>("scan_kit_runner_catalog")
       .then((next) => {
+        if (!live) {
+          return;
+        }
+        setWaiting(false);
+        if (viewSeq.current !== seq) {
+          return;
+        }
         setHost(next.host ?? "");
         setFileDir(next.file_dir);
         if (next.dest) {
           setDest(next.dest);
         }
         setView(next.view);
-        setWaiting(false);
       })
       .catch((reason: unknown) => {
+        if (!live) {
+          return;
+        }
         setWaiting(false);
         notifyError(reason);
       });
+
+    return () => {
+      live = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -133,34 +157,44 @@ export function PlanRunner() {
   }, [csvPath, dest]);
 
   useEffect(() => {
-    if (!view.connected) {
-      return;
-    }
     let stop = false;
+    // Offline still probes slowly  a transient status failure must
+    // recover on its own, not pin the view to "Offline" forever.
     const id = window.setInterval(() => {
       if (stop || busyRef.current || inflight.current) {
         return;
       }
       inflight.current = true;
+      const seq = viewSeq.current;
       void invoke<RunnerView>("scan_kit_runner_status", {
         hasPlan: hasPlan.current,
         dest: destRef.current,
       })
         .then((next) => {
-          if (!stop) {
+          // A completed invoke means the backend answered even when the
+          // result is stale — the failure streak still resets.
+          statusFailures.current = 0;
+          if (!stop && seq === viewSeq.current) {
             setView(next);
           }
         })
         .catch((reason: unknown) => {
-          if (!stop) {
-            setView((current) => ({ ...current, connected: false }));
-            notifyError(reason, "runner-status");
+          if (!stop && seq === viewSeq.current) {
+            // One transient status error is not a disconnect — only drop the
+            // view after a few consecutive failures.
+            statusFailures.current += 1;
+            if (statusFailures.current >= 3) {
+              setView((current) => ({ ...current, connected: false }));
+            }
+            // Toast the transitions (lost contact, went offline) — a
+            // persistent failure logs without re-toasting every interval.
+            notifyError(reason, "runner-status", statusFailures.current <= 3);
           }
         })
         .finally(() => {
           inflight.current = false;
         });
-    }, 1000);
+    }, view.connected ? 1000 : 5000);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -175,9 +209,12 @@ export function PlanRunner() {
     }
     await run(async () => {
       const next = await invoke<RunnerView>("scan_kit_runner_connect", { host: text });
+      statusFailures.current = 0;
       setView(next);
       if (next.host) {
-        setHost(next.host);
+        // Canonicalize only when the user left the field untouched during the
+        // connect — overwriting an in-flight edit erases their correction.
+        setHost((current) => (current === text ? next.host! : current));
       }
     });
   }
@@ -185,16 +222,31 @@ export function PlanRunner() {
   async function disconnect() {
     await run(async () => {
       const next = await invoke<Catalog>("scan_kit_runner_disconnect");
+      statusFailures.current = 0;
+      setFileDir(next.file_dir);
       setView(next.view);
     });
   }
 
   async function browsePlan() {
+    // The busy flag arms after the dialog resolves — a second click would
+    // stack a racing dialog and the last-resolved remember wins.
+    if (browseRef.current) {
+      return;
+    }
+    browseRef.current = true;
     const selected = await open({
       title: "input_map.csv",
       defaultPath: fileDir ?? undefined,
       filters: [{ name: "CSV", extensions: ["csv"] }],
-    });
+    })
+      .catch((reason: unknown) => {
+        notifyError(reason);
+        return null;
+      })
+      .finally(() => {
+        browseRef.current = false;
+      });
     if (typeof selected !== "string") {
       return;
     }
@@ -228,13 +280,24 @@ export function PlanRunner() {
   }
 
   async function browseZip() {
+    if (browseRef.current) {
+      return;
+    }
+    browseRef.current = true;
     const stem = view.session_id && view.session_id.length > 0 ? view.session_id : "session";
     const fallback = fileDir != null ? `${fileDir}/${stem}.zip` : `${stem}.zip`;
     const selected = await save({
       title: "Session zip",
       defaultPath: dest || fallback,
       filters: [{ name: "Zip", extensions: ["zip"] }],
-    });
+    })
+      .catch((reason: unknown) => {
+        notifyError(reason);
+        return null;
+      })
+      .finally(() => {
+        browseRef.current = false;
+      });
     if (typeof selected !== "string") {
       return;
     }
@@ -250,14 +313,26 @@ export function PlanRunner() {
   }
 
   async function download() {
-    if (!dest.toLowerCase().endsWith(".zip")) {
+    // The backend trims before its own check — match it so a pasted
+    // trailing space doesn't disable a valid destination.
+    if (!dest.trim().toLowerCase().endsWith(".zip")) {
       notifyError("Choose a local .zip path for the session.");
       return;
     }
-    await run(async () => {
+    // State has not flushed for a same-frame second click — check the ref.
+    if (copyBusyRef.current) {
+      return;
+    }
+    copyBusyRef.current = true;
+    setCopyBusy(true);
+    try {
       const mine = {};
       copyToken.current = mine;
-      await driveTask(
+      // The backend trims dest and reports capture warnings in the payload -
+      // the toast must point at the file it actually wrote.
+      let savedPath: string | null = null;
+      let savedMessage: string | null = null;
+      const ran = await driveTask(
         {
           view: "runner_copy",
           path: dest,
@@ -267,21 +342,61 @@ export function PlanRunner() {
           foreground: [],
           palette: [],
         },
-        (report) => {
+        (report, payload) => {
           if (copyToken.current === mine) {
             setCopyReport(report.finished ? null : report);
+            if (report.finished && payload != null) {
+              try {
+                const done = JSON.parse(new TextDecoder().decode(payload)) as {
+                  path?: string;
+                  message?: string;
+                };
+                savedPath = typeof done.path === "string" ? done.path : null;
+                savedMessage = typeof done.message === "string" ? done.message : null;
+              } catch {
+                // Fall through to the local dest on an unreadable payload.
+              }
+            }
           }
         },
         () => copyToken.current !== mine,
-      );
+      ).finally(() => {
+        // A failed copy throws out of driveTask — without this the bar and
+        // hairline keep reporting the last fraction forever.
+        if (copyToken.current === mine) {
+          setCopyReport(null);
+        }
+      });
+      // A superseded start never ran the copy — do not toast a file that
+      // was never written.
+      if (!ran) {
+        notify("Another task is already running");
+        return;
+      }
       if (copyToken.current !== mine) {
         return;
       }
-      notifySaved(dest, { title: "Session saved" });
-    });
+      notifySaved(savedPath ?? dest, {
+        title: "Session saved",
+        description: savedMessage ?? undefined,
+      });
+    } catch (reason: unknown) {
+      notifyError(reason);
+    } finally {
+      // The copy streams over HTTP for minutes — holding busyRef for it
+      // would freeze Stop/Pause and skip every status poll.
+      copyBusyRef.current = false;
+      setCopyBusy(false);
+    }
   }
 
   async function run(action: () => Promise<void>) {
+    // busy state hasn't flushed for a same-frame second click — the ref is
+    // synchronous, so check it, not busy.
+    if (busyRef.current) {
+      return;
+    }
+    viewSeq.current += 1;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -516,7 +631,10 @@ export function PlanRunner() {
                   onChange={(event) => setDest(event.target.value)}
                 />
                 <InputGroupAddon align="inline-end">
-                  <InputGroupButton onClick={() => void browseZip()} disabled={busy}>
+                  <InputGroupButton
+                    onClick={() => void browseZip()}
+                    disabled={busy || copying}
+                  >
                     Browse
                   </InputGroupButton>
                 </InputGroupAddon>
@@ -533,8 +651,8 @@ export function PlanRunner() {
             ) : null}
             <Button
               type="button"
+              disabled={busy || copying || !connected || !dest.trim().toLowerCase().endsWith(".zip")}
               onClick={() => void download()}
-              disabled={busy || !connected || !dest.toLowerCase().endsWith(".zip")}
             >
               <Download />
               Download
@@ -580,6 +698,11 @@ function Metric({
 function parentDir(path: string): string | null {
   const trimmed = path.replace(/[\\/]+$/, "");
   const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  // A drive-root child has its separator at index 1 - the parent is
+  // "C:\", not the drive-relative "C:".
+  if (index === 2 && trimmed[1] === ":") {
+    return trimmed.slice(0, 3);
+  }
   return index > 0 ? trimmed.slice(0, index) : null;
 }
 

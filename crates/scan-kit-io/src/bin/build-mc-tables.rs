@@ -111,8 +111,11 @@ fn tokens(path: &Path) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
-fn f64v(t: &[String], i: usize) -> f64 {
-    t[i].parse().unwrap_or(f64::NAN)
+fn f64v(t: &[String], i: usize) -> Result<f64, String> {
+    t.get(i)
+        .ok_or_else(|| format!("expected field {i}: {t:?}"))?
+        .parse()
+        .map_err(|_| format!("field {i} is not a number: {t:?}"))
 }
 
 /// MCsquare material name -> label, from `Materials/list.dat`.
@@ -199,26 +202,49 @@ struct Props {
     components: Vec<(String, f64)>,
 }
 
+// Names come from data files and join under Materials/ — no separators.
+fn member_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.split('.').all(|p| p.is_empty()) {
+        return Err(format!("bad material name {name:?}"));
+    }
+    Ok(())
+}
+
 fn read_properties(materials: &Path, name: &str) -> Result<Props, String> {
+    member_name(name)?;
     let mut p = Props {
         name: name.to_string(),
         ..Default::default()
     };
     for t in tokens(&materials.join(name).join("Material_Properties.dat"))? {
         match t[0].as_str() {
-            "Atomic_Weight" | "Molecular_Weight" => p.a = f64v(&t, 1),
-            "Density" => p.density = f64v(&t, 1),
-            "Electron_Density" => p.electron_density = f64v(&t, 1),
-            "Radiation_Length" => p.x0 = f64v(&t, 1),
+            "Atomic_Weight" | "Molecular_Weight" => p.a = f64v(&t, 1)?,
+            "Density" => p.density = f64v(&t, 1)?,
+            "Electron_Density" => p.electron_density = f64v(&t, 1)?,
+            "Radiation_Length" => p.x0 = f64v(&t, 1)?,
             "Nuclear_Data" => {
-                p.mtype = match t[1].as_str() {
+                p.mtype = match t
+                    .get(1)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("{name}: short Nuclear_Data row"))?
+                {
                     "Mixture" => TYPE_MIXTURE,
                     "ICRU" => TYPE_ICRU,
                     "proton-proton" => TYPE_PP,
                     other => return Err(format!("{name}: unknown Nuclear_Data {other}")),
                 }
             }
-            "Mixture_Component" => p.components.push((t[2].clone(), f64v(&t, 3) / 100.0)),
+            "Mixture_Component" => {
+                let (Some(element), Some(fraction)) = (t.get(2), t.get(3)) else {
+                    return Err(format!("{name}: short Mixture_Component row"));
+                };
+                p.components.push((
+                    element.clone(),
+                    fraction.parse::<f64>().map_err(|_| {
+                        format!("{name}: bad Mixture_Component fraction {fraction:?}")
+                    })? / 100.0,
+                ));
+            }
             _ => {}
         }
     }
@@ -226,16 +252,21 @@ fn read_properties(materials: &Path, name: &str) -> Result<Props, String> {
 }
 
 fn read_stop_pow(materials: &Path, name: &str) -> Result<Vec<f64>, String> {
+    member_name(name)?;
     let path = materials.join(name).join("G4_Stop_Pow.dat");
     let text = fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let mut rows: Vec<(f64, f64)> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
-            rows.push((
-                parts[0].parse().unwrap_or(0.0),
-                parts[1].parse().unwrap_or(0.0),
-            ));
+            let (e_text, p_text) = (parts[0], parts[1]);
+            let e = e_text
+                .parse()
+                .map_err(|_| format!("{name}: bad G4_Stop_Pow energy {e_text:?}"))?;
+            let p = p_text
+                .parse()
+                .map_err(|_| format!("{name}: bad G4_Stop_Pow value {p_text:?}"))?;
+            rows.push((e, p));
         }
     }
     // MCsquare indexes this table as uniform 0.5 MeV bins from 0.
@@ -259,14 +290,17 @@ fn read_elastic(
     let mut i = 0;
     while i < lines.len() {
         match lines[i][0].as_str() {
-            "Energy" => energies.push(f64v(&lines[i], 1)),
-            "Cross_section" => sigma.push(N_AVO * f64v(&lines[i], 1) * 1e-24 / a),
+            "Energy" => energies.push(f64v(&lines[i], 1)?),
+            "Cross_section" => sigma.push(N_AVO * f64v(&lines[i], 1)? * 1e-24 / a),
             "Differential_cross_section" => {
                 let mut cdf = [0.0f64; 36];
                 for k in 0..36 {
                     i += 1;
-                    let angle = f64v(&lines[i], 0);
-                    let value = f64v(&lines[i], 1);
+                    let line = lines
+                        .get(i)
+                        .ok_or_else(|| format!("{name}: truncated cross-section table"))?;
+                    let angle = f64v(line, 0)?;
+                    let value = f64v(line, 1)?;
                     if angle != (k + 1) as f64 * 5.0 {
                         return Err(format!("{name}: elastic angle {angle} at row {k}"));
                     }
@@ -281,11 +315,30 @@ fn read_elastic(
                     cdf[k] = (if k > 0 { cdf[k - 1] } else { 0.0 }) + value * w;
                 }
                 let total = cdf[35];
+                if !total.is_finite() || total <= 0.0 {
+                    return Err(format!("{name}: zero total cross section"));
+                }
                 cdfs.push(cdf.map(|c| c / total));
             }
             _ => {}
         }
         i += 1;
+    }
+    if energies.len() != sigma.len() || energies.len() != cdfs.len() {
+        return Err(format!(
+            "{name}: energy/sigma/cdf counts disagree ({} vs {} vs {})",
+            energies.len(),
+            sigma.len(),
+            cdfs.len()
+        ));
+    }
+    if !energies.windows(2).all(|w| w[0] <= w[1]) {
+        return Err(format!("{name}: elastic energies are not ascending"));
+    }
+    if energies.len() < 2 {
+        return Err(format!(
+            "{name}: elastic table needs at least 2 energy rows"
+        ));
     }
     Ok((energies, sigma, cdfs))
 }
@@ -322,39 +375,56 @@ fn read_inelastic(materials: &Path, name: &str, a: f64) -> Result<Vec<InelasticR
         let t = &lines[i];
         match t[0].as_str() {
             "Energy" => records.push(InelasticRecord {
-                e: f64v(t, 1),
+                e: f64v(t, 1)?,
                 ..Default::default()
             }),
             "Cross_section" => {
                 if let Some(r) = records.last_mut() {
-                    r.sigma = N_AVO * f64v(t, 1) * 1e-24 / a;
+                    r.sigma = N_AVO * f64v(t, 1)? * 1e-24 / a;
                 }
             }
             "Multiplicity" => {
                 if let Some(r) = records.last_mut() {
-                    if let Some(s) = SPECIES.iter().position(|&x| x == t[1]) {
-                        r.mult[s] = f64v(t, 2);
+                    let species = t
+                        .get(1)
+                        .ok_or_else(|| format!("{name}: short Multiplicity row"))?;
+                    if let Some(s) = SPECIES.iter().position(|&x| x == *species) {
+                        r.mult[s] = f64v(t, 2)?;
                     }
                 }
             }
             "Energy_fraction_recoils" => {
                 if let Some(r) = records.last_mut() {
-                    r.recoil = f64v(t, 1);
+                    r.recoil = f64v(t, 1)?;
                 }
             }
             "Differential_cross_section" => {
-                let s = SPECIES.iter().position(|&x| x == t[1]).unwrap_or(0);
-                let n: usize = t[2].parse().unwrap_or(0);
+                let s = SPECIES
+                    .iter()
+                    .position(|&x| x == t.get(1).map_or("", String::as_str))
+                    .ok_or_else(|| {
+                        format!(
+                            "{name}: unknown species {}",
+                            t.get(1).map_or("<missing>", String::as_str)
+                        )
+                    })?;
+                let n: usize = t
+                    .get(2)
+                    .ok_or_else(|| format!("{name}: missing cross-section row count"))?
+                    .parse()
+                    .map_err(|_| format!("{name}: bad cross-section row count"))?;
                 let mut e = Vec::with_capacity(n);
                 let mut d = Vec::with_capacity(n);
                 let mut dd = Vec::with_capacity(n);
                 for r in 0..n {
-                    let row = &lines[i + 1 + r];
-                    e.push(f64v(row, 0));
-                    d.push(f64v(row, 1));
+                    let row = lines
+                        .get(i + 1 + r)
+                        .ok_or_else(|| format!("{name}: truncated inelastic block"))?;
+                    e.push(f64v(row, 0)?);
+                    d.push(f64v(row, 1)?);
                     let mut accum = [0.0f64; 13];
                     for k in 0..13 {
-                        accum[k] = f64v(row, 2 + k) * weights[k];
+                        accum[k] = f64v(row, 2 + k)? * weights[k];
                     }
                     dd.push(accum);
                 }
@@ -397,6 +467,9 @@ fn pp(e: f64) -> f64 {
 
 /// Largest i clamped to [0, len-2] then lerp (ICRU single element).
 fn icru_clamped(e_grid: &[f64], s_grid: &[f64], e: f64) -> f64 {
+    if e_grid.len() < 2 {
+        return s_grid.first().copied().unwrap_or(0.0);
+    }
     let k = (binary_search(e, e_grid).max(0) as usize).min(e_grid.len().saturating_sub(2));
     lerp(e, e_grid[k], e_grid[k + 1], s_grid[k], s_grid[k + 1])
 }
@@ -506,6 +579,9 @@ fn run() -> Result<(), String> {
             el.el_cdf = c;
             el.inelastic = read_inelastic(&materials, n, p.a)?;
             el.in_e = el.inelastic.iter().map(|r| r.e).collect();
+            if !el.in_e.windows(2).all(|w| w[0] <= w[1]) {
+                return Err(format!("{n}: inelastic energies are not ascending"));
+            }
             el.in_sigma = el.inelastic.iter().map(|r| r.sigma).collect();
         }
         elements.insert(n.clone(), el);
@@ -513,7 +589,14 @@ fn run() -> Result<(), String> {
 
     let nm = media.len();
     let ne = element_names.len();
-    let mcsquare_ids: Vec<i32> = media.iter().map(|(_, n)| ids[n]).collect();
+    let mcsquare_ids: Vec<i32> = media
+        .iter()
+        .map(|(_, n)| {
+            ids.get(n)
+                .copied()
+                .ok_or_else(|| format!("{n}: missing from list.dat"))
+        })
+        .collect::<Result<_, String>>()?;
     let m_props: Vec<f64> = media_props
         .iter()
         .flat_map(|p| [p.density, p.electron_density / p.density, p.x0])
@@ -539,7 +622,11 @@ fn run() -> Result<(), String> {
             vec![(p.name.clone(), 1.0)]
         };
         for (k, (n, f)) in comps.iter().enumerate() {
-            m_comp[m * width + k] = element_names.iter().position(|x| x == n).unwrap() as i32;
+            m_comp[m * width + k] = element_names
+                .iter()
+                .position(|x| x == n)
+                .ok_or_else(|| format!("{n}: component not an element"))?
+                as i32;
             m_frac[m * width + k] = *f;
         }
     }
@@ -547,8 +634,13 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|(_, n)| read_stop_pow(&materials, n))
         .collect::<Result<_, _>>()?;
-    let m_stop: Vec<f64> = stops.iter().flatten().copied().collect();
     let n_stop = stops.first().map(|s| s.len()).unwrap_or(0);
+    if stops.iter().any(|s| s.len() != n_stop) {
+        // m_stop is stored [nm, n_stop] flat — a divergent row length would
+        // silently misalign every later medium.
+        return Err("stopping-power files do not share a row count".into());
+    }
+    let m_stop: Vec<f64> = stops.iter().flatten().copied().collect();
     let m_nuc: Vec<f64> = media_props
         .iter()
         .flat_map(|p| interp_total(p, &elements))

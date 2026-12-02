@@ -20,7 +20,9 @@
 pub struct FiniteReduce {
     pub min: f32,
     pub max: f32,
-    pub sum: f32,
+    /// f64: sequential f32 accumulation stalls once ulp(sum) exceeds each
+    /// term — 1e7 ones would pin at 2^24 and report a wrong mean.
+    pub sum: f64,
     pub count: u32,
 }
 
@@ -43,7 +45,7 @@ pub fn reduce_finite(samples: &[f32]) -> FiniteReduce {
             out.min = out.min.min(value);
             out.max = out.max.max(value);
         }
-        out.sum += value;
+        out.sum += f64::from(value);
         out.count += 1;
     }
     out
@@ -58,7 +60,7 @@ pub fn finite_minmax(samples: &[f32]) -> Option<(f32, f32)> {
 /// Mean of the finite samples. `None` when no sample is finite.
 pub fn mean_finite(samples: &[f32]) -> Option<f32> {
     let reduced = reduce_finite(samples);
-    (reduced.count > 0).then_some(reduced.sum / reduced.count as f32)
+    (reduced.count > 0).then_some((reduced.sum / f64::from(reduced.count)) as f32)
 }
 
 fn cmp_f32(left: &f32, right: &f32) -> std::cmp::Ordering {
@@ -98,21 +100,28 @@ pub fn median_unstable(values: &mut [f32]) -> f32 {
         select_rank(values, mid)
     } else {
         let (low, high) = select_ranks(values, mid - 1, mid);
-        (low + high) * 0.5
+        // Interpolate in f64 — halve-before-add underflows the smallest
+        // subnormals to zero, and a straight sum overflows finite pairs
+        // like [3e38, 3e38].
+        (f64::from(low) * 0.5 + f64::from(high) * 0.5) as f32
     }
 }
 
-/// Linear blend of the floor and ceil ranks. An empty slice returns NaN.
+/// Linear blend of the floor and ceil ranks. `q` is clamped to `[0, 1]`,
+/// matching [`quantiles_at`]. An empty slice returns NaN.
 pub fn percentile_linear(values: &mut [f32], q: f64) -> f32 {
     if values.is_empty() {
         return f32::NAN;
     }
-    let pos = q * (values.len() - 1) as f64;
+    let pos = q.clamp(0.0, 1.0) * (values.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil().min((values.len() - 1) as f64) as usize;
     let frac = (pos - lo as f64) as f32;
     let (low, high) = select_ranks(values, lo, hi);
-    low * (1.0 - frac) + high * frac
+    if lo == hi {
+        return low;
+    }
+    (f64::from(low) * (1.0 - f64::from(frac)) + f64::from(high) * f64::from(frac)) as f32
 }
 
 /// Nearest rank. An empty slice returns 0, which is what distribution limits use.
@@ -120,8 +129,11 @@ pub fn percentile_nearest(values: &mut [f32], portion: f32) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
+    if !portion.is_finite() {
+        return f32::NAN;
+    }
     let last = values.len() - 1;
-    let index = ((last as f32) * portion).round() as usize;
+    let index = ((last as f64) * f64::from(portion.clamp(0.0, 1.0))).round() as usize;
     select_rank(values, index.min(last))
 }
 
@@ -142,11 +154,20 @@ pub fn quantiles_at(values: &mut [f32], qs: &[f32]) -> Vec<f32> {
     let last = values.len() - 1;
     qs.iter()
         .map(|q| {
-            let pos = q.clamp(0.0, 1.0) * last as f32;
+            // NaN as usize saturates to 0 — a NaN q would return the
+            // minimum instead of propagating like percentile_nearest.
+            if !q.is_finite() {
+                return f32::NAN;
+            }
+            let pos = f64::from(q.clamp(0.0, 1.0)) * last as f64;
             let lo = (pos.floor() as usize).min(last);
             let hi = (pos.ceil() as usize).min(last);
-            let frac = pos - lo as f32;
-            values[lo] * (1.0 - frac) + values[hi] * frac
+            let frac = (pos - lo as f64) as f32;
+            if lo == hi {
+                return values[lo];
+            }
+            (f64::from(values[lo]) * (1.0 - f64::from(frac))
+                + f64::from(values[hi]) * f64::from(frac)) as f32
         })
         .collect()
 }
@@ -163,6 +184,15 @@ mod tests {
         let hi = pos.ceil().min((sorted.len() - 1) as f64) as usize;
         let frac = (pos - lo as f64) as f32;
         sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+
+    #[test]
+    fn identical_subnormals_interpolate_to_themselves() {
+        let tiny = f32::from_bits(1);
+        let mut values = [tiny, tiny];
+        assert_eq!(median_unstable(&mut values), tiny);
+        let mut values = [tiny, tiny];
+        assert_eq!(percentile_linear(&mut values, 0.5), tiny);
     }
 
     #[test]
@@ -191,16 +221,25 @@ mod tests {
         assert!((mean_finite(&[1.0, 3.0, f32::NAN]).unwrap() - 2.0).abs() < 1e-6);
     }
 
+    #[test]
+    fn an_out_of_range_quantile_clamps_instead_of_panicking() {
+        let mut values = [3.0, 1.0, 4.0, 1.0, 5.0];
+        assert_eq!(percentile_linear(&mut values, 1.5), 5.0);
+        assert_eq!(percentile_linear(&mut values, -0.5), 1.0);
+        assert_eq!(percentile_linear(&mut values, f64::INFINITY), 5.0);
+    }
+
     fn quantiles_by_sort(values: &mut [f32], qs: &[f32]) -> Vec<f32> {
         values.sort_unstable_by(cmp_f32);
         let last = values.len() - 1;
         qs.iter()
             .map(|q| {
-                let pos = q.clamp(0.0, 1.0) * last as f32;
+                let pos = f64::from(q.clamp(0.0, 1.0)) * last as f64;
                 let lo = (pos.floor() as usize).min(last);
                 let hi = (pos.ceil() as usize).min(last);
-                let frac = pos - lo as f32;
-                values[lo] * (1.0 - frac) + values[hi] * frac
+                let frac = (pos - lo as f64) as f32;
+                (f64::from(values[lo]) * (1.0 - f64::from(frac))
+                    + f64::from(values[hi]) * f64::from(frac)) as f32
             })
             .collect()
     }
@@ -221,5 +260,38 @@ mod tests {
         assert!(quantiles_at(&mut [], &qs)
             .iter()
             .all(|value| value.is_nan()));
+        // The sort oracle shares the function's convention — only literal
+        // values pin the interpolation rule itself.
+        let mut four = vec![0.0, 10.0, 20.0, 30.0];
+        assert_eq!(
+            quantiles_at(&mut four, &[0.25, 0.5, 0.75]),
+            [7.5, 15.0, 22.5]
+        );
+    }
+
+    #[test]
+    fn a_non_finite_portion_stays_nan_instead_of_returning_the_min() {
+        assert!(percentile_nearest(&mut [3.0, 1.0, 2.0], f32::NAN).is_nan());
+        assert!(percentile_nearest(&mut [3.0, 1.0, 2.0], f32::INFINITY).is_nan());
+        // Out-of-range portions clamp to the ends rather than wrapping.
+        assert_eq!(percentile_nearest(&mut [3.0, 1.0, 2.0], -0.5), 1.0);
+        assert_eq!(percentile_nearest(&mut [3.0, 1.0, 2.0], 2.0), 3.0);
+    }
+
+    #[test]
+    fn a_median_of_two_large_values_does_not_overflow_to_infinite() {
+        let mut values = [3e38f32, 3e38];
+        assert_eq!(median_unstable(&mut values), 3e38);
+        let mut values = [-3e38f32, -3e38];
+        assert_eq!(median_unstable(&mut values), -3e38);
+    }
+
+    #[test]
+    fn a_long_run_of_ones_means_one() {
+        // Sequential f32 accumulation stalls once ulp(sum) exceeds each
+        // term: 1e7 ones used to pin at 2^24 and report ~1.68.
+        let samples = vec![1.0f32; 10_000_000];
+        assert_eq!(mean_finite(&samples), Some(1.0));
+        assert_eq!(reduce_finite(&samples).sum, 10_000_000.0);
     }
 }

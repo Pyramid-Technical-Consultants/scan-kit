@@ -64,11 +64,15 @@ impl CtCalibration {
         {
             return CtCalibration::parse(name, density, material);
         }
+        // Capped like every other file read - a scanner folder on a shared
+        // drive is user-picked, not trusted.
+        const MAX_TABLE_BYTES: u64 = 64 * 1024 * 1024;
         let folder = Path::new(scanner);
-        let density = fs::read_to_string(folder.join("HU_Density_Conversion.txt"))
+        let density = Self::read_table(&folder.join("HU_Density_Conversion.txt"), MAX_TABLE_BYTES)
             .map_err(|err| format!("scanner {scanner}: {err}"))?;
-        let material = fs::read_to_string(folder.join("HU_Material_Conversion.txt"))
-            .map_err(|err| format!("scanner {scanner}: {err}"))?;
+        let material =
+            Self::read_table(&folder.join("HU_Material_Conversion.txt"), MAX_TABLE_BYTES)
+                .map_err(|err| format!("scanner {scanner}: {err}"))?;
         let name = folder
             .file_name()
             .and_then(|name| name.to_str())
@@ -77,12 +81,20 @@ impl CtCalibration {
         CtCalibration::parse(&name, &density, &material)
     }
 
+    fn read_table(path: &Path, cap: u64) -> Result<String, String> {
+        let mut file = fs::File::open(path).map_err(|err| err.to_string())?;
+        let bytes = crate::discover::read_capped(&mut file, &path.display().to_string(), cap)?;
+        String::from_utf8(bytes).map_err(|err| err.to_string())
+    }
+
     /// Parse the two MCsquare conversion tables. Comments are `#`; each row is
     /// `HU <value>`, and the material table's value is an MCsquare material
     /// label (its row in the media table).
     pub fn parse(name: &str, density: &str, material: &str) -> Result<CtCalibration, String> {
-        let (hu_points, densities) = pairs(density);
-        let (hu_thresholds, label_f) = pairs(material);
+        let (hu_points, densities) =
+            pairs(density).map_err(|err| format!("scanner {name}: {err}"))?;
+        let (hu_thresholds, label_f) =
+            pairs(material).map_err(|err| format!("scanner {name}: {err}"))?;
         if hu_points.len() < 2 {
             return Err(format!("scanner {name}: HU density table needs two points"));
         }
@@ -103,13 +115,17 @@ impl CtCalibration {
         {
             return Err(format!("scanner {name}: table values must be finite"));
         }
+        if label_f.iter().any(|value| value.fract() != 0.0) {
+            return Err(format!("scanner {name}: material labels must be integers"));
+        }
         let labels: Vec<i32> = label_f.iter().map(|value| *value as i32).collect();
         let ids = &mc_tables().ids;
         let mut media = Vec::with_capacity(labels.len());
         let mut missing = Vec::new();
         for label in &labels {
             match ids.iter().position(|id| id == label) {
-                Some(index) => media.push(index as u8),
+                Some(index) => media
+                    .push(u8::try_from(index).map_err(|_| "more than 256 media in the mc tables")?),
                 None => missing.push(label.to_string()),
             }
         }
@@ -153,6 +169,11 @@ impl CtCalibration {
     /// Mass density in g/cm³ — linear in the density breakpoints, clamped to
     /// the first/last segment, floored at 1e-6.
     pub fn density(&self, hu: f64) -> f64 {
+        // The fields are pub — a caller that desyncs or truncates them
+        // gets the floor, not a clamp panic.
+        if self.hu_points.len() < 2 || self.densities.len() < self.hu_points.len() {
+            return MIN_DENSITY;
+        }
         let i = below(&self.hu_points, hu).clamp(0, self.hu_points.len() as i64 - 2) as usize;
         let (x0, x1) = (self.hu_points[i], self.hu_points[i + 1]);
         let (y0, y1) = (self.densities[i], self.densities[i + 1]);
@@ -223,7 +244,8 @@ impl CtCalibration {
     pub fn from_density(&self, density: f64) -> (u8, f64) {
         let (scan, curve) = self.density_curve();
         let hu = interp(density, &curve, &scan);
-        (self.material(hu), density)
+        // f64::max returns the non-NaN operand — NaN floors too.
+        (self.material(hu), density.max(MIN_DENSITY))
     }
 
     /// Media index + mass density for an SPR value, on the monotone SPR curve.
@@ -231,7 +253,17 @@ impl CtCalibration {
         let (scan, curve) = self.spr_curve();
         let hu = interp(spr, &curve, &scan);
         let material = self.material(hu);
-        (material, spr / self.relative_stop_of(material))
+        let density = spr / self.relative_stop_of(material);
+        // A non-finite or sub-floor density would reach the caller as a
+        // plausible mass density.
+        (
+            material,
+            if density.is_finite() {
+                density.max(MIN_DENSITY)
+            } else {
+                MIN_DENSITY
+            },
+        )
     }
 
     fn relative_stop_of(&self, material: u8) -> f64 {
@@ -276,22 +308,28 @@ fn strictly_increasing(xs: &[f64]) -> bool {
     xs.windows(2).all(|pair| pair[1] > pair[0])
 }
 
-fn pairs(text: &str) -> (Vec<f64>, Vec<f64>) {
+fn pairs(text: &str) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut x = Vec::new();
     let mut y = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
         let mut parts = line.split_whitespace();
-        let Some(a) = parts.next().and_then(|value| value.parse::<f64>().ok()) else {
-            continue;
+        let (Some(a), Some(b)) = (
+            parts.next().and_then(|value| value.parse::<f64>().ok()),
+            parts.next().and_then(|value| value.parse::<f64>().ok()),
+        ) else {
+            return Err(format!("malformed table line {line:?}"));
         };
-        let Some(b) = parts.next().and_then(|value| value.parse::<f64>().ok()) else {
-            continue;
-        };
+        if !a.is_finite() || !b.is_finite() {
+            return Err(format!("non-finite table line {line:?}"));
+        }
         x.push(a);
         y.push(b);
     }
-    (x, y)
+    Ok((x, y))
 }
 
 /// `np.interp(x, xp, fp)` on a non-decreasing `xp`: linear inside, clamped to
@@ -431,5 +469,14 @@ mod tests {
         let (material, density) = calibration.from_spr(1.0);
         assert_eq!(material, 9);
         assert!((density - 0.97378534).abs() < 1e-5);
+    }
+
+    #[test]
+    fn malformed_rows_and_fractional_labels_error() {
+        let density = "-1000 0.001\n0 0.5\n2000 2.0\n";
+        let err = CtCalibration::parse("bad", density, "-950 Lung\n0 1\n").unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+        let err = CtCalibration::parse("bad", density, "-950 40.5\n0 41\n").unwrap_err();
+        assert!(err.contains("integer"), "{err}");
     }
 }

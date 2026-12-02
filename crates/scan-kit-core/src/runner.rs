@@ -67,33 +67,51 @@ pub fn field_subscribe_key(io_path: &str) -> String {
 pub fn parse_host(host: &str) -> Result<String, String> {
     let text = host.trim();
     if text.is_empty() {
-        return Err("host is required".into());
+        return Err("Enter an IP address or hostname.".into());
     }
     let authority = if let Some((_, rest)) = text.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() {
-            return Err(format!("invalid host: {host}"));
+            // Never echo the input — it may carry user:password@ userinfo.
+            return Err("Invalid host - enter an IP address or hostname.".into());
         }
         authority.rsplit('@').next().unwrap_or(authority)
     } else {
-        text.split('/').next().unwrap_or(text)
+        // Strip userinfo the same way the :// branch does.
+        text.split(['/', '?', '#'])
+            .next()
+            .unwrap_or(text)
+            .rsplit('@')
+            .next()
+            .unwrap_or(text)
     };
     if authority.is_empty()
         || authority
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte == b' ')
     {
-        return Err(format!("invalid host: {host:?}"));
+        return Err("Invalid host - enter an IP address or hostname.".into());
     }
     Ok(authority.to_owned())
 }
 
 pub fn normalize_host(host: &str) -> Result<String, String> {
     let host = parse_host(host)?;
-    if host.contains(':') {
-        Ok(host)
+    let bracketed = if host.matches(':').count() > 1 && !host.starts_with('[') {
+        // An IPv6 literal needs brackets in a URL authority — one that
+        // already wears them must not get a second pair.
+        format!("[{host}]")
     } else {
-        Ok(format!("{host}:80"))
+        host.to_owned()
+    };
+    // [::1]:8080 keeps its port; a bare [::1] still needs one — every
+    // consumer parses host:port.
+    if bracketed.starts_with('[') && !bracketed.contains("]:") {
+        Ok(format!("{bracketed}:80"))
+    } else if bracketed.contains(':') {
+        Ok(bracketed)
+    } else {
+        Ok(format!("{bracketed}:80"))
     }
 }
 
@@ -234,6 +252,9 @@ pub fn format_elapsed(value: &Value) -> String {
     if seconds < 60.0 {
         return format!("{seconds:.1} s");
     }
+    if !(seconds.is_finite() && seconds < 1e9) {
+        return "—".to_owned();
+    }
     let total = seconds as u64;
     let hours = total / 3600;
     let minutes = (total % 3600) / 60;
@@ -331,7 +352,18 @@ pub fn runner_view(status: &Value, connected: bool, has_plan: bool) -> Value {
 /// capture reads live device tables instead of an on-disk session tree.
 pub fn session_zip_dest(dest: &str) -> Option<String> {
     let dest = dest.trim();
-    if dest.is_empty() || dest.starts_with("/root/") || !dest.to_ascii_lowercase().ends_with(".zip")
+    // A bare filename resolves against the process CWD - a saved session
+    // must name a real directory or the file lands where nobody looks.
+    // Both separator spellings count; Path::parent would read a Windows
+    // path as one filename on a Unix build. The absolute gate is host
+    // semantics on purpose: `D:/out` is CWD-relative on a Unix host, and
+    // accepting it would write exactly the ambient-CWD file this refuses.
+    let no_dir = !dest.contains('/') && !dest.contains('\\');
+    if dest.is_empty()
+        || dest.starts_with("/root/")
+        || !dest.to_ascii_lowercase().ends_with(".zip")
+        || no_dir
+        || !std::path::Path::new(dest).is_absolute()
     {
         return None;
     }
@@ -493,10 +525,13 @@ mod tests {
             &json!({POINTS_VALID: true, READY_PERMIT: false, READY_PERMIT_REASON: ["Door open", 1.0]})
         )
         .contains("Door open"));
+        #[cfg(windows)]
         assert_eq!(
             session_zip_dest(r"C:\data\abc.zip").unwrap(),
             r"C:\data\abc.zip"
         );
+        #[cfg(not(windows))]
+        assert_eq!(session_zip_dest("/data/abc.zip").unwrap(), "/data/abc.zip");
         assert!(session_zip_dest("/root/reports/session/abc").is_none());
         assert!(session_zip_dest(r"C:\data\abc").is_none());
         assert_eq!(default_session_zip_path("", "", ""), "session.zip");
@@ -507,5 +542,35 @@ mod tests {
         );
         assert!(session_download_hint("42").contains("42"));
         assert!(!session_download_hint("").contains("session "));
+    }
+
+    #[test]
+    fn parse_host_strips_bare_userinfo_like_the_scheme_form() {
+        assert_eq!(
+            parse_host("user:pass@10.0.0.1:8500").unwrap(),
+            "10.0.0.1:8500"
+        );
+        assert_eq!(parse_host("user@host").unwrap(), "host");
+    }
+
+    #[test]
+    fn a_bare_filename_is_not_a_zip_dest() {
+        // "session.zip" resolves against the process CWD - the saved file
+        // must name a real directory.
+        assert!(session_zip_dest("session.zip").is_none());
+        // The positive case is host-absolute: a drive path on Windows, a
+        // root path elsewhere — `D:/out` is CWD-relative on a Unix host.
+        #[cfg(windows)]
+        assert!(session_zip_dest("D:/out/session.zip").is_some());
+        #[cfg(not(windows))]
+        assert!(session_zip_dest("/out/session.zip").is_some());
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_host_stays_bracketed() {
+        // Brackets alone are not a usable authority — the port is required.
+        assert_eq!(normalize_host("[::1]").unwrap(), "[::1]:80");
+        assert_eq!(normalize_host("::1").unwrap(), "[::1]:80");
+        assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]:8080");
     }
 }

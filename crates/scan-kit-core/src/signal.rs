@@ -70,7 +70,13 @@ pub fn calibration_factor(target: &[f32], delivered: &[f32]) -> Option<f32> {
             sum_d += f64::from(*d);
         }
     }
-    (sum_d > 0.0).then_some((sum_t / sum_d) as f32)
+    if sum_d <= 0.0 {
+        return None;
+    }
+    // A denormal-tiny denominator casts to inf — refuse it rather than
+    // spraying inf/NaN through the scaled column.
+    let factor = (sum_t / sum_d) as f32;
+    factor.is_finite().then_some(factor)
 }
 
 pub fn scale_column(values: &[f32], factor: f32) -> Vec<f32> {
@@ -83,7 +89,7 @@ pub fn dose_ratio_pct(delivered: &[f32], reference: &[f32]) -> Vec<f32> {
         .iter()
         .zip(reference)
         .map(|(d, r)| {
-            if d.is_finite() && r.is_finite() && r.abs() > 1e-15 {
+            if d.is_finite() && r.is_finite() && *r != 0.0 {
                 (d / r - 1.0) * 100.0
             } else {
                 f32::NAN
@@ -98,7 +104,7 @@ pub fn dose_error_pct(delivered: &[f32], target: &[f32]) -> Vec<f32> {
         .iter()
         .zip(target)
         .map(|(d, t)| {
-            if d.is_finite() && t.is_finite() && t.abs() > 1e-15 {
+            if d.is_finite() && t.is_finite() && *t != 0.0 {
                 (d - t) / t * 100.0
             } else {
                 f32::NAN
@@ -113,7 +119,7 @@ pub fn dose_per_mu(delivered: &[f32], target: &[f32]) -> Vec<f32> {
         .iter()
         .zip(target)
         .map(|(d, t)| {
-            if d.is_finite() && t.is_finite() && t.abs() > 1e-15 {
+            if d.is_finite() && t.is_finite() && *t != 0.0 {
                 d / t
             } else {
                 f32::NAN
@@ -173,7 +179,7 @@ pub fn sigma_error_pct(measured: &[f32], error_mm: &[f32]) -> Vec<f32> {
         .map(|(measured, error)| {
             if measured.is_finite() && error.is_finite() {
                 let expected = measured - error;
-                if expected > 1.0e-6 {
+                if expected > 0.0 {
                     error / expected * 100.0
                 } else {
                     f32::NAN
@@ -184,14 +190,20 @@ pub fn sigma_error_pct(measured: &[f32], error_mm: &[f32]) -> Vec<f32> {
         })
         .collect()
 }
-/// Gate is on when the column is non-zero. An empty column is all off.
+/// Gate is on when the column clears half scale, like beam_keep and
+/// plateau_mean. A non-finite or fractional-low sample is off.
 pub fn beam_on_mask(gate: &[f32]) -> Vec<bool> {
     gate.iter()
-        .map(|value| *value != 0.0 && value.is_finite())
+        .map(|value| value.is_finite() && *value > 0.5)
         .collect()
 }
 /// Quantile bin edges. A single finite value becomes a unit-width bin around it.
+// Callers hand us bins from tool arguments — an unclamped count is an
+// unbounded allocation. 1M bins is already far past any meaningful plot.
+const MAX_BINS: usize = 1 << 20;
+
 pub fn quantile_edges(values: &[f32], n_bins: usize) -> Vec<f32> {
+    let n_bins = n_bins.min(MAX_BINS);
     let mut finite: Vec<f32> = values
         .iter()
         .copied()
@@ -203,16 +215,22 @@ pub fn quantile_edges(values: &[f32], n_bins: usize) -> Vec<f32> {
     let n_bins = n_bins.max(1);
     if finite.iter().all(|value| *value == finite[0]) {
         let lo = finite[0];
-        return vec![lo - 0.5, lo + 0.5];
+        let pad = (lo.abs() * f32::EPSILON).max(0.5);
+        // |lo| within a pad of f32::MAX overflows to +-inf — clamp like
+        // padded_span does.
+        return vec![(lo - pad).max(-f32::MAX), (lo + pad).min(f32::MAX)];
     }
     let qs: Vec<f32> = (0..=n_bins)
         .map(|step| step as f32 / n_bins as f32)
         .collect();
     let mut edges = crate::stats::quantiles_at(&mut finite, &qs);
-    edges.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    // Relative epsilon — an absolute 1e-6 swallows every edge in a column
+    // whose data lives at a smaller scale (charge integrals, ratios).
+    edges.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-30));
     if edges.len() < 2 {
         let lo = edges.first().copied().unwrap_or(0.0);
-        return vec![lo - 0.5, lo + 0.5];
+        let pad = (lo.abs() * f32::EPSILON).max(0.5);
+        return vec![(lo - pad).max(-f32::MAX), (lo + pad).min(f32::MAX)];
     }
     edges
 }
@@ -297,6 +315,7 @@ pub fn box_stats(values: &[f32]) -> Option<BoxStats> {
 
 /// Histogram counts and edges covering the finite values.
 pub fn histogram(values: &[f32], bins: usize) -> (Vec<f32>, Vec<f32>) {
+    let bins = bins.min(MAX_BINS);
     let finite: Vec<f32> = values
         .iter()
         .copied()
@@ -312,22 +331,34 @@ pub fn histogram(values: &[f32], bins: usize) -> (Vec<f32>, Vec<f32>) {
         lo = lo.min(*value);
         hi = hi.max(*value);
     }
-    if (hi - lo).abs() < 1e-12 {
-        lo -= 0.5;
-        hi += 0.5;
+    // "Flat" is relative to the data's scale — an absolute floor calls a
+    // 1e-13-wide column flat and bins every distinct value into one bucket.
+    if (hi - lo).abs() <= 1e-12 * hi.abs().max(lo.abs()).max(1e-30) {
+        // The pad must survive the f32 ulp at the data's magnitude — an
+        // absolute 0.5 is unrepresentable above 2^23 and leaves span 0,
+        // piling every count into bin 0. Same fix uniform_edges carries.
+        let pad = (hi.abs().max(lo.abs()) * f32::EPSILON).max(0.5);
+        lo = (lo - pad).max(-f32::MAX);
+        hi = (hi + pad).min(f32::MAX);
     }
+    // Span math in f64: a column can legitimately span more than f32::MAX,
+    // which would turn every edge NaN and pile all counts into bin 0.
+    let span = f64::from(hi) - f64::from(lo);
     let mut edges = Vec::with_capacity(bins + 1);
     for i in 0..=bins {
-        edges.push(lo + (hi - lo) * i as f32 / bins as f32);
+        edges.push((f64::from(lo) + span * i as f64 / bins as f64) as f32);
     }
-    let mut counts = vec![0.0f32; bins];
+    // f32 counters freeze at 2^24 — adding 1.0 rounds away. Count exactly
+    // in usize and convert once; large volumes cross that threshold.
+    let mut counts = vec![0usize; bins];
     for value in finite {
-        let mut index = ((value - lo) / (hi - lo) * bins as f32) as usize;
+        let mut index = ((f64::from(value) - f64::from(lo)) / span * bins as f64) as usize;
         if index >= bins {
             index = bins - 1;
         }
-        counts[index] += 1.0;
+        counts[index] += 1;
     }
+    let counts = counts.into_iter().map(|count| count as f32).collect();
     (edges, counts)
 }
 
@@ -341,10 +372,12 @@ pub fn welch_psd(
     mut seg_len: usize,
     overlap: f32,
 ) -> (Vec<f32>, Vec<f32>) {
-    let mean = finite_mean(signal);
+    if !fs.is_finite() || fs <= 0.0 {
+        return (Vec::new(), Vec::new());
+    }
     let centered: Vec<f32> = signal
         .iter()
-        .map(|value| if value.is_finite() { value - mean } else { 0.0 })
+        .map(|value| if value.is_finite() { *value } else { 0.0 })
         .collect();
     if centered.len() < seg_len {
         seg_len = centered.len();
@@ -355,6 +388,13 @@ pub fn welch_psd(
     if seg_len < 16 {
         return (Vec::new(), Vec::new());
     }
+    // overlap >= 1 (or NaN) would collapse the step to one sample and turn
+    // the loop quadratic — clamp it into the range the API promises.
+    let overlap = if overlap.is_finite() {
+        overlap.clamp(0.0, 0.99)
+    } else {
+        0.0
+    };
     let step = ((seg_len as f32) * (1.0 - overlap)).round().max(1.0) as usize;
     let window = hanning(seg_len);
     let win_power: f32 = window.iter().map(|w| w * w).sum();
@@ -363,11 +403,12 @@ pub fn welch_psd(
     let mut count = 0usize;
     let mut start = 0usize;
     while start + seg_len <= centered.len() {
-        for (out, (sample, weight)) in windowed
-            .iter_mut()
-            .zip(centered[start..start + seg_len].iter().zip(&window))
-        {
-            *out = sample * weight;
+        // Detrend 'constant' per segment like scipy — the global mean lets a
+        // baseline step leak broadband into the lowest bins.
+        let segment = &centered[start..start + seg_len];
+        let seg_mean = finite_mean(segment);
+        for (out, (sample, weight)) in windowed.iter_mut().zip(segment.iter().zip(&window)) {
+            *out = (sample - seg_mean) * weight;
         }
         for (bin, power) in psd.iter_mut().zip(rfft_power(&windowed)) {
             *bin += power;
@@ -378,7 +419,9 @@ pub fn welch_psd(
     if count == 0 {
         return (Vec::new(), Vec::new());
     }
-    let scale = (count as f32) * win_power.max(1e-12);
+    // scipy welch divides by fs * sum(w^2) per segment — without fs every
+    // PSD value reads fs times too large.
+    let scale = fs * (count as f32) * win_power.max(1e-12);
     let last = psd.len().saturating_sub(1);
     for (i, bin) in psd.iter_mut().enumerate() {
         *bin /= scale;
@@ -471,6 +514,9 @@ fn rfft_power(samples: &[f32]) -> Vec<f32> {
         .collect()
 }
 /// Deposit isotropic Gaussians onto a regular grid. `spots` are `(x, y, z, weight, sigma)`.
+// Lattice contract: voxel `i` is centered at `origin + i*spacing` — the
+// DICOM ImagePosition convention, NOT the corner-origin convention of
+// dose::Volume. Mixing the two misregisters every deposit by half a voxel.
 pub fn splat_gaussians(
     spots: &[[f32; 5]],
     origin: [f32; 3],
@@ -478,23 +524,40 @@ pub fn splat_gaussians(
     shape: [usize; 3],
 ) -> Vec<f32> {
     let [nx, ny, nz] = shape;
-    let mut grid = vec![0.0f32; nx * ny * nz];
+    let Some(len) = nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) else {
+        return Vec::new();
+    };
+    let mut grid = vec![0.0f32; len];
+    if spacing.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        return grid;
+    }
     for spot in spots {
         let [x, y, z, weight, sigma] = *spot;
-        if !sigma.is_finite() || sigma <= 0.0 || !weight.is_finite() {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !z.is_finite()
+            || !sigma.is_finite()
+            || sigma <= 0.0
+            || !weight.is_finite()
+        {
             continue;
         }
-        let reach = (3.0 * sigma).ceil() as i32;
+        // 3σ in millimetres, converted to voxels per axis — spacing < 1 mm
+        // needs more voxels to cover the kernel, and clamping to the axis
+        // keeps a huge σ bounded (nothing outside the grid is written).
+        let rx = ((3.0 * sigma / spacing[0]).ceil() as i32).min(nx as i32);
+        let ry = ((3.0 * sigma / spacing[1]).ceil() as i32).min(ny as i32);
+        let rz = ((3.0 * sigma / spacing[2]).ceil() as i32).min(nz as i32);
         let cx = ((x - origin[0]) / spacing[0]).round() as i32;
         let cy = ((y - origin[1]) / spacing[1]).round() as i32;
         let cz = ((z - origin[2]) / spacing[2]).round() as i32;
         let inv = 1.0 / (2.0 * sigma * sigma);
-        for dz in -reach..=reach {
-            for dy in -reach..=reach {
-                for dx in -reach..=reach {
-                    let ix = cx + dx;
-                    let iy = cy + dy;
-                    let iz = cz + dz;
+        for dz in -rz..=rz {
+            for dy in -ry..=ry {
+                for dx in -rx..=rx {
+                    let ix = cx.saturating_add(dx);
+                    let iy = cy.saturating_add(dy);
+                    let iz = cz.saturating_add(dz);
                     if ix < 0
                         || iy < 0
                         || iz < 0
@@ -521,8 +584,21 @@ pub fn splat_gaussians(
 /// Maximum-intensity projection along Z.
 pub fn mip_xy(grid: &[f32], shape: [usize; 3]) -> Vec<f32> {
     let [nx, ny, nz] = shape;
-    let mut image = vec![0.0f32; nx * ny];
-    for z in 0..nz {
+    let Some(pixels) = nx.checked_mul(ny) else {
+        return Vec::new();
+    };
+    let mut image = vec![0.0f32; pixels];
+    // A grid shorter than shape promises returns zeros, matching the
+    // accumulate_z/scan_axes length checks.
+    if grid.len() < nx.saturating_mul(ny).saturating_mul(nz) {
+        return image;
+    }
+    // Seed from the z=0 slice — a zero seed would floor an all-negative
+    // grid's true maximum.
+    if nz > 0 {
+        image.copy_from_slice(&grid[..pixels]);
+    }
+    for z in 1..nz {
         for y in 0..ny {
             for x in 0..nx {
                 let value = grid[x + nx * (y + ny * z)];
@@ -560,26 +636,43 @@ pub fn gamma_index(
 }
 /// Least-squares line. `None` when fewer than two finite points share an x span.
 pub fn linear_fit(xs: &[f32], ys: &[f32]) -> Option<(f32, f32)> {
-    let mut n = 0.0f32;
-    let mut sx = 0.0f32;
-    let mut sy = 0.0f32;
-    let mut sxx = 0.0f32;
-    let mut sxy = 0.0f32;
+    // Centered f64 sums — n*sxx - sx*sx in f32 cancels the true denominator
+    // at large x offsets, and an absolute epsilon on den rejects any column
+    // at coulomb scale.
+    let mut n = 0.0f64;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
     for (x, y) in xs.iter().zip(ys) {
         if x.is_finite() && y.is_finite() {
             n += 1.0;
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
+            sx += f64::from(*x);
+            sy += f64::from(*y);
         }
     }
-    let den = n * sxx - sx * sx;
-    if n < 2.0 || den.abs() < 1e-12 {
+    if n < 2.0 {
         return None;
     }
-    let slope = (n * sxy - sx * sy) / den;
-    let intercept = (sy - slope * sx) / n;
+    let x_bar = sx / n;
+    let y_bar = sy / n;
+    let mut sxx = 0.0f64;
+    let mut sxy = 0.0f64;
+    for (x, y) in xs.iter().zip(ys) {
+        if x.is_finite() && y.is_finite() {
+            let dx = f64::from(*x) - x_bar;
+            sxx += dx * dx;
+            sxy += dx * (f64::from(*y) - y_bar);
+        }
+    }
+    if !sxx.is_finite() || sxx <= f64::MIN_POSITIVE {
+        return None;
+    }
+    let slope = sxy / sxx;
+    let intercept = y_bar - slope * x_bar;
+    let (slope, intercept) = (slope as f32, intercept as f32);
+    // A huge y can push the numerator to inf while den stays finite.
+    if !slope.is_finite() || !intercept.is_finite() {
+        return None;
+    }
     Some((slope, intercept))
 }
 
@@ -587,15 +680,18 @@ pub fn linear_fit(xs: &[f32], ys: &[f32]) -> Option<(f32, f32)> {
 pub fn dvh(dose: &[f32], mask: &[bool], bins: usize) -> (Vec<f32>, Vec<f32>) {
     let selected: Vec<f32> = dose
         .iter()
-        .zip(mask.iter().chain(std::iter::repeat(&true)))
+        // A mask shorter than the dose means the tail is not selected —
+        // defaulting true silently counted it into the coverage volume.
+        .zip(mask.iter().chain(std::iter::repeat(&false)))
         .filter_map(|(value, keep)| (*keep && value.is_finite() && *value >= 0.0).then_some(*value))
         .collect();
     let (edges, counts) = histogram(&selected, bins);
-    let total = counts.iter().sum::<f32>().max(1.0);
+    let total = counts.iter().sum::<f32>();
     let mut cumulative = Vec::with_capacity(counts.len());
     let mut above = total;
     for count in &counts {
-        cumulative.push(above / total);
+        // An empty selection must not read as 100% coverage.
+        cumulative.push(if total == 0.0 { 0.0 } else { above / total });
         above -= count;
     }
     (edges, cumulative)
@@ -603,45 +699,58 @@ pub fn dvh(dose: &[f32], mask: &[bool], bins: usize) -> (Vec<f32>, Vec<f32>) {
 
 /// Sum `current` for each spot id, in the order each id first appears.
 pub fn sums_by_spot_id(spot: &[f32], current: &[f32]) -> Vec<f32> {
-    let mut index = std::collections::BTreeMap::<i32, usize>::new();
-    let mut sums = Vec::new();
+    // i64: `as i32` saturates, folding every id past ~2.1e9 into one bucket.
+    let mut index = std::collections::BTreeMap::<i64, usize>::new();
+    let mut sums: Vec<f64> = Vec::new();
     for (spot_id, value) in spot.iter().zip(current) {
         if !spot_id.is_finite() || !value.is_finite() {
             continue;
         }
-        let id = spot_id.round() as i32;
+        let rounded = spot_id.round();
+        // A value past i64 range saturates the cast — distinct ids would
+        // merge into one bucket (same guard as spot_delivery_ms).
+        if rounded.abs() >= 9e18 {
+            continue;
+        }
+        let id = rounded as i64;
         if let Some(slot) = index.get(&id) {
-            sums[*slot] += value;
+            sums[*slot] += f64::from(*value);
         } else {
             index.insert(id, sums.len());
-            sums.push(*value);
+            sums.push(f64::from(*value));
         }
     }
-    sums
+    sums.into_iter().map(|sum| sum as f32).collect()
 }
 
 /// Sum `current` over each contiguous run of the same spot id.
 pub fn sums_by_spot_run(spot: &[f32], current: &[f32]) -> Vec<f32> {
     let n = spot.len().min(current.len());
     let mut out = Vec::new();
-    let mut acc = 0.0f32;
+    let mut acc = 0.0f64;
     let mut have = false;
-    let mut last = 0i32;
+    let mut last = 0i64;
     for i in 0..n {
         if !spot[i].is_finite() || !current[i].is_finite() {
             continue;
         }
-        let id = spot[i].round() as i32;
+        let rounded = spot[i].round();
+        // Past i64 range the cast saturates — a run boundary at such an id
+        // would silently merge into the previous run.
+        if rounded.abs() >= 9e18 {
+            continue;
+        }
+        let id = rounded as i64;
         if have && id != last {
-            out.push(acc);
+            out.push(acc as f32);
             acc = 0.0;
         }
-        acc += current[i];
+        acc += f64::from(current[i]);
         last = id;
         have = true;
     }
     if have {
-        out.push(acc);
+        out.push(acc as f32);
     }
     out
 }
@@ -654,6 +763,11 @@ pub fn robust_limits(samples: &[f32]) -> Option<(f32, f32)> {
         .copied()
         .filter(|value| value.is_finite())
         .collect();
+    robust_limits_finite(&mut values)
+}
+
+/// Same margins as [`robust_limits`]. `values` are already finite, and this reorders them.
+pub fn robust_limits_finite(values: &mut [f32]) -> Option<(f32, f32)> {
     if values.is_empty() {
         return None;
     }
@@ -662,17 +776,25 @@ pub fn robust_limits(samples: &[f32]) -> Option<(f32, f32)> {
     } else {
         let last = values.len() - 1;
         let rank = |portion: f32| ((last as f32) * portion).round() as usize;
-        crate::stats::select_ranks(&mut values, rank(0.005).min(last), rank(0.995).min(last))
+        crate::stats::select_ranks(values, rank(0.005).min(last), rank(0.995).min(last))
     };
     let scale = hi.abs().max(lo.abs());
-    let pad = ((hi - lo) * 0.02).max(scale * 0.02).max(1.0e-6);
-    Some((lo - pad, hi + pad))
+    // An absolute 1e-6 floor swallows charge-integral columns that live at
+    // nC/pC scale (1e-9..1e-12) — the trace would pin to 0. Scale the floor.
+    let pad = ((hi - lo) * 0.02)
+        .max(scale * 0.02)
+        .max((scale * 1.0e-3).max(1.0e-12));
+    Some(((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX)))
 }
 
 /// Time span plus a small margin. The floor is one 1 ms sample, and the start stays at 0.
 pub fn time_window(lo: f32, hi: f32) -> (f32, f32) {
-    let pad = ((hi - lo) * 0.02).max(0.001);
-    ((lo - pad).max(0.0), hi + pad)
+    // The absolute 1 ms floor is below the f32 ulp for |t| past ~2^14 — a
+    // flat large timestamp would return a zero-width window.
+    let pad = ((hi - lo) * 0.02)
+        .max(0.001)
+        .max(hi.abs().max(lo.abs()) * f32::EPSILON);
+    ((lo - pad).max(0.0), (hi + pad).min(f32::MAX))
 }
 
 pub fn median_finite(values: &[f32]) -> Option<f32> {
@@ -684,17 +806,17 @@ pub fn median_finite(values: &[f32]) -> Option<f32> {
 }
 
 pub fn trapz(time: &[f32], values: &[f32]) -> f32 {
-    let mut acc = 0.0f32;
+    let mut acc = 0.0f64;
     for i in 1..time.len().min(values.len()) {
         let dt = time[i] - time[i - 1];
         if dt.is_finite() && values[i].is_finite() && values[i - 1].is_finite() {
-            acc += 0.5 * (values[i] + values[i - 1]) * dt;
+            acc += 0.5 * (f64::from(values[i]) + f64::from(values[i - 1])) * f64::from(dt);
         }
     }
-    acc
+    acc as f32
 }
 
-/// Time window around the positive HV step, padded by 40 ms.
+/// Time window around the largest HV excursion, padded by 40 ms.
 pub fn hv_step_window(time: &[f32], current: &[f32]) -> Option<(f32, f32)> {
     let n = time.len().min(current.len());
     if n == 0 {
@@ -702,9 +824,10 @@ pub fn hv_step_window(time: &[f32], current: &[f32]) -> Option<(f32, f32)> {
     }
     let base = median_finite(&current[..n])?;
     let mut peak_i = 0usize;
-    let mut peak = f32::MIN;
+    let mut peak = 0.0f32;
     for (i, value) in current[..n].iter().enumerate() {
-        let delta = value - base;
+        // A down-step is a legal config — its transient is negative.
+        let delta = (value - base).abs();
         if delta.is_finite() && delta > peak {
             peak = delta;
             peak_i = i;
@@ -715,14 +838,30 @@ pub fn hv_step_window(time: &[f32], current: &[f32]) -> Option<(f32, f32)> {
     }
     let thr = peak * 0.10;
     let mut lo = peak_i;
-    while lo > 0 && current[lo - 1] - base > thr {
+    while lo > 0 && (current[lo - 1] - base).abs() > thr {
         lo -= 1;
     }
     let mut hi = peak_i;
-    while hi + 1 < n && current[hi + 1] - base > thr {
+    while hi + 1 < n && (current[hi + 1] - base).abs() > thr {
         hi += 1;
     }
-    Some((time[lo] - 40.0, time[hi] + 40.0))
+    // A NaN/inf edge timestamp silently erases a measurable capacitance -
+    // fall back when the excursion edge is not finite. The row end itself
+    // can be the non-finite edge, so fall back to the nearest finite
+    // timestamp, not the positional end.
+    let first_finite = time.iter().copied().find(|v| v.is_finite())?;
+    let last_finite = time.iter().copied().rev().find(|v| v.is_finite())?;
+    let left = if time[lo].is_finite() {
+        time[lo]
+    } else {
+        first_finite
+    };
+    let right = if time[hi].is_finite() {
+        time[hi]
+    } else {
+        last_finite
+    };
+    Some((left - 40.0, right + 40.0))
 }
 
 /// Capacitance in pF. Current is nA and time is ms, so nA·ms / V = pF.
@@ -762,11 +901,13 @@ pub fn hv_capacitance_pf(
     if tt.len() < 2 {
         return None;
     }
-    Some(trapz(&tt, &yy) / delta_v)
+    // delta_v is |b - a| and a down-step integrates a negative transient —
+    // capacitance is unsigned.
+    Some(trapz(&tt, &yy).abs() / delta_v.abs())
 }
 /// Percent of finite metrics at or above each threshold.
 pub fn coverage_percent(metrics: &[f32], thresholds: &[f32]) -> Vec<f32> {
-    let total = metrics.len();
+    let total = metrics.iter().filter(|value| value.is_finite()).count();
     thresholds
         .iter()
         .map(|threshold| {
@@ -816,6 +957,9 @@ fn walk_flags(node: &serde_json::Value, scalars: &mut Vec<String>, channels: &mu
                 .filter(|item| item == "pass" || item == "fail")
                 .collect();
             if flags.len() == items.len() && flags.len() > channels.len() {
+                // A displaced shorter list must still count — dropping a
+                // fail here would read as a pass below.
+                scalars.append(channels);
                 *channels = flags;
             } else {
                 for item in items {
@@ -850,11 +994,17 @@ fn walk_delta(node: &serde_json::Value, start: &mut Option<f32>, end: &mut Optio
         return;
     };
     for (key, child) in map {
+        // A non-numeric duplicate key must not erase a reading already
+        // found — only a real value replaces.
         if key.ends_with("hv_transient_test/starting_voltage") {
-            *start = child.as_f64().map(|value| value as f32);
+            if let Some(value) = child.as_f64() {
+                *start = Some(value as f32);
+            }
         }
         if key.ends_with("hv_transient_test/ending_voltage") {
-            *end = child.as_f64().map(|value| value as f32);
+            if let Some(value) = child.as_f64() {
+                *end = Some(value as f32);
+            }
         }
         walk_delta(child, start, end);
     }
@@ -891,19 +1041,33 @@ fn find_suffix(node: &serde_json::Value, suffix: &str) -> Option<f32> {
 pub fn resample_nearest(source: &[f32], shape: [usize; 3], out_shape: [usize; 3]) -> Vec<f32> {
     let [nx, ny, nz] = shape;
     let [ox, oy, oz] = out_shape;
-    let mut out = vec![0.0f32; ox * oy * oz];
+    let Some(cells) = ox.checked_mul(oy).and_then(|n| n.checked_mul(oz)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0.0f32; cells];
     if nx == 0 || ny == 0 || nz == 0 {
         return out;
     }
     for z in 0..oz {
         for y in 0..oy {
             for x in 0..ox {
-                let sx = (x * nx / ox).min(nx - 1);
-                let sy = (y * ny / oy).min(ny - 1);
-                let sz = (z * nz / oz).min(nz - 1);
-                let from = sx + nx * (sy + ny * sz);
+                // resample_linear's rule: checked index arithmetic — a
+                // wrapped flat index could sample the wrong in-bounds voxel.
+                let Some(sx) = x.checked_mul(nx).map(|v| (v / ox).min(nx - 1)) else {
+                    continue;
+                };
+                let Some(sy) = y.checked_mul(ny).map(|v| (v / oy).min(ny - 1)) else {
+                    continue;
+                };
+                let Some(sz) = z.checked_mul(nz).map(|v| (v / oz).min(nz - 1)) else {
+                    continue;
+                };
+                let from = sy
+                    .checked_add(ny.saturating_mul(sz))
+                    .and_then(|v| nx.checked_mul(v))
+                    .and_then(|v| v.checked_add(sx));
                 let to = x + ox * (y + oy * z);
-                if let Some(value) = source.get(from) {
+                if let Some(value) = from.and_then(|from| source.get(from)) {
                     out[to] = *value;
                 }
             }
@@ -915,6 +1079,55 @@ pub fn resample_nearest(source: &[f32], shape: [usize; 3], out_shape: [usize; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn histogram_counts_past_the_f32_exact_integer_ceiling() {
+        // 2^24 is where f32 accumulation freezes — a 20M-sample column
+        // must count exactly, not pin at 16,777,216.
+        let values = vec![1.0f32; 20_000_000];
+        let (_, counts) = histogram(&values, 2);
+        assert_eq!(counts[1], 20_000_000.0);
+    }
+
+    #[test]
+    fn hv_step_window_falls_back_to_the_nearest_finite_timestamp() {
+        // The excursion reaches the array end and the end itself is NaN —
+        // the positional fallback is the same NaN, erasing the measurement.
+        let time = [f32::NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let current = [10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0];
+        let (left, _) = hv_step_window(&time, &current).unwrap();
+        assert!(left.is_finite(), "left fallback must be finite: {left}");
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, f32::NAN];
+        let current = [0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+        let (_, right) = hv_step_window(&time, &current).unwrap();
+        assert!(right.is_finite(), "right fallback must be finite: {right}");
+    }
+
+    #[test]
+    fn a_non_finite_edge_timestamp_falls_back_to_the_row_ends() {
+        // A NaN inside the excursion must not erase a measurable window.
+        let window = hv_step_window(&[f32::NAN, 1.0, 2.0], &[0.0, 10.0, 0.0]).unwrap();
+        assert_eq!(window, (-39.0, 41.0));
+        // The NaN sits on the excursion edge itself — both fallbacks fire.
+        let window = hv_step_window(&[0.0, f32::NAN, 20.0], &[0.0, 10.0, 0.0]).unwrap();
+        assert_eq!(window, (-40.0, 60.0));
+    }
+
+    #[test]
+    fn a_shorter_flag_list_cannot_hide_a_fail() {
+        // The longer array used to replace channels outright — a fail in
+        // the displaced list read as an overall pass.
+        let (grade, _) = hv_firmware_flags(r#"{"result":{"a":["fail"],"z":["pass","pass"]}}"#);
+        assert_eq!(grade.as_deref(), Some("fail"));
+    }
+
+    #[test]
+    fn a_non_numeric_voltage_key_cannot_clobber_a_reading() {
+        let delta = hv_delta_v(
+            r#"{"a/hv_transient_test/starting_voltage":0,"a/hv_transient_test/ending_voltage":80,"z/hv_transient_test/starting_voltage":"n/a"}"#,
+        );
+        assert_eq!(delta, Some(80.0));
+    }
 
     #[test]
     fn sk_req_035_relative_position_radius_sigma_percent_and_dose_per_mu() {
@@ -1036,6 +1249,19 @@ mod tests {
     }
 
     #[test]
+    fn splat_reach_is_in_voxels_not_millimetres() {
+        // sigma 1 mm on a 0.5 mm grid needs ~13 voxels per axis to cover 3
+        // sigma — the old code used the mm reach as a voxel count (~7).
+        let spot = [6.0, 6.0, 6.0, 1.0, 1.0];
+        let wide = splat_gaussians(&[spot], [0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [25, 25, 25]);
+        let nonzero = wide.iter().filter(|v| **v > 0.0).count();
+        assert!(
+            nonzero > 7 * 7 * 7,
+            "3 sigma at 0.5 mm should exceed 7^3: {nonzero}"
+        );
+    }
+
+    #[test]
     fn sk_req_030_gamma_dvh_and_resample() {
         let shape = [2usize, 2, 1];
         let reference = vec![1.0, 1.0, 1.0, 0.0];
@@ -1131,5 +1357,246 @@ mod tests {
         assert!((lo - 1.96).abs() < 1e-3, "{lo}");
         assert!((hi - 2.04).abs() < 1e-3, "{hi}");
         assert!(robust_limits(&[f32::NAN]).is_none());
+    }
+    #[test]
+    fn a_huge_bin_request_is_capped() {
+        // bins arrives from tool arguments — unclamped it is an unbounded
+        // allocation. The cap keeps the request finite.
+        let (_edges, counts) = histogram(&[1.0, 2.0, 3.0], usize::MAX);
+        assert_eq!(counts.len(), MAX_BINS);
+        assert!(quantile_edges(&[1.0, 2.0], usize::MAX).len() <= MAX_BINS + 1);
+    }
+
+    #[test]
+    fn coverage_percent_counts_only_finite_metrics() {
+        assert_eq!(coverage_percent(&[10.0, f32::NAN], &[0.0]), vec![100.0]);
+        assert_eq!(
+            coverage_percent(&[10.0, f32::INFINITY, 50.0], &[25.0]),
+            vec![50.0]
+        );
+    }
+
+    #[test]
+    fn an_empty_selection_reports_zero_dvh_coverage() {
+        let (_, cumulative) = dvh(&[], &[true], 10);
+        assert!(cumulative.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn quantile_edges_follow_the_data_scale() {
+        let edges = quantile_edges(&[1e-9, 2e-9, 3e-9], 3);
+        assert!(edges.len() >= 2, "{edges:?}");
+        assert!(edges.iter().all(|e| e.abs() < 1e-6), "{edges:?}");
+    }
+
+    #[test]
+    fn histogram_bins_a_column_below_the_absolute_floor() {
+        let (edges, counts) = histogram(&[1e-13, 2e-13, 3e-13], 2);
+        assert!(edges.iter().all(|e| e.abs() < 1e-10), "{edges:?}");
+        assert_eq!(counts.iter().sum::<f32>(), 3.0);
+    }
+
+    #[test]
+    fn welch_psd_normalizes_by_sample_rate() {
+        let signal: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.1).sin()).collect();
+        let (_, fast) = welch_psd(&signal, 1000.0, 256, 0.5);
+        let (_, slow) = welch_psd(&signal, 100.0, 256, 0.5);
+        let peak = |psd: &[f32]| psd.iter().cloned().fold(0.0f32, f32::max);
+        assert!((peak(&slow) / peak(&fast) - 10.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_short_mask_does_not_select_the_dvh_tail() {
+        let (_, curve) = dvh(&[0.0, 1.0, 2.0], &[true], 4);
+        assert_eq!(curve, vec![1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn zero_spacing_returns_an_empty_grid() {
+        let grid = splat_gaussians(
+            &[[0.0, 0.0, 0.0, 1.0, 1.0]],
+            [0.0; 3],
+            [0.0, 1.0, 1.0],
+            [4, 4, 4],
+        );
+        assert!(grid.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_nonpositive_sample_rate_returns_no_psd() {
+        let (freqs, psd) = welch_psd(&[1.0; 64], 0.0, 16, 0.5);
+        assert!(freqs.is_empty() && psd.is_empty());
+        let (freqs, psd) = welch_psd(&[1.0; 64], f32::NAN, 16, 0.5);
+        assert!(freqs.is_empty() && psd.is_empty());
+    }
+
+    #[test]
+    fn a_span_wider_than_f32_still_bins() {
+        let (edges, counts) = histogram(&[-2.0e38, 0.0, 2.0e38], 3);
+        assert!(edges.iter().all(|edge| edge.is_finite()));
+        assert_eq!(counts, vec![1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_nan_fit_denominator_returns_none() {
+        // sxx and sx*sx both overflow to inf for 2e38 inputs — den is NaN,
+        // which must not slip the near-zero guard into Some((NaN, NaN)).
+        assert_eq!(linear_fit(&[2.0e38, 2.0e38], &[1.0, 2.0]), None);
+    }
+
+    #[test]
+    fn an_infinite_fit_numerator_returns_none() {
+        // den stays finite here — only the numerator overflows.
+        assert_eq!(linear_fit(&[1.0, 2.0], &[3.4e38, 1.0e-3]), None);
+    }
+
+    #[test]
+    fn a_fit_over_a_huge_x_offset_keeps_the_true_slope() {
+        // n*sxx - sx*sx cancels to rounding noise in f32 — the denominator
+        // must be accumulated centered and in f64.
+        let (slope, intercept) =
+            linear_fit(&[1_000_000.0, 1_000_001.0, 1_000_002.0], &[1.0, 3.0, 5.0]).unwrap();
+        assert!((slope - 2.0).abs() < 1e-4, "{slope}");
+        assert!((intercept + 1_999_999.0).abs() < 1.0, "{intercept}");
+    }
+
+    #[test]
+    fn a_fit_over_tiny_x_values_is_not_rejected() {
+        // An absolute epsilon on the denominator refused coulomb-scale x data.
+        let (slope, _) = linear_fit(&[1e-9, 2e-9, 3e-9], &[0.0, 1.0, 2.0]).unwrap();
+        assert!((slope - 1e9).abs() < 1e6, "{slope}");
+    }
+
+    #[test]
+    fn a_mid_trace_step_does_not_leak_into_the_dc_bin() {
+        // scipy detrends 'constant' per segment — a baseline step's mean must
+        // not leak into the lowest bins.
+        let mut signal = vec![0.0f32; 256];
+        signal[128..].fill(1.0);
+        let (_, psd) = welch_psd(&signal, 100.0, 64, 0.5);
+        assert!(psd[0] < 1e-6, "{}", psd[0]);
+    }
+
+    #[test]
+    fn a_down_step_is_a_valid_hv_excursion() {
+        // ending < starting voltage produces a negative transient — the
+        // window must find it like the positive step.
+        let time: Vec<f32> = (0..40).map(|i| i as f32).collect();
+        let mut current = vec![0.0f32; 40];
+        current[20] = -10.0;
+        assert!(hv_step_window(&time, &current).is_some());
+    }
+
+    #[test]
+    fn a_down_step_reports_unsigned_capacitance() {
+        let time = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let current = vec![0.0, -10.0, -2.0, 0.0, 0.0, 0.0];
+        let pf = hv_capacitance_pf(&time, &current, -1.0, 4.0, 80.0).unwrap();
+        assert!(pf > 0.0, "{pf}");
+    }
+
+    #[test]
+    fn a_short_grid_yields_zero_mip() {
+        // A grid shorter than shape promises reads as misses, like
+        // accumulate_z's length check.
+        assert_eq!(mip_xy(&[1.0, 2.0, 3.0], [2, 2, 2]), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn a_splat_shape_product_that_overflows_returns_empty() {
+        let grid = splat_gaussians(
+            &[[0.0, 0.0, 0.0, 1.0, 1.0]],
+            [0.0; 3],
+            [1.0; 3],
+            [usize::MAX, 2, 2],
+        );
+        assert!(grid.is_empty());
+    }
+
+    #[test]
+    fn huge_spot_ids_do_not_merge_into_one_bucket() {
+        // `as i32` would saturate both to i32::MAX and fold them together.
+        assert_eq!(
+            sums_by_spot_id(&[3.0e9, 4.0e9], &[1.0, 2.0]),
+            vec![1.0, 2.0]
+        );
+        assert_eq!(
+            sums_by_spot_run(&[3.0e9, 4.0e9, 4.0e9], &[1.0, 2.0, 3.0]),
+            vec![1.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn a_huge_declared_shape_returns_an_empty_projection() {
+        assert!(mip_xy(&[1.0f32], [usize::MAX, 2, 1]).is_empty());
+        assert!(resample_nearest(&[], [1, 1, 1], [usize::MAX, 2, 2]).is_empty());
+    }
+
+    #[test]
+    fn an_out_of_range_overlap_cannot_collapse_the_stride() {
+        // overlap >= 1 or NaN would leave step = 1 — a quadratic walk over the
+        // whole signal for every segment. A clamped stride produces the same
+        // PSD as the healthy overlap; a degenerate one would not complete.
+        let signal = vec![1.0f32; 256];
+        let (freqs, psd) = welch_psd(&signal, 100.0, 64, 0.5);
+        assert!(!freqs.is_empty() && !psd.is_empty());
+        let (_, out_of_range) = welch_psd(&signal, 100.0, 64, 1.5);
+        let (_, nan_overlap) = welch_psd(&signal, 100.0, 64, f32::NAN);
+        assert_eq!(out_of_range, psd);
+        assert_eq!(nan_overlap, psd);
+    }
+
+    #[test]
+    fn extreme_finite_samples_stay_finite() {
+        let mut values = vec![-f32::MAX, f32::MAX];
+        let window = robust_limits_finite(&mut values).unwrap();
+        assert_eq!(window, (-f32::MAX, f32::MAX));
+        let window = time_window(-f32::MAX, f32::MAX);
+        assert_eq!(window, (0.0, f32::MAX));
+    }
+
+    #[test]
+    fn a_flat_column_above_the_ulp_pads_representably() {
+        // |v| > 2^23: +-0.5 rounds away and leaves span 0 — every count
+        // used to pile into bin 0 and the panel domain collapsed.
+        let (edges, counts) = histogram(&[1e9f32; 8], 4);
+        assert!(edges[0] < edges[edges.len() - 1]);
+        assert_eq!(counts.iter().sum::<f32>(), 8.0);
+        let (wlo, whi) = time_window(20_000.0, 20_000.0);
+        assert!(wlo < whi);
+    }
+
+    #[test]
+    fn spot_ids_past_i64_range_do_not_merge() {
+        // `as i64` saturates at i64::MAX — without the guard 1e19 and 2e19
+        // would fold into one bucket and sum across spots.
+        let ids = sums_by_spot_id(&[1e19, 2e19, 3.0], &[1.0, 2.0, 4.0]);
+        assert_eq!(ids, vec![4.0]);
+        let runs = sums_by_spot_run(&[1e19, 2e19, 3.0, 3.0], &[1.0, 2.0, 4.0, 4.0]);
+        assert_eq!(runs, vec![8.0]);
+    }
+
+    #[test]
+    fn calibration_factor_refuses_a_denormal_denominator() {
+        // 1e-45 is positive-but-denormal f32 — the ratio casts to inf and
+        // used to come back as a usable factor.
+        assert_eq!(calibration_factor(&[1.0], &[1e-45]), None);
+        assert_eq!(calibration_factor(&[2.0], &[1.0]), Some(2.0));
+    }
+
+    #[test]
+    fn a_huge_declared_shape_does_not_wrap_the_flat_index() {
+        // x * nx used to overflow before the bounds check — a wrapped index
+        // could land on a valid voxel and sample the wrong one.
+        let out = resample_nearest(
+            &[1.0, 2.0, 3.0, 4.0],
+            [usize::MAX, usize::MAX, usize::MAX],
+            [4, 4, 4],
+        );
+        assert_eq!(out.len(), 64);
+        // A wrapped index could land on a valid voxel — only the first cell
+        // may hold a real sample.
+        assert_eq!(out[0], 1.0);
+        assert!(out[1..].iter().all(|value| *value == 0.0), "{out:?}");
     }
 }
