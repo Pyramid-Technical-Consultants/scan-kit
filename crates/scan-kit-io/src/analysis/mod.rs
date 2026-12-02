@@ -1578,5 +1578,4 @@ mod tests {
         let (lo, hi) = span(&[70.0, 70.0]);
         assert!(lo < 70.0 && hi > 70.0, "{lo} {hi}");
     }
-
 }
