@@ -314,23 +314,24 @@ afterEach(() => {
 });
 
 function canvasBox(width: number, height: number): () => void {
-  const previous = HTMLCanvasElement.prototype.getBoundingClientRect;
-  HTMLCanvasElement.prototype.getBoundingClientRect = () =>
-    ({
-      x: 0,
-      y: 0,
-      left: 0,
-      top: 0,
-      right: width,
-      bottom: height,
-      width,
-      height,
-      toJSON() {
-        return {};
-      },
-    }) as DOMRect;
+  const spy = vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+        width,
+        height,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect,
+  );
   return () => {
-    HTMLCanvasElement.prototype.getBoundingClientRect = previous;
+    spy.mockRestore();
   };
 }
 
@@ -1355,21 +1356,22 @@ it("shows a toolbar on each dose canvas before the plotter is ready", async () =
 
 it("draws each dose cell from one plot module once the canvas has a size", async () => {
   const box = { width: 0, height: 0 };
-  const previousRect = HTMLCanvasElement.prototype.getBoundingClientRect;
-  HTMLCanvasElement.prototype.getBoundingClientRect = () =>
-    ({
-      x: 0,
-      y: 0,
-      left: 0,
-      top: 0,
-      right: box.width,
-      bottom: box.height,
-      width: box.width,
-      height: box.height,
-      toJSON() {
-        return {};
-      },
-    }) as DOMRect;
+  const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: box.width,
+        bottom: box.height,
+        width: box.width,
+        height: box.height,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect,
+  );
   const previousRatio = window.devicePixelRatio;
   Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
   const queued: ResizeObserverCallback[] = [];
@@ -1457,7 +1459,7 @@ it("draws each dose cell from one plot module once the canvas has a size", async
       [3, 4, 5],
     ]);
   } finally {
-    HTMLCanvasElement.prototype.getBoundingClientRect = previousRect;
+    rectSpy.mockRestore();
     Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: previousRatio });
     globalThis.ResizeObserver = PreviousObserver;
   }
