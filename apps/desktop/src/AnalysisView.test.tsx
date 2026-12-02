@@ -1,6 +1,6 @@
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 
 import { AnalysisView } from "./AnalysisView";
@@ -290,12 +290,19 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
 
 let root: Root | null = null;
 
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+});
+
 afterEach(() => {
   act(() => {
     root?.unmount();
   });
   root = null;
   document.body.replaceChildren();
+  vi.useRealTimers();
   followPlot.mockClear();
   paintPlot.mockClear();
   plotRecords.splice(0);
@@ -307,23 +314,24 @@ afterEach(() => {
 });
 
 function canvasBox(width: number, height: number): () => void {
-  const previous = HTMLCanvasElement.prototype.getBoundingClientRect;
-  HTMLCanvasElement.prototype.getBoundingClientRect = () =>
-    ({
-      x: 0,
-      y: 0,
-      left: 0,
-      top: 0,
-      right: width,
-      bottom: height,
-      width,
-      height,
-      toJSON() {
-        return {};
-      },
-    }) as DOMRect;
+  const spy = vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+        width,
+        height,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect,
+  );
   return () => {
-    HTMLCanvasElement.prototype.getBoundingClientRect = previous;
+    spy.mockRestore();
   };
 }
 
@@ -347,7 +355,7 @@ it("puts grouped controls on the right and returns to sessions", async () => {
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
 
   const legends = [...host.querySelectorAll("legend")].map((node) => node.textContent);
@@ -495,12 +503,12 @@ it("hides an unchecked session and keeps the other session's color", async () =>
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const first = host.querySelector("[aria-label='Include a']");
   await act(async () => {
     first?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const calls = () =>
     vi
@@ -536,7 +544,7 @@ it("lays distribution columns in plot order on one row with icons", async () => 
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const source = [...host.querySelectorAll("fieldset")].find(
     (node) => node.querySelector("legend")?.textContent === "Data Source",
@@ -579,7 +587,7 @@ it("adds and removes a segment through the plot options", async () => {
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const remove = [...host.querySelectorAll("button")].find(
     (button) => button.getAttribute("aria-label") === "Remove Rank",
@@ -588,7 +596,7 @@ it("adds and removes a segment through the plot options", async () => {
   expect(remove?.querySelector("svg")).not.toBeNull();
   await act(async () => {
     remove?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const starts = () =>
     vi
@@ -611,7 +619,7 @@ it("adds and removes a segment through the plot options", async () => {
   );
   await act(async () => {
     add?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   await vi.waitFor(() => {
     expect(kinds()).toEqual(["beam", "rank"]);
@@ -634,7 +642,7 @@ it("keeps the playback bar on one row and arms it from the checkbox", async () =
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
 
   const bar = host.querySelector("[data-slot='scrub-bar']");
@@ -743,14 +751,14 @@ it("plays the timeslice window without reloading each step", async () => {
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const starts = () =>
     vi.mocked(invoke).mock.calls.filter(([command]) => command === "scan_kit_start").length;
   const bar = host.querySelector("[data-slot='scrub-bar']");
   await act(async () => {
     bar?.querySelector("[data-slot='checkbox']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await vi.advanceTimersByTimeAsync(400);
   });
   await vi.waitFor(() => {
     expect(starts()).toBeGreaterThan(1);
@@ -783,10 +791,10 @@ it("plays the timeslice window without reloading each step", async () => {
     expect(Math.max(...highs)).toBeGreaterThan(0.1);
     await act(async () => {
       bar?.querySelector("[aria-label='Pause']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await vi.advanceTimersByTimeAsync(300);
     });
     expect(starts()).toBe(armed);
   } finally {
@@ -845,7 +853,7 @@ it("keeps the timeslice picture when the next payload is empty", async () => {
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await vi.advanceTimersByTimeAsync(250);
     });
     const frame = () => host.querySelector("canvas")?.parentElement;
     expect(frame()?.className).toContain("relative");
@@ -857,7 +865,7 @@ it("keeps the timeslice picture when the next payload is empty", async () => {
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     expect(polls).toBeGreaterThan(1);
     expect(frame()?.className).toContain("relative");
@@ -886,7 +894,7 @@ it("switches analytic and Monte Carlo with radio groups", async () => {
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const groups = [...host.querySelectorAll("[data-slot='toggle-group']")];
   expect(groups).toHaveLength(2);
@@ -905,7 +913,7 @@ it("switches analytic and Monte Carlo with radio groups", async () => {
     monteCarlo?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   await vi.waitFor(() => {
     const starts = vi.mocked(invoke).mock.calls.filter(([name]) => name === "scan_kit_start");
@@ -936,7 +944,7 @@ it("shows the progress bar as soon as the model changes", async () => {
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   expect(host.querySelector(".fixed.inset-x-0")).toBeNull();
   const monteCarlo = [...host.querySelectorAll("button")].find((node) =>
@@ -947,7 +955,7 @@ it("shows the progress bar as soon as the model changes", async () => {
   });
   expect(host.querySelector(".fixed.inset-x-0")).not.toBeNull();
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
 });
 
@@ -972,7 +980,7 @@ it("keeps the replacement calculation when an older start finishes late", async 
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(200);
     });
     invokeMock.mockImplementation(async (command: string, args?: unknown) => {
       if (command === "scan_kit_cancel") {
@@ -1015,25 +1023,25 @@ it("keeps the replacement calculation when an older start finishes late", async 
       monteCarlo?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(200);
     });
     await act(async () => {
       histories?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(200);
     });
     // Starts are serialized — the second invoke does not go out until the
     // first resolves, so the backend can never reorder them.
     expect(waiters).toHaveLength(1);
     await act(async () => {
       waiters[0]?.();
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(200);
     });
     expect(waiters).toHaveLength(2);
     await act(async () => {
       waiters[1]?.();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
     });
     const cancels = invokeMock.mock.calls.filter(([name]) => name === "scan_kit_cancel");
     expect(cancels).toEqual([]);
@@ -1061,7 +1069,7 @@ it("does not queue another calculation for the choice already showing", async ()
     );
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await vi.advanceTimersByTimeAsync(200);
   });
   const starts = () => vi.mocked(invoke).mock.calls.filter(([name]) => name === "scan_kit_start").length;
   await vi.waitFor(() => {
@@ -1074,7 +1082,7 @@ it("does not queue another calculation for the choice already showing", async ()
   expect(analytic).toBeTruthy();
   await act(async () => {
     analytic?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await vi.advanceTimersByTimeAsync(400);
   });
   expect(starts()).toBe(before);
 });
@@ -1140,14 +1148,14 @@ it("stops the dose bar on the first picture instead of queuing another load", as
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await vi.advanceTimersByTimeAsync(250);
     });
     expect(host.querySelector(".fixed.inset-x-0")).toBeNull();
     const starts = () => invokeMock.mock.calls.filter(([name]) => name === "scan_kit_start").length;
     const settled = starts();
     expect(settled).toBe(1);
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     expect(starts()).toBe(settled);
   } finally {
@@ -1204,18 +1212,18 @@ it("asks once for missing plot lines and then lets the bar settle", async () => 
     const starts = () => invokeMock.mock.calls.filter(([name]) => name === "scan_kit_start").length;
     await act(async () => {
       for (let i = 0; i < 40 && plotFail.loads < 2; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await vi.advanceTimersByTimeAsync(50);
       }
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     expect(plotFail.loads).toBeGreaterThan(1);
     const settled = starts();
     expect(settled).toBeGreaterThan(0);
     expect(settled).toBeLessThanOrEqual(2);
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      await vi.advanceTimersByTimeAsync(800);
     });
     expect(starts()).toBe(settled);
   } finally {
@@ -1244,7 +1252,7 @@ it("changes color gain without rebuilding the dose", async () => {
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(200);
     });
     const starts = () => vi.mocked(invoke).mock.calls.filter(([name]) => name === "scan_kit_start").length;
     await vi.waitFor(() => {
@@ -1257,7 +1265,7 @@ it("changes color gain without rebuilding the dose", async () => {
       host.querySelector("#analysis-auto")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     expect(starts()).toBe(before);
     expect(paintPlot).toHaveBeenCalled();
@@ -1317,7 +1325,7 @@ it("shows a toolbar on each dose canvas before the plotter is ready", async () =
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     const main = host.firstElementChild?.children[0];
     expect(main?.querySelectorAll("canvas")).toHaveLength(6);
@@ -1348,21 +1356,22 @@ it("shows a toolbar on each dose canvas before the plotter is ready", async () =
 
 it("draws each dose cell from one plot module once the canvas has a size", async () => {
   const box = { width: 0, height: 0 };
-  const previousRect = HTMLCanvasElement.prototype.getBoundingClientRect;
-  HTMLCanvasElement.prototype.getBoundingClientRect = () =>
-    ({
-      x: 0,
-      y: 0,
-      left: 0,
-      top: 0,
-      right: box.width,
-      bottom: box.height,
-      width: box.width,
-      height: box.height,
-      toJSON() {
-        return {};
-      },
-    }) as DOMRect;
+  const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: box.width,
+        bottom: box.height,
+        width: box.width,
+        height: box.height,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect,
+  );
   const previousRatio = window.devicePixelRatio;
   Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
   const queued: ResizeObserverCallback[] = [];
@@ -1392,7 +1401,7 @@ it("draws each dose cell from one plot module once the canvas has a size", async
       );
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await vi.advanceTimersByTimeAsync(400);
     });
     expect(host.querySelectorAll("canvas")).toHaveLength(6);
     expect(plotRecords).toHaveLength(0);
@@ -1404,7 +1413,7 @@ it("draws each dose cell from one plot module once the canvas has a size", async
       for (const callback of queued) {
         callback([], {} as ResizeObserver);
       }
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await vi.advanceTimersByTimeAsync(50);
     });
     // Every canvas in the file shares one wasm init. Six cells must not start six.
     expect(plotInits.count).toBe(1);
@@ -1450,7 +1459,7 @@ it("draws each dose cell from one plot module once the canvas has a size", async
       [3, 4, 5],
     ]);
   } finally {
-    HTMLCanvasElement.prototype.getBoundingClientRect = previousRect;
+    rectSpy.mockRestore();
     Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: previousRatio });
     globalThis.ResizeObserver = PreviousObserver;
   }

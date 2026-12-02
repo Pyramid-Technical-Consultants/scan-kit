@@ -131,6 +131,8 @@ function sortValue(row: LibraryRow, key: SortKey): string | number | null {
   }
 }
 
+const textCollator = new Intl.Collator();
+
 export function compareRows(left: LibraryRow, right: LibraryRow, sort: Sort): number {
   const a = sortValue(left, sort.key);
   const b = sortValue(right, sort.key);
@@ -144,7 +146,9 @@ export function compareRows(left: LibraryRow, right: LibraryRow, sort: Sort): nu
     return -1;
   }
   const order =
-    typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b));
+    typeof a === "number" && typeof b === "number"
+      ? a - b
+      : textCollator.compare(String(a), String(b));
   return sort.direction === "asc" ? order : -order;
 }
 
@@ -225,7 +229,19 @@ export function LibraryTable({
   );
   // Count only visible rows — a selection holding ids outside this list
   // must not paint the header fully checked.
-  const selectedVisible = rows.filter((row) => selectedIds.includes(row.session_id)).length;
+  const selectedVisible = useMemo(() => {
+    if (selectedIds.length === 0) {
+      return 0;
+    }
+    const chosen = new Set(selectedIds);
+    let count = 0;
+    for (const row of rows) {
+      if (chosen.has(row.session_id)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [rows, selectedIds]);
   const { checked: headerChecked, indeterminate: headerMixed } = headerCheck(
     rows.length,
     selectedVisible,

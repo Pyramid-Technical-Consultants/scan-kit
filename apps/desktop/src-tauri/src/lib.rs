@@ -54,6 +54,7 @@ forward!(scan_kit_runner_control(action: String));
 forward!(scan_kit_runner_remember(file_dir: String));
 forward!(scan_kit_discover_subnet(subnet: String));
 forward!(scan_kit_scanners(action: String, folder: Option<String>));
+forward!(scan_kit_bdls(action: String, file: Option<String>));
 
 #[tauri::command]
 fn scan_kit_about() -> Result<Value, String> {
@@ -470,6 +471,7 @@ pub fn run() {
             scan_kit_runner_remember,
             scan_kit_discover_subnet,
             scan_kit_scanners,
+            scan_kit_bdls,
             scan_kit_reveal
         ])
         .run(tauri::generate_context!())

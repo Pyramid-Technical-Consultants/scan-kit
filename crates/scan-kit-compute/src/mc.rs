@@ -1757,6 +1757,102 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn probe_leo_transport_timing() {
+        use std::time::Instant;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        let study_path = base.join("LEO-32");
+        if !study_path.is_dir() {
+            return;
+        }
+        let t0 = Instant::now();
+        let options =
+            serde_json::json!({ "study": study_path.to_string_lossy(), "histories": "1000000" });
+        let inputs =
+            scan_kit_io::patient_view::patient_inputs(&study_path, &[], &options).expect("inputs");
+        eprintln!("inputs: {:?}", t0.elapsed());
+        let request = scan_kit_io::patient_view::patient_request(&inputs).expect("request");
+        eprintln!("request: {:?}", t0.elapsed());
+        let job = scan_kit_core::McJob::Patient(request);
+        let mut run = crate::mc::McRun::open(&job).expect("open");
+        eprintln!("open: {:?}", t0.elapsed());
+        let cancel = scan_kit_core::Cancel::new();
+        for round in 0..40 {
+            match run.poll(std::time::Duration::from_secs(5), &cancel) {
+                crate::mc::Poll::Ready(result) => {
+                    eprintln!(
+                        "ready after round {round}: {:?} uncertainty={}",
+                        t0.elapsed(),
+                        result.uncertainty
+                    );
+                    let t2 = Instant::now();
+                    let run = scan_kit_io::patient_view::dose_from_result(&inputs, Some(result));
+                    eprintln!("dose_from_result: {:?}", t2.elapsed());
+                    let t3 = Instant::now();
+                    let metrics =
+                        scan_kit_io::patient_view::metrics(&inputs, &run, &serde_json::json!({}));
+                    eprintln!(
+                        "metrics: {:?} gamma={:?}",
+                        t3.elapsed(),
+                        metrics.gamma.as_ref().map(|g| g.rate)
+                    );
+                    return;
+                }
+                crate::mc::Poll::Failed(message) => {
+                    eprintln!("FAILED round {round}: {message} at {:?}", t0.elapsed());
+                    return;
+                }
+                crate::mc::Poll::Cancelled => {
+                    eprintln!("cancelled round {round}");
+                    return;
+                }
+                crate::mc::Poll::Pending { .. } => {
+                    if round % 4 == 0 {
+                        eprintln!("round {round} pending: {:?}", t0.elapsed());
+                    }
+                }
+            }
+        }
+        eprintln!("never finished in 40 rounds: {:?}", t0.elapsed());
+    }
+
+    /// Real-world upright validation: LEO cases are seated-position RayStation
+    /// exports. The MC recalculation is gamma'd against the TPS dose in the
+    /// same frame — a wrong SITTING support matrix scatters the dose away
+    /// from the reference and gamma collapses. Ignored: needs a GPU and the
+    /// local test_data folder.
+    #[test]
+    #[ignore]
+    fn upright_real_world_gamma() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        for case in ["LEO-32", "LEO-42"] {
+            let study_path = base.join(case);
+            if !study_path.is_dir() {
+                continue;
+            }
+            let options = serde_json::json!({ "study": study_path.to_string_lossy(), "histories": "1000000" });
+            let inputs = scan_kit_io::patient_view::patient_inputs(&study_path, &[], &options)
+                .expect("inputs");
+            let run = scan_kit_io::patient_view::transport(
+                &inputs,
+                Some(&|job| crate::mc::run_mc(job).map_err(|err| err.to_string())),
+            )
+            .expect("transport");
+            let metrics = scan_kit_io::patient_view::metrics(&inputs, &run, &serde_json::json!({}));
+            let gamma = metrics.gamma.expect("production gamma");
+            eprintln!(
+                "{case}: production gamma {}/{}mm = {:.2}% ({}/{})",
+                gamma.dose_pct, gamma.dta_mm, gamma.rate, gamma.passed, gamma.scored
+            );
+            assert!(
+                gamma.rate > 90.0,
+                "{case} gamma {:.2}% — orientation wrong?",
+                gamma.rate
+            );
+        }
+    }
+
     use super::*;
 
     fn validate(source: &str) {

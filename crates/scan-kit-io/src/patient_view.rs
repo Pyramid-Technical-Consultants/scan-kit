@@ -3,14 +3,14 @@
 use std::path::Path;
 
 use scan_kit_core::{
-    dvh, gamma_index_norm, index, rbe, resample_linear, DataTable, McJob, McResult, Panel,
+    gamma_index_norm, index, rbe, resample_linear, DataTable, McJob, McResult, Panel,
     PatientRequest, PlotScene, RbeModel, Volume, DEFAULT_ALPHA_BETA, RBE_CONSTANT,
 };
-use scan_kit_dicom::{inside_structure, load_study, write_rtdose, PatientStudy};
+use scan_kit_dicom::{load_study, structure_mask, write_rtdose, PatientStudy};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::beam::{beam_record_bdl, protons_per_mu_bdl, spot_record_bdl};
+use super::beam::{beam_record_model, protons_per_mu_model, spot_record_model, BeamModel};
 use super::calibration::CtCalibration;
 use super::marks::{pick, pick_in, text};
 use super::tables::spot_table;
@@ -33,6 +33,11 @@ pub struct PatientInputs {
     pub names: Vec<String>,
     pub beam_filter: Option<usize>,
     pub bdl: &'static str,
+    /// The resolved model — parsed once here instead of per spot. Label and
+    /// digest feed provenance: bundled name or the registered file's label.
+    pub beam_model: BeamModel,
+    pub bdl_label: String,
+    pub bdl_digest: String,
     pub histories: u32,
     pub calibration: CtCalibration,
     pub rbe_model: Option<RbeModel>,
@@ -146,6 +151,62 @@ pub fn patient_inputs(
             ("dn", "DN"),
         ],
     );
+    // Beam model resolution: the pick covers bundled ids; a `bdl` value
+    // matching a registered label or a bare BDL file path reads that file
+    // instead. Registered entries arrive as the caller's [{label, file}]
+    // list in `bdls`, mirroring scanner registration.
+    let bdl_entries = match options.get("bdls") {
+        Some(Value::String(raw)) => serde_json::from_str::<Vec<Value>>(raw).unwrap_or_default(),
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    let registered_bdls: Vec<(String, String)> = bdl_entries
+        .iter()
+        .filter_map(|entry| {
+            let label = entry.get("label").and_then(Value::as_str)?;
+            let file = entry.get("file").and_then(Value::as_str)?;
+            Some((label.to_owned(), file.to_owned()))
+        })
+        .collect();
+    let shown = text(options, "bdl", "");
+    let registered_hit = registered_bdls
+        .iter()
+        .find(|(label, file)| *label == shown || *file == shown);
+    let custom_file = if !shown.is_empty() && !matches!(shown, "un_rs" | "un" | "dn_rs" | "dn") {
+        Some(
+            registered_hit
+                .map(|(_, file)| file.clone())
+                .unwrap_or_else(|| shown.to_owned()),
+        )
+    } else {
+        None
+    };
+    let (beam_model, bdl_label, bdl_digest) = match custom_file {
+        None => {
+            let text_src = super::beam::bdl_text(bdl);
+            (
+                BeamModel::parse(text_src).expect("bundled BDL text parses"),
+                super::beam::bdl_name(bdl).to_owned(),
+                digest16(text_src.as_bytes()),
+            )
+        }
+        Some(file) => {
+            let text_src = std::fs::read_to_string(&file)
+                .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
+            let model = BeamModel::parse(&text_src)
+                .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
+            if model.rows.len() < 2 {
+                return Err(format!(
+                    "the beam model {shown:?} has fewer than 2 energy rows"
+                ));
+            }
+            let label = registered_hit
+                .filter(|(_, f)| *f == file)
+                .map(|(label, _)| label.clone())
+                .unwrap_or_else(|| file.clone());
+            (model, label, digest16(text_src.as_bytes()))
+        }
+    };
     // `scanners` is the caller's list of user-registered MCsquare scanner
     // folders: [{label, folder}]. A `scanner` value matching a label resolves
     // to that folder; a builtin id/label or a bare folder path work too.
@@ -206,6 +267,9 @@ pub fn patient_inputs(
         names,
         beam_filter,
         bdl,
+        beam_model,
+        bdl_label,
+        bdl_digest,
         histories,
         calibration,
         rbe_model,
@@ -240,7 +304,7 @@ pub fn patient_request(inputs: &PatientInputs) -> Result<PatientRequest, String>
         &inputs.deliveries,
         &inputs.groups,
         inputs.beam_filter,
-        inputs.bdl,
+        &inputs.beam_model,
     )?;
     let (material, density) = inputs.calibration.voxels(&inputs.study.ct.hu);
     // Image position is the center of the first voxel. The kernel bins with
@@ -398,8 +462,11 @@ pub fn provenance(
             "digest": inputs.calibration.digest(),
         },
         "beam_model": {
-            "name": super::beam::bdl_name(inputs.bdl),
-            "digest": digest16(super::beam::bdl_text(inputs.bdl).as_bytes()),
+            "name": inputs.bdl_label,
+            "digest": inputs.bdl_digest,
+            // Energies outside the measured table extrapolate with the edge
+            // slope — physical approximation, disclosed rather than hidden.
+            "extrapolated": extrapolated_energies(inputs),
         },
         "histories": result.histories,
         "seed": SEED,
@@ -415,7 +482,27 @@ pub fn provenance(
     })
 }
 
-fn digest16(bytes: &[u8]) -> String {
+/// Plan energies outside the beam model's measured table, for provenance.
+fn extrapolated_energies(inputs: &PatientInputs) -> Vec<f32> {
+    let (Some(first), Some(last)) = (
+        inputs.beam_model.rows.first(),
+        inputs.beam_model.rows.last(),
+    ) else {
+        return Vec::new();
+    };
+    let mut outside: Vec<f32> = inputs
+        .study
+        .beams
+        .iter()
+        .flat_map(|beam| beam.spots.iter().map(|spot| spot.energy))
+        .filter(|energy| *energy < first[0] || *energy > last[0])
+        .collect();
+    outside.sort_by(f32::total_cmp);
+    outside.dedup();
+    outside
+}
+
+pub(crate) fn digest16(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(bytes);
     hash.finalize()
@@ -452,6 +539,10 @@ pub struct StructureMetric {
     pub id: usize,
     pub name: String,
     pub mask: Vec<bool>,
+    /// Half-open voxel bounds of the mask's filled region — scans restrict
+    /// themselves to the box instead of walking the whole volume.
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
     pub dvh: Dvh,
     /// Parsed goal and its `(measured, passed)` outcome or the check error.
     pub goals: Vec<(Goal, Result<(f32, bool), String>)>,
@@ -500,19 +591,32 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
         .as_ref()
         .map(|result| result.let_d.as_slice())
         .filter(|letd| letd.len() == nvox);
+    // The histogram ceiling is structure-independent — one scan for the
+    // whole loop instead of one per structure.
+    let dose_peak = dose
+        .values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0f32, f32::max);
+    let dose_hi = if dose_peak > 0.0 {
+        (dose_peak * (1.0 + 1e-6)).min(f32::MAX)
+    } else {
+        1.0
+    };
     let mut structures = Vec::new();
     for (id, structure) in study.structures.iter().enumerate() {
         if !structure_on(options, id, &structure.name) {
             continue;
         }
-        let mut mask = vec![false; nvox];
-        for index in 0..nvox {
-            let x = index % nx;
-            let y = (index / nx) % ny;
-            let z = index / (nx * ny);
-            mask[index] = inside_structure(study, structure, x, y, z);
-        }
-        if !mask.iter().any(|keep| *keep) {
+        let scan_kit_dicom::Mask {
+            voxels: mask,
+            lo,
+            hi,
+        } = structure_mask(study, structure);
+        // An empty fill leaves hi at zero — the same skip the full scan
+        // used to answer, without scanning anything.
+        if hi[2] <= lo[2] {
             continue;
         }
         // The dose result lives on its own lattice — a short volume must not
@@ -520,7 +624,7 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
         if dose.values.len() != nvox {
             continue;
         }
-        let structure_dvh = Dvh::of(&dose.values, &mask, voxel_cc);
+        let structure_dvh = Dvh::of_in(&dose.values, &mask, voxel_cc, dose_hi, [nx, ny], lo, hi);
         // The DVH is per-fraction; the prescription is the whole course.
         // A % goal must compare against the same fraction basis.
         let rx_fx = study.prescription / study.fractions.max(1) as f32;
@@ -572,12 +676,18 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
                 let mut dep = 0.0f64;
                 let mut del = 0.0f64;
                 let mut deff = 0.0f64;
-                for index in 0..nvox {
-                    if mask[index] {
-                        let d = f64::from(phys[index]);
-                        dep += d;
-                        del += d * f64::from(letd[index]);
-                        deff += f64::from(dose.values[index]);
+                for z in lo[2]..hi[2] {
+                    for y in lo[1]..hi[1] {
+                        let base = z * nx * ny + y * nx;
+                        for x in lo[0]..hi[0] {
+                            let index = base + x;
+                            if mask[index] {
+                                let d = f64::from(phys[index]);
+                                dep += d;
+                                del += d * f64::from(letd[index]);
+                                deff += f64::from(dose.values[index]);
+                            }
+                        }
                     }
                 }
                 (dep > 0.0).then_some((del / dep, deff / dep))
@@ -591,6 +701,8 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
             id,
             name: structure.name.clone(),
             mask,
+            lo,
+            hi,
             dvh: structure_dvh,
             goals,
             let_stats,
@@ -735,6 +847,7 @@ pub(crate) fn scene(
         names,
         beam_filter,
         bdl,
+        bdl_label,
         histories,
         rbe_model,
         rbe_key,
@@ -818,15 +931,28 @@ pub(crate) fn scene(
         // study with 255+ structures shares mark 255 — still distinct from
         // background. Widening means a wire + GPU format change.
         let mark = u8::try_from(structure.id + 1).unwrap_or(u8::MAX);
-        for index in 0..nvox {
-            if structure.mask[index] && labels[index] == 0 {
-                labels[index] = mark;
+        for z in structure.lo[2]..structure.hi[2] {
+            for y in structure.lo[1]..structure.hi[1] {
+                let base = z * nx * ny + y * nx;
+                for x in structure.lo[0]..structure.hi[0] {
+                    let index = base + x;
+                    if structure.mask[index] && labels[index] == 0 {
+                        labels[index] = mark;
+                    }
+                }
             }
         }
         if dose.values.len() != structure.mask.len() {
             continue;
         }
-        let (edges, curve) = dvh(&dose.values, &structure.mask, 16);
+        let (edges, curve) = dvh_in(
+            &dose.values,
+            &structure.mask,
+            16,
+            [nx, ny],
+            structure.lo,
+            structure.hi,
+        );
         let xs = edges.iter().take(curve.len()).copied().collect();
         dvh_lines.push(scan_kit_core::Series::Polyline {
             xs,
@@ -968,6 +1094,13 @@ pub(crate) fn scene(
                 "un" => "UN",
                 "dn" => "DN",
                 "dn_rs" => "DN + shifter",
+                // A registered or bare-path model shows its resolved label;
+                // the dropdown only carries the bundled four.
+                _ if !text(options, "bdl", "").is_empty()
+                    && !matches!(text(options, "bdl", ""), "un_rs") =>
+                {
+                    bdl_label.as_str()
+                }
                 _ => "UN + shifter",
             },
         )
@@ -1086,6 +1219,91 @@ pub struct Delivery {
 
 const ENERGY_TOL: f32 = 0.5;
 
+/// Association gate: a delivered spot counts as explained only when the
+/// nearest planned spot in its energy layer sits within this distance.
+/// Commanded positions reproduce the plan exactly and delivery accuracy is
+/// sub-millimetre, while another patient's spot pattern lands tens of
+/// millimetres away — the discrimination margin is wide either side of 2 mm.
+const POSITION_TOL: f32 = 2.0;
+
+/// How one session's delivered spots score against one plan beam.
+pub struct AssociationScore {
+    pub beam: usize,
+    /// Usable delivered spots (finite position and positive MU).
+    pub spots: usize,
+    /// Spots a layer's energy reaches whose position lands within
+    /// `POSITION_TOL` of a planned spot.
+    pub explained: usize,
+    /// RMS nearest-position distance over the explained spots.
+    pub position_rms: f32,
+}
+
+/// Score a session's spot columns against every beam of the study — the
+/// association guess. Energy snapping matches `match_delivery`, but a spot
+/// only explains when its position also lands near a planned spot: a correct
+/// session reproduces the plan's pattern almost exactly, and another
+/// patient's plan effectively never does.
+pub fn score_session(
+    beams: &[scan_kit_dicom::Beam],
+    energy: &[f32],
+    x: &[f32],
+    y: &[f32],
+    mu: &[f32],
+) -> Vec<AssociationScore> {
+    beams
+        .iter()
+        .enumerate()
+        .map(|(beam_index, beam)| {
+            let layers = energy_layers(beam);
+            let mut spots = 0usize;
+            let mut explained = 0usize;
+            let mut misses = Vec::new();
+            for index in 0..energy.len() {
+                let (mx, my, mm) = (
+                    x.get(index).copied().unwrap_or(f32::NAN),
+                    y.get(index).copied().unwrap_or(f32::NAN),
+                    mu.get(index).copied().unwrap_or(f32::NAN),
+                );
+                if !(mx.is_finite() && my.is_finite() && mm.is_finite() && mm > 0.0) {
+                    continue;
+                }
+                spots += 1;
+                let Some((layer, _)) = layers
+                    .iter()
+                    .enumerate()
+                    .map(|(layer, (e, _))| (layer, (energy[index] - e).abs()))
+                    .filter(|(_, gap)| *gap <= ENERGY_TOL)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    continue;
+                };
+                let nearest = layers[layer]
+                    .1
+                    .iter()
+                    .map(|&spot| {
+                        let planned = &beam.spots[spot];
+                        (planned.x - mx).hypot(planned.y - my)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if nearest <= POSITION_TOL {
+                    explained += 1;
+                    misses.push(nearest);
+                }
+            }
+            AssociationScore {
+                beam: beam_index,
+                spots,
+                explained,
+                position_rms: if misses.is_empty() {
+                    f32::NAN
+                } else {
+                    (misses.iter().map(|d| d * d).sum::<f32>() / misses.len() as f32).sqrt()
+                },
+            }
+        })
+        .collect()
+}
+
 /// Plan spots at one nominal energy, in plan order. Control points that share
 /// an energy (split or repainted layers) join one group; the measured spot
 /// then finds its nearest planned spot inside it.
@@ -1103,6 +1321,145 @@ fn energy_layers(beam: &scan_kit_dicom::Beam) -> Vec<(f32, Vec<usize>)> {
     layers
 }
 
+/// One session's spot columns in the shape matching and association both
+/// consume — energy, isocenter-plane positions, delivered MU, and whether
+/// chamber positions actually measured anything.
+struct SpotColumns {
+    energy: Vec<f32>,
+    x: Vec<f32>,
+    y: Vec<f32>,
+    mu: Vec<f32>,
+    has_ic: bool,
+}
+
+fn spot_columns(root: &Path, session: &str) -> Option<SpotColumns> {
+    let table = spot_table(root, session);
+    let energy = table.get("energy").cloned().unwrap_or_default();
+    if energy.is_empty() {
+        return None;
+    }
+    // Measured positions on the IC2 -> IC1 ray at the isocenter plane.
+    // iso_positions falls back to the commanded plan positions when
+    // the chamber columns are absent - fine for transport, but the
+    // position-accuracy metric must not report a fabricated 0 mm.
+    let has_ic = ["ic1_x", "ic1_y", "ic2_x", "ic2_y"].iter().all(|key| {
+        table
+            .get(*key)
+            .is_some_and(|col| col.iter().any(|v| v.is_finite()))
+    });
+    let (x, y) = super::volumetric::iso_positions(&table);
+    // Prefer the chamber with more finite readings — a single live
+    // ic1 value must not suppress a complete ic2 column.
+    let ic1 = table.get("ic1_dose").cloned().unwrap_or_default();
+    let ic2 = table.get("ic2_dose").cloned().unwrap_or_default();
+    // Count usable readings like pick_beam does — a column of
+    // finite-but-nonpositive sentinels must not outrank a shorter
+    // all-positive column.
+    let n1 = ic1.iter().filter(|v| v.is_finite() && **v > 0.0).count();
+    let n2 = ic2.iter().filter(|v| v.is_finite() && **v > 0.0).count();
+    let mu = if n2 > n1 { ic2 } else { ic1 };
+    Some(SpotColumns {
+        energy,
+        x,
+        y,
+        mu,
+        has_ic,
+    })
+}
+
+/// One scored session: the beam its spots best explain, and how many.
+pub struct AssociationRow {
+    pub session_id: String,
+    /// Best-matching beam index into `study.beams`.
+    pub beam: usize,
+    pub explained: usize,
+    pub spots: usize,
+    pub position_rms: f32,
+}
+
+/// Score library sessions against the study's beams — the association
+/// guess. Reads sessions in parallel; the parse dominates and scales with
+/// core count. Rows come back best-first by explained count, so a correct
+/// delivery (nearly every spot explained) outranks a coincidental overlap
+/// of a few spots, and machine QA sessions sink to the bottom.
+pub fn associate(root: &Path, study: &PatientStudy, sessions: &[String]) -> Vec<AssociationRow> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(sessions.len());
+    let mut rows: Vec<AssociationRow> = if threads <= 1 {
+        sessions
+            .iter()
+            .map(|session| score_one_session(root, study, session))
+            .collect()
+    } else {
+        let chunk = sessions.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = sessions
+                .chunks(chunk)
+                .map(|group| {
+                    scope.spawn(move || {
+                        group
+                            .iter()
+                            .map(|session| score_one_session(root, study, session))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        })
+    };
+    rows.sort_by(|a, b| {
+        b.explained
+            .cmp(&a.explained)
+            .then_with(|| {
+                let fa = a.explained as f32 / a.spots.max(1) as f32;
+                let fb = b.explained as f32 / b.spots.max(1) as f32;
+                fb.total_cmp(&fa)
+            })
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    rows
+}
+
+fn score_one_session(root: &Path, study: &PatientStudy, session: &str) -> AssociationRow {
+    let empty = || AssociationRow {
+        session_id: session.to_owned(),
+        beam: 0,
+        explained: 0,
+        spots: 0,
+        position_rms: f32::NAN,
+    };
+    let Some(columns) = spot_columns(root, session) else {
+        return empty();
+    };
+    let scores = score_session(
+        &study.beams,
+        &columns.energy,
+        &columns.x,
+        &columns.y,
+        &columns.mu,
+    );
+    let Some(best) = scores.iter().max_by(|a, b| {
+        a.explained
+            .cmp(&b.explained)
+            .then_with(|| a.spots.cmp(&b.spots))
+    }) else {
+        return empty();
+    };
+    AssociationRow {
+        session_id: session.to_owned(),
+        beam: best.beam,
+        explained: best.explained,
+        spots: best.spots,
+        position_rms: best.position_rms,
+    }
+}
+
 fn deliveries(
     root: &Path,
     sessions: &[String],
@@ -1114,31 +1471,14 @@ fn deliveries(
     let mut dropped = Vec::new();
     for session in sessions {
         let delivery = (|| {
-            let table = spot_table(root, session);
-            let energy = table.get("energy").cloned().unwrap_or_default();
-            if energy.is_empty() {
-                return None;
-            }
-            // Measured positions on the IC2 -> IC1 ray at the isocenter plane.
-            // iso_positions falls back to the commanded plan positions when
-            // the chamber columns are absent - fine for transport, but the
-            // position-accuracy metric must not report a fabricated 0 mm.
-            let has_ic = ["ic1_x", "ic1_y", "ic2_x", "ic2_y"].iter().all(|key| {
-                table
-                    .get(*key)
-                    .is_some_and(|col| col.iter().any(|v| v.is_finite()))
-            });
-            let (x, y) = super::volumetric::iso_positions(&table);
-            // Prefer the chamber with more finite readings — a single live
-            // ic1 value must not suppress a complete ic2 column.
-            let ic1 = table.get("ic1_dose").cloned().unwrap_or_default();
-            let ic2 = table.get("ic2_dose").cloned().unwrap_or_default();
-            // Count usable readings like pick_beam does — a column of
-            // finite-but-nonpositive sentinels must not outrank a shorter
-            // all-positive column.
-            let n1 = ic1.iter().filter(|v| v.is_finite() && **v > 0.0).count();
-            let n2 = ic2.iter().filter(|v| v.is_finite() && **v > 0.0).count();
-            let mu = if n2 > n1 { ic2 } else { ic1 };
+            let columns = spot_columns(root, session)?;
+            let SpotColumns {
+                energy,
+                x,
+                y,
+                mu,
+                has_ic,
+            } = columns;
             let beam = pick_beam(&study.beams, &energy, &mu)?;
             let mut matched = match_delivery(beam, &study.beams[beam], &energy, &x, &y, &mu);
             if !has_ic {
@@ -1297,7 +1637,7 @@ fn records(
     deliveries: &[Delivery],
     groups: &[Vec<usize>],
     beam_filter: Option<usize>,
-    bdl: &str,
+    model: &BeamModel,
 ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
     let mut spots = Vec::new();
     let mut protons = Vec::new();
@@ -1305,7 +1645,13 @@ fn records(
     for (index, beam) in study.beams.iter().enumerate() {
         // Spots index this array by study position — a skipped record would
         // shift every later beam's rotation lookup.
-        let record = beam_record_bdl(beam.gantry, beam.couch, &beam.position, beam.isocenter, bdl)?;
+        let record = beam_record_model(
+            model,
+            beam.gantry,
+            beam.couch,
+            &beam.position,
+            beam.isocenter,
+        )?;
         beams.extend_from_slice(&record);
         if fraction == "Plan" {
             if beam_filter.is_some_and(|chosen| chosen != index) {
@@ -1322,7 +1668,7 @@ fn records(
                     index,
                     spot.wet_mm,
                     spot.shifter_distance_mm,
-                    bdl,
+                    model,
                 )?;
             }
         }
@@ -1350,7 +1696,7 @@ fn records(
                     delivery.matched.beam,
                     spot.wet,
                     spot.distance,
-                    bdl,
+                    model,
                 )?;
             }
         }
@@ -1368,11 +1714,11 @@ fn push_spot(
     beam: usize,
     wet: f32,
     distance: f32,
-    bdl: &str,
+    model: &BeamModel,
 ) -> Result<(), String> {
-    let record = spot_record_bdl(energy, x, y, beam as f32, wet, distance, bdl)?;
+    let record = spot_record_model(model, energy, x, y, beam as f32, wet, distance)?;
     spots.extend_from_slice(&record);
-    protons.push(mu * protons_per_mu_bdl(energy, bdl)?);
+    protons.push(mu * protons_per_mu_model(model, energy)?);
     Ok(())
 }
 
@@ -1520,6 +1866,42 @@ const DVH_BINS: usize = 4096;
 
 /// Cumulative dose-volume histogram for one structure: `counts[i]` voxels sit
 /// in `edges[i]..edges[i+1]` Gy, `voxel_cc` is one voxel's volume.
+/// `scan_kit_core::dvh` restricted to the mask's filled box — same selection
+/// and cumulative rules, without walking the whole volume per structure.
+fn dvh_in(
+    dose: &[f32],
+    mask: &[bool],
+    bins: usize,
+    shape: [usize; 2],
+    lo: [usize; 3],
+    hi: [usize; 3],
+) -> (Vec<f32>, Vec<f32>) {
+    let [nx, ny] = shape;
+    let mut selected = Vec::new();
+    for z in lo[2]..hi[2] {
+        for y in lo[1]..hi[1] {
+            let base = z * nx * ny + y * nx;
+            for x in lo[0]..hi[0] {
+                let index = base + x;
+                if let (Some(&value), Some(&keep)) = (dose.get(index), mask.get(index)) {
+                    if keep && value.is_finite() && value >= 0.0 {
+                        selected.push(value);
+                    }
+                }
+            }
+        }
+    }
+    let (edges, counts) = scan_kit_core::histogram(&selected, bins);
+    let total = counts.iter().sum::<f32>();
+    let mut cumulative = Vec::with_capacity(counts.len());
+    let mut above = total;
+    for count in &counts {
+        cumulative.push(if total == 0.0 { 0.0 } else { above / total });
+        above -= count;
+    }
+    (edges, cumulative)
+}
+
 pub struct Dvh {
     pub edges: Vec<f32>,
     counts: Vec<f64>,
@@ -1530,6 +1912,8 @@ pub struct Dvh {
 
 impl Dvh {
     /// Histogram of `dose` inside `mask`, bins up to the whole-volume peak.
+    /// Test-facing convenience — production scans the mask's fill box.
+    #[cfg(test)]
     pub(crate) fn of(dose: &[f32], mask: &[bool], voxel_cc: f32) -> Dvh {
         // The binning loop skips non-finite voxels — the ceiling must too,
         // or an inf voxel produces NaN edges and identical curves report
@@ -1546,24 +1930,53 @@ impl Dvh {
         } else {
             1.0
         };
+        // A whole-volume scan is the one-row box covering every voxel the
+        // zip visited — shorter operands stop the count either way.
+        let n = dose.len().min(mask.len());
+        Self::of_in(dose, mask, voxel_cc, hi, [n, 1], [0, 0, 0], [n, 1, 1])
+    }
+
+    /// `of` restricted to the half-open voxel box — the structure's fill
+    /// bounds instead of the whole volume. `shape` carries the row width and
+    /// height so the box maps onto flat indices; `hi` is the precomputed
+    /// whole-volume ceiling.
+    pub(crate) fn of_in(
+        dose: &[f32],
+        mask: &[bool],
+        voxel_cc: f32,
+        hi: f32,
+        shape: [usize; 2],
+        lo: [usize; 3],
+        hi_vox: [usize; 3],
+    ) -> Dvh {
+        let [nx, ny] = shape;
         let edges: Vec<f32> = (0..=DVH_BINS)
             .map(|i| hi * i as f32 / DVH_BINS as f32)
             .collect();
         let mut counts = vec![0.0f64; DVH_BINS];
         let mut dmax = 0.0f32;
         let mut dmin = f32::NAN;
-        for (value, keep) in dose.iter().zip(mask) {
-            if !keep || !value.is_finite() || *value < 0.0 {
-                continue;
+        for z in lo[2]..hi_vox[2] {
+            for y in lo[1]..hi_vox[1] {
+                let base = z * nx * ny + y * nx;
+                for x in lo[0]..hi_vox[0] {
+                    let index = base + x;
+                    let (Some(&value), Some(&keep)) = (dose.get(index), mask.get(index)) else {
+                        continue;
+                    };
+                    if !keep || !value.is_finite() || value < 0.0 {
+                        continue;
+                    }
+                    let bin = ((value / hi * DVH_BINS as f32) as usize).min(DVH_BINS - 1);
+                    counts[bin] += 1.0;
+                    dmax = dmax.max(value);
+                    dmin = if dmin.is_nan() {
+                        value
+                    } else {
+                        dmin.min(value)
+                    };
+                }
             }
-            let bin = ((*value / hi * DVH_BINS as f32) as usize).min(DVH_BINS - 1);
-            counts[bin] += 1.0;
-            dmax = dmax.max(*value);
-            dmin = if dmin.is_nan() {
-                *value
-            } else {
-                dmin.min(*value)
-            };
         }
         Dvh {
             edges,
@@ -1867,6 +2280,276 @@ mod tests {
     use scan_kit_core::RbeModel;
 
     use super::{apply_rbe, dose_corner, group_fractions, tps_per_fraction, Dvh, Goal};
+
+    fn association_beam() -> scan_kit_dicom::Beam {
+        // Two energy layers with a spread-out spot pattern — coordinates
+        // non-symmetric so a shifted or random pattern cannot accidentally
+        // overlap it.
+        let mut spots = Vec::new();
+        for layer in 0..2 {
+            let energy = 120.0 + layer as f32 * 20.0;
+            for i in 0..12 {
+                spots.push(scan_kit_dicom::Spot {
+                    energy,
+                    x: -28.0 + i as f32 * 4.7 + layer as f32 * 1.3,
+                    y: -15.0 + (i % 5) as f32 * 7.1 - layer as f32 * 2.2,
+                    mu: 0.02 + i as f32 * 0.001,
+                    shifter: String::new(),
+                    wet_mm: 0.0,
+                    shifter_distance_mm: 0.0,
+                    spot_size_mm: 0.0,
+                });
+            }
+        }
+        scan_kit_dicom::Beam {
+            number: 1,
+            name: "beam".into(),
+            gantry: 90.0,
+            couch: 0.0,
+            isocenter: [0.0; 3],
+            position: "HFS".into(),
+            meterset: 1.0,
+            spots,
+        }
+    }
+
+    fn association_columns(
+        beam: &scan_kit_dicom::Beam,
+        jitter: f32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut energy = Vec::new();
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut mu = Vec::new();
+        for (i, spot) in beam.spots.iter().enumerate() {
+            energy.push(spot.energy);
+            // Deterministic sub-tolerance jitter, alternating direction.
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            x.push(spot.x + sign * jitter);
+            y.push(spot.y - sign * jitter * 0.5);
+            mu.push(spot.mu);
+        }
+        (energy, x, y, mu)
+    }
+
+    #[test]
+    fn a_matching_session_explains_every_spot() {
+        let beam = association_beam();
+        let (energy, x, y, mu) = association_columns(&beam, 0.3);
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].spots, 24);
+        assert_eq!(scores[0].explained, 24);
+        assert!(scores[0].position_rms < 1.0);
+    }
+
+    #[test]
+    fn another_patients_positions_explain_nothing() {
+        let beam = association_beam();
+        let (energy, _, _, mu) = association_columns(&beam, 0.0);
+        // Same energies and metersets — only the position pattern differs,
+        // shifted far past the gate like a different patient's plan would.
+        let x: Vec<f32> = energy
+            .iter()
+            .enumerate()
+            .map(|(i, _)| 40.0 + i as f32 * 3.0)
+            .collect();
+        let y: Vec<f32> = energy.iter().map(|_| 55.0).collect();
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].spots, 24);
+        assert_eq!(scores[0].explained, 0);
+    }
+
+    #[test]
+    fn wrong_energies_explain_nothing_even_at_plan_positions() {
+        let beam = association_beam();
+        let (mut energy, x, y, mu) = association_columns(&beam, 0.0);
+        for value in &mut energy {
+            *value += 5.0;
+        }
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].explained, 0);
+    }
+
+    #[test]
+    fn sentinel_spots_are_not_counted() {
+        let beam = association_beam();
+        let (energy, mut x, y, mut mu) = association_columns(&beam, 0.0);
+        x[0] = f32::NAN;
+        mu[1] = -1.0;
+        let scores = super::score_session(&[beam], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].spots, 22);
+        assert_eq!(scores[0].explained, 22);
+    }
+
+    #[test]
+    fn the_scoring_picks_the_right_beam() {
+        let beam = association_beam();
+        // A second beam whose pattern lives nowhere near the first's.
+        let mut other = association_beam();
+        for spot in &mut other.spots {
+            spot.x += 60.0;
+        }
+        let (energy, x, y, mu) = association_columns(&beam, 0.2);
+        let scores = super::score_session(&[beam, other], &energy, &x, &y, &mu);
+        assert_eq!(scores[0].explained, 24);
+        assert_eq!(scores[1].explained, 0);
+    }
+
+    fn association_study(beam: scan_kit_dicom::Beam) -> scan_kit_dicom::PatientStudy {
+        scan_kit_dicom::PatientStudy {
+            frame: String::new(),
+            ct: scan_kit_dicom::CtVolume {
+                frame: String::new(),
+                origin: [0.0; 3],
+                spacing: [1.0; 3],
+                shape: [2, 2, 2],
+                hu: vec![0.0; 8],
+                position: "HFS".into(),
+                dose_type: String::new(),
+                summation: String::new(),
+                patient_id: String::new(),
+                patient_name: String::new(),
+                study_uid: String::new(),
+                series_uid: String::new(),
+                sop_uids: Vec::new(),
+            },
+            beams: vec![beam],
+            fractions: 1,
+            structures: Vec::new(),
+            tps: None,
+            prescription: f32::NAN,
+            plan_uid: String::new(),
+            plan_label: String::new(),
+            structures_uid: String::new(),
+        }
+    }
+
+    fn write_association_session(root: &std::path::Path, id: &str, rows: &[(f32, f32, f32)]) {
+        let session = root.join(id);
+        std::fs::create_dir_all(&session).unwrap();
+        let mut map = String::from("energy,charge_req,x_position,y_position\n");
+        let mut spots = String::from("ic1_total_dose_spot\n");
+        for (energy, x, y) in rows {
+            map.push_str(&format!("{energy},0.02,{x},{y}\n"));
+            spots.push_str("0.02\n");
+        }
+        std::fs::write(session.join("input_map.csv"), map).unwrap();
+        std::fs::write(session.join("spot_data.csv"), spots).unwrap();
+    }
+
+    #[test]
+    fn associate_ranks_the_matching_session_first() {
+        let beam = association_beam();
+        let study = association_study(beam.clone());
+        let root = std::env::temp_dir().join(format!("scan-kit-assoc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The matching session reproduces the plan pattern with sub
+        // millimetre delivery jitter.
+        let matching: Vec<(f32, f32, f32)> = beam
+            .spots
+            .iter()
+            .enumerate()
+            .map(|(i, spot)| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                (spot.energy, spot.x + sign * 0.3, spot.y - sign * 0.2)
+            })
+            .collect();
+        write_association_session(&root, "matching", &matching);
+        // Another patient's pattern shares the energy ladder but none of
+        // the positions.
+        let foreign: Vec<(f32, f32, f32)> = beam
+            .spots
+            .iter()
+            .enumerate()
+            .map(|(i, spot)| (spot.energy, 40.0 + i as f32 * 3.0, 55.0))
+            .collect();
+        write_association_session(&root, "foreign", &foreign);
+        // A session with no readable columns still reports a row.
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+
+        let sessions = vec![
+            "foreign".to_owned(),
+            "matching".to_owned(),
+            "empty".to_owned(),
+        ];
+        let rows = super::associate(&root, &study, &sessions);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].session_id, "matching");
+        assert_eq!(rows[0].beam, 0);
+        assert_eq!(rows[0].explained, 24);
+        assert_eq!(rows[0].spots, 24);
+        assert!(rows[0].position_rms < 1.0);
+        // The zero-score tail order is a tiebreak detail — what matters is
+        // that neither explains anything and the unreadable session still
+        // reports a row.
+        let tail: Vec<&str> = rows[1..]
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect();
+        assert!(tail.contains(&"foreign"), "{tail:?}");
+        assert!(tail.contains(&"empty"), "{tail:?}");
+        for row in &rows[1..] {
+            assert_eq!(row.explained, 0);
+        }
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.session_id == "empty")
+                .map(|row| row.spots),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_leo_metrics_breakdown() {
+        use std::time::Instant;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
+        let study_path = base.join("LEO-32");
+        if !study_path.is_dir() {
+            return;
+        }
+        let options = serde_json::json!({ "study": study_path.to_string_lossy() });
+        let inputs = super::patient_inputs(&study_path, &[], &options).expect("inputs");
+        let study = &inputs.study;
+        let nvox: usize = study.ct.shape.iter().product();
+        let dose = vec![1.0f32; nvox];
+        eprintln!(
+            "structures={} nvox={} contour_pts={}",
+            study.structures.len(),
+            nvox,
+            study
+                .structures
+                .iter()
+                .map(|st| st.contour.iter().map(Vec::len).sum::<usize>())
+                .sum::<usize>()
+        );
+        let t_raster = Instant::now();
+        let mut masks = Vec::new();
+        for structure in &study.structures {
+            masks.push(scan_kit_dicom::structure_mask(study, structure).voxels);
+        }
+        eprintln!("rasterize all: {:?}", t_raster.elapsed());
+        let t_dvh = Instant::now();
+        let mut total = 0.0f64;
+        for mask in &masks {
+            let dvh = Dvh::of(&dose, mask, 1.0);
+            total += f64::from(dvh.volume_cc());
+        }
+        eprintln!(
+            "dvh all (legacy full-scan): {:?} (total {total})",
+            t_dvh.elapsed()
+        );
+        let run = super::transport(&inputs, None).expect("transport");
+        let t_metrics = Instant::now();
+        let metrics = super::metrics(&inputs, &run, &serde_json::json!({}));
+        eprintln!(
+            "production metrics: {:?} structures={}",
+            t_metrics.elapsed(),
+            metrics.structures.len()
+        );
+    }
 
     #[test]
     fn a_ct_voxel_center_is_the_dose_voxel_center() {

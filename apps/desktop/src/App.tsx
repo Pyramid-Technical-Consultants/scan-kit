@@ -334,6 +334,18 @@ export default function App() {
   // Sessions can live in any indexed location — anchor analysis to the
   // first selected row's own library, not locations[0].
   const folder = rows.find((row) => row.session_id === selectedIds[0])?.library ?? locations[0] ?? null;
+  // Sessions the association scan may propose — the library the analysis
+  // actually reads, memoized so the effect downstream does not re-run per
+  // render.
+  const libraryCandidates = useMemo(
+    () =>
+      folder == null
+        ? []
+        : rows
+            .filter((row) => (row.library ?? locations[0]) === folder)
+            .map((row) => row.session_id),
+    [rows, folder, locations],
+  );
   const canAnalyze = folder != null && selectedIds.length >= 1 && selectedIds.length <= MAX_SELECTED;
   const noRows = catalog === "Sessions" ? rows.length === 0 : exams.length === 0;
   const catalogWaiting = noRows && (!locationsKnown || libraryLoading);
@@ -360,7 +372,7 @@ export default function App() {
   // a re-sort permutes order without touching rows, so key on displayIds.
   // A rows array rebuilt in place (checkbox toggle, note commit) keeps the
   // sequence and must not wipe the highlight.
-  const rowKey = displayIds.join("\0");
+  const rowKey = useMemo(() => displayIds.join("\0"), [displayIds]);
   const [prevKey, setPrevKey] = useState(rowKey);
   if (prevKey !== rowKey) {
     setPrevKey(rowKey);
@@ -608,6 +620,15 @@ export default function App() {
         if (roots.length === 0) {
           return;
         }
+        // Show the cached catalog right away so massive or slow locations do
+        // not leave the session list blank while indexing refreshes.
+        const initialEpoch = catalogEpoch.current;
+        await pullCatalog(initialEpoch).catch((error: unknown) => {
+          logError(error);
+        });
+        if (!active || catalogEpoch.current !== initialEpoch) {
+          return;
+        }
         await indexMany(roots);
       })
       .catch((error: unknown) => {
@@ -621,7 +642,7 @@ export default function App() {
       libraryToken.current = {};
       cancelAnimationFrame(frame);
     };
-  }, [indexMany]);
+  }, [indexMany, pullCatalog]);
 
   useEffect(() => {
     const node = host.current;
@@ -1297,6 +1318,8 @@ export default function App() {
                 id,
                 note: rows.find((row) => row.session_id === id)?.note ?? "",
               }))}
+              libraryCandidates={libraryCandidates}
+              onAddSession={(id) => onRowCheck(id, true)}
               onBack={() => setAnalysis(null)}
               onOpenView={setAnalysis}
             />

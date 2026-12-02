@@ -33,19 +33,19 @@ opt-level = 3
 debug = false
 
 [profile.dev.package.scan-kit-core]
-opt-level = 3
+opt-level = 1
 
 [profile.dev.package.scan-kit-io]
-opt-level = 3
+opt-level = 1
 
 [profile.dev.package.scan-kit-compute]
-opt-level = 3
+opt-level = 2
 
 [profile.dev.package.scan-kit-plot]
-opt-level = 3
+opt-level = 2
 
 [profile.dev.package.scan-kit-dicom]
-opt-level = 3
+opt-level = 1
 
 [workspace.package]
 version = "2.1.0-dev"

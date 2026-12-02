@@ -98,100 +98,102 @@ pub fn map_geom_from_spots(entry: &Discovered) -> (Option<f64>, Option<i32>, boo
     (extent, layers, reads_failed)
 }
 
-fn geom_from_csv(bytes: &[u8]) -> (Option<f64>, Option<i32>) {
-    let Ok(headers) = header_of(bytes) else {
+pub(crate) fn geom_from_csv(bytes: &[u8]) -> (Option<f64>, Option<i32>) {
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(strip_csv_banner(bytes));
+    let Ok(raw_headers) = reader.headers() else {
         return (None, None);
     };
-    let energy =
-        resolve_concept_column(&headers, "energy").map(|name| header_index(&headers, name));
-    let x = resolve_concept_column(&headers, "x_position").map(|name| header_index(&headers, name));
-    let y = resolve_concept_column(&headers, "y_position").map(|name| header_index(&headers, name));
-    let layer_id =
-        resolve_concept_column(&headers, "layer_id").map(|name| header_index(&headers, name));
-    let mut indexes = Vec::new();
-    if let Some(Some(index)) = energy {
-        indexes.push(index);
-    }
-    if let Some(Some(index)) = x {
-        indexes.push(index);
-    }
-    if let Some(Some(index)) = y {
-        indexes.push(index);
-    }
-    if let Some(Some(index)) = layer_id {
-        indexes.push(index);
-    }
-    if indexes.is_empty() {
+    let headers: Vec<String> = raw_headers.iter().map(clean_header).collect();
+    let energy_idx =
+        resolve_concept_column(&headers, "energy").and_then(|name| header_index(&headers, name));
+    let x_idx = resolve_concept_column(&headers, "x_position")
+        .and_then(|name| header_index(&headers, name));
+    let y_idx = resolve_concept_column(&headers, "y_position")
+        .and_then(|name| header_index(&headers, name));
+    let layer_idx =
+        resolve_concept_column(&headers, "layer_id").and_then(|name| header_index(&headers, name));
+    let col_count = usize::from(energy_idx.is_some())
+        + usize::from(x_idx.is_some())
+        + usize::from(y_idx.is_some())
+        + usize::from(layer_idx.is_some());
+    if col_count == 0 {
         return (None, None);
     }
-    let Ok(indexed) = read_indexed(bytes, &indexes) else {
-        return (None, None);
-    };
-    let columns = indexed.columns;
-    let mut slot = 0;
-    let mut energies = None;
-    if energy.and_then(|index| index).is_some() {
-        energies = columns.get(slot).cloned();
-        slot += 1;
+    const MAX_CELLS: usize = 1 << 27;
+    let mut cells = 0usize;
+    let mut seen_layers = HashSet::new();
+    let mut seen_energies = HashSet::new();
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    let mut record = csv::StringRecord::new();
+    loop {
+        match reader.read_record(&mut record) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return (None, None),
+        }
+        cells += col_count;
+        if cells > MAX_CELLS {
+            return (None, None);
+        }
+        if let Some(idx) = layer_idx {
+            if let Some(value) = record.get(idx).and_then(parse_cell) {
+                if value.is_finite() {
+                    let canonical = if value == 0.0 { 0.0 } else { value };
+                    seen_layers.insert(canonical.to_bits());
+                }
+            }
+        }
+        if let Some(idx) = energy_idx {
+            if let Some(value) = record.get(idx).and_then(parse_cell) {
+                if value.is_finite() {
+                    let canonical = if value == 0.0 { 0.0 } else { value };
+                    seen_energies.insert(canonical.to_bits());
+                }
+            }
+        }
+        if let Some(idx) = x_idx {
+            if let Some(value) = record.get(idx).and_then(parse_cell) {
+                if value.is_finite() {
+                    x_min = x_min.min(value);
+                    x_max = x_max.max(value);
+                }
+            }
+        }
+        if let Some(idx) = y_idx {
+            if let Some(value) = record.get(idx).and_then(parse_cell) {
+                if value.is_finite() {
+                    y_min = y_min.min(value);
+                    y_max = y_max.max(value);
+                }
+            }
+        }
     }
-    let x_values = if x.and_then(|index| index).is_some() {
-        let values = columns.get(slot).cloned();
-        slot += 1;
-        values
-    } else {
-        None
-    };
-    let y_values = if y.and_then(|index| index).is_some() {
-        let values = columns.get(slot).cloned();
-        slot += 1;
-        values
-    } else {
-        None
-    };
-    let layer_ids = if layer_id.and_then(|index| index).is_some() {
-        columns.get(slot).cloned()
-    } else {
-        None
-    };
-    let _ = slot;
     // layer_id is the identity the rest of the pipeline counts — a
     // same-energy multi-layer plan undercounts under an energy tally.
-    let distinct = |values: &[Option<f64>]| -> Option<i32> {
-        let mut seen = HashSet::new();
-        for value in values.iter().flatten() {
-            if value.is_finite() {
-                let canonical = if *value == 0.0 { 0.0 } else { *value };
-                seen.insert(canonical.to_bits());
-            }
-        }
-        if seen.is_empty() {
-            None
-        } else {
-            i32::try_from(seen.len()).ok()
-        }
+    let layers = if !seen_layers.is_empty() {
+        i32::try_from(seen_layers.len()).ok()
+    } else if !seen_energies.is_empty() {
+        i32::try_from(seen_energies.len()).ok()
+    } else {
+        None
     };
-    let layers = layer_ids
-        .as_deref()
-        .and_then(distinct)
-        .or_else(|| energies.as_deref().and_then(distinct));
-    let mut spans = Vec::new();
-    for values in [x_values, y_values].into_iter().flatten() {
-        let finite: Vec<f64> = values
-            .into_iter()
-            .flatten()
-            .filter(|value| value.is_finite())
-            .collect();
-        if let (Some(min), Some(max)) = (
-            finite.iter().copied().reduce(f64::min),
-            finite.iter().copied().reduce(f64::max),
-        ) {
+    let mut extent: Option<f64> = None;
+    for (min, max) in [(x_min, x_max), (y_min, y_max)] {
+        if min <= max {
             let span = max - min;
             if span.is_finite() {
-                spans.push(span);
+                extent = Some(match extent {
+                    Some(prev) => prev.max(span),
+                    None => span,
+                });
             }
         }
     }
-    let extent = spans.into_iter().reduce(f64::max);
     (extent, layers)
 }
 

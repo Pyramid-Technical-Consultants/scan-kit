@@ -502,9 +502,15 @@ pub fn gantry_to_patient(
         "HFP" => [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
         "FFS" => [-1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0],
         "FFP" => [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0],
+        // Seated upright: the supine posture pitched up about the patient's
+        // left-right axis until superior points vertically up. At zero couch
+        // angle the posterior faces the gantry — the same zero reference the
+        // supine support rotation uses, so chair angles read like couch
+        // angles. The composition works out to the identity rotation.
+        "SITTING" => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
         other => {
             return Err(format!(
-                "patient position {other} is not HFS, HFP, FFS, or FFP"
+                "patient position {other} is not HFS, HFP, FFS, FFP, or SITTING"
             ))
         }
     };
@@ -772,12 +778,12 @@ fn image_slices(elems: &[Elem], scale: f32) -> Result<Vec<Slice>, String> {
     // not a silent 1.0.
     let slope = match float_tag(elems, tag(0x0028, 0x1053)) {
         Some(value) => value,
-        None if elem(elems, tag(0x0028, 0x1053)).is_none() => 1.0,
+        None if valued(elems, tag(0x0028, 0x1053)).is_none() => 1.0,
         None => return Err("corrupt rescale slope".into()),
     };
     let intercept = match float_tag(elems, tag(0x0028, 0x1052)) {
         Some(value) => value,
-        None if elem(elems, tag(0x0028, 0x1052)).is_none() => 0.0,
+        None if valued(elems, tag(0x0028, 0x1052)).is_none() => 0.0,
         None => return Err("corrupt rescale intercept".into()),
     };
     let pixels = elem(elems, tag(0x7FE0, 0x0010)).ok_or("missing pixels")?;
@@ -921,7 +927,7 @@ fn image_slices(elems: &[Elem], scale: f32) -> Result<Vec<Slice>, String> {
     // Same absent-vs-corrupt split for Slice Thickness.
     let thickness = match float_tag(elems, tag(0x0018, 0x0050)) {
         Some(value) if value.is_finite() && value > 0.0 => value,
-        None if elem(elems, tag(0x0018, 0x0050)).is_none() => 1.0,
+        None if valued(elems, tag(0x0018, 0x0050)).is_none() => 1.0,
         _ => return Err("corrupt slice thickness".into()),
     };
     // Grid Frame Offsets have two legal encodings: relative to the image
@@ -1138,7 +1144,17 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
         };
         // A beam position that disagrees with the CT's mirrors the support
         // matrix against the volume — fail like the frame-of-reference rule.
-        if !ct_position.is_empty() && !position.eq_ignore_ascii_case(ct_position) {
+        // Exception: upright CT scanners write the conventional HFS label
+        // even though the patient was scanned seated — the voxel grid's
+        // orientation cosines describe the anatomy in the patient frame
+        // either way, and the beam's SITTING position is the treatment
+        // truth. Every other mismatch still fails.
+        let upright_pairing =
+            position.eq_ignore_ascii_case("SITTING") && ct_position.eq_ignore_ascii_case("HFS");
+        if !ct_position.is_empty()
+            && !position.eq_ignore_ascii_case(ct_position)
+            && !upright_pairing
+        {
             return Err(format!(
                 "beam {number} is {position} but the CT is {ct_position}"
             ));
@@ -1565,6 +1581,192 @@ pub fn inside_structure(
     false
 }
 
+/// Whole-volume mask for one structure. `inside_structure` ray-casts every
+/// contour per voxel — correct for one query, but a volume loop is voxels x
+/// contour points: hours on a clinical CT. This scan-converts each contour
+/// plane once, so the whole structure costs about what one slice of the old
+/// loop did. Semantics match `inside_structure`: even-odd parity pooled
+/// across coplanar contours, union across planes landing on one slice, and
+/// slices without a plane inside the contour z extent inherit the nearest
+/// plane.
+pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
+    let ct = &study.ct;
+    let [nx, ny, nz] = ct.shape;
+    let mut mask = vec![false; nx * ny * nz];
+    let tol = ct.spacing[2] * 0.1;
+    // Half-open voxel bounds of the filled region — the DVH/LET loops scan
+    // only this box instead of the whole volume. `high` stays zero until a
+    // bit is written, so an empty mask reads as an empty box.
+    let mut lo = [usize::MAX; 3];
+    let mut hi = [0usize; 3];
+
+    // Group contours into planes in first-seen order, mirroring the
+    // tolerance bucketing inside inside_structure.
+    let mut planes: Vec<(f32, Vec<&Vec<[f32; 3]>>)> = Vec::new();
+    let mut plane_lo = f32::INFINITY;
+    let mut plane_hi = f32::NEG_INFINITY;
+    for contour in &structure.contour {
+        let Some(z0) = contour.first().map(|point| point[2]) else {
+            continue;
+        };
+        let (z_lo, z_hi) = contour
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[2]), hi.max(p[2]))
+            });
+        if !z0.is_finite() || z_hi - z_lo > tol {
+            continue;
+        }
+        plane_lo = plane_lo.min(z0);
+        plane_hi = plane_hi.max(z0);
+        match planes.iter_mut().find(|(z, _)| (z0 - *z).abs() <= tol) {
+            Some((_, group)) => group.push(contour),
+            None => planes.push((z0, vec![contour])),
+        }
+    }
+    if planes.is_empty() {
+        return Mask {
+            voxels: mask,
+            lo,
+            hi,
+        };
+    }
+
+    // Rasterize each plane once: pool every coplanar contour's row
+    // intersections, sort, and fill alternating spans — even-odd parity
+    // across the whole group. A voxel is inside a span when its center x is
+    // in [lo, hi), the fill rule the ray-cast parity implies.
+    let xy = nx * ny;
+    let rasterize = |group: &[&Vec<[f32; 3]>]| -> (Vec<bool>, Option<([usize; 2], [usize; 2])>) {
+        let mut hits: Vec<Vec<f32>> = vec![Vec::new(); ny];
+        for contour in group {
+            let n = contour.len();
+            for i in 0..n {
+                let a = contour[i];
+                let b = contour[(i + 1) % n];
+                let ylo = a[1].min(b[1]);
+                let yhi = a[1].max(b[1]);
+                if yhi <= ylo {
+                    continue;
+                }
+                // The wide row range only limits work — the exact straddle
+                // test inside decides, so padding here is harmless.
+                let row0 = ((ylo - ct.origin[1]) / ct.spacing[1]).floor() as isize - 1;
+                let row1 = ((yhi - ct.origin[1]) / ct.spacing[1]).ceil() as isize + 1;
+                for y in row0.max(0)..=row1.min(ny as isize - 1) {
+                    let yc = ct.origin[1] + y as f32 * ct.spacing[1];
+                    if (a[1] > yc) != (b[1] > yc) {
+                        let t = (yc - a[1]) / (b[1] - a[1]);
+                        hits[y as usize].push(a[0] + t * (b[0] - a[0]));
+                    }
+                }
+            }
+        }
+        let mut rows = vec![false; xy];
+        let mut xy_lo = [usize::MAX; 2];
+        let mut xy_hi = [0usize; 2];
+        for (y, xs) in hits.iter_mut().enumerate() {
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(f32::total_cmp);
+            for [lo, hi] in xs.as_chunks::<2>().0.iter().copied() {
+                if hi <= lo {
+                    continue;
+                }
+                let x0 = ((lo - ct.origin[0]) / ct.spacing[0]).floor() as isize - 1;
+                let x1 = ((hi - ct.origin[0]) / ct.spacing[0]).ceil() as isize + 1;
+                for x in x0.max(0)..=x1.min(nx as isize - 1) {
+                    let cx = ct.origin[0] + x as f32 * ct.spacing[0];
+                    if cx >= lo && cx < hi {
+                        rows[y * nx + x as usize] = true;
+                        xy_lo[0] = xy_lo[0].min(x as usize);
+                        xy_hi[0] = xy_hi[0].max(x as usize + 1);
+                        xy_lo[1] = xy_lo[1].min(y);
+                        xy_hi[1] = xy_hi[1].max(y + 1);
+                    }
+                }
+            }
+        }
+        let bbox = (xy_hi[0] > 0).then_some((xy_lo, xy_hi));
+        (rows, bbox)
+    };
+    let plane_rows: Vec<(Vec<bool>, Option<([usize; 2], [usize; 2])>)> =
+        planes.iter().map(|(_, g)| rasterize(g)).collect();
+
+    // Stamp each plane onto the slice its z rounds to — union across planes
+    // sharing a slice, matching the any-odd test in inside_structure.
+    for (plane_index, (z0, _)) in planes.iter().enumerate() {
+        let zi = ((z0 - ct.origin[2]) / ct.spacing[2]).round() as i64;
+        if zi < 0 || zi >= nz as i64 {
+            continue;
+        }
+        let (rows, bbox) = &plane_rows[plane_index];
+        let base = zi as usize * xy;
+        for i in 0..xy {
+            mask[base + i] |= rows[i];
+        }
+        if let Some((xy_lo, xy_hi)) = bbox {
+            lo[0] = lo[0].min(xy_lo[0]);
+            hi[0] = hi[0].max(xy_hi[0]);
+            lo[1] = lo[1].min(xy_lo[1]);
+            hi[1] = hi[1].max(xy_hi[1]);
+            lo[2] = lo[2].min(zi as usize);
+            hi[2] = hi[2].max(zi as usize + 1);
+        }
+    }
+
+    // Slices with no plane of their own, inside the contour z extent,
+    // inherit the nearest plane — the nearest-neighbour interpolation the
+    // per-voxel test performs, never extrapolation beyond the extent.
+    for zi in 0..nz {
+        let center_z = ct.origin[2] + zi as f32 * ct.spacing[2];
+        if center_z < plane_lo || center_z > plane_hi {
+            continue;
+        }
+        let stamped = planes
+            .iter()
+            .any(|(z0, _)| ((z0 - ct.origin[2]) / ct.spacing[2]).round() as i64 == zi as i64);
+        if stamped {
+            continue;
+        }
+        let Some((nearest, _)) = planes.iter().enumerate().min_by(|a, b| {
+            (a.1 .0 - center_z)
+                .abs()
+                .total_cmp(&(b.1 .0 - center_z).abs())
+        }) else {
+            continue;
+        };
+        let (rows, bbox) = &plane_rows[nearest];
+        let base = zi * xy;
+        for i in 0..xy {
+            mask[base + i] |= rows[i];
+        }
+        if let Some((xy_lo, xy_hi)) = bbox {
+            lo[0] = lo[0].min(xy_lo[0]);
+            hi[0] = hi[0].max(xy_hi[0]);
+            lo[1] = lo[1].min(xy_lo[1]);
+            hi[1] = hi[1].max(xy_hi[1]);
+            lo[2] = lo[2].min(zi);
+            hi[2] = hi[2].max(zi + 1);
+        }
+    }
+    Mask {
+        voxels: mask,
+        lo,
+        hi,
+    }
+}
+
+/// A rasterized structure mask with the half-open voxel bounds of its filled
+/// region. The box is conservative — never smaller than the fill — so scans
+/// may restrict themselves to it; an empty fill leaves `hi` at zero.
+pub struct Mask {
+    pub voxels: Vec<bool>,
+    pub lo: [usize; 3],
+    pub hi: [usize; 3],
+}
+
 /// Column sign, then row sign, for an axial image. Missing orientation is the
 /// identity used by files written before the tag was filled in.
 /// Two's-complement sign extension from `high_bit` (zero-indexed). A word
@@ -1907,6 +2109,14 @@ fn text_tag(elems: &[Elem], tag: u32) -> String {
     elem(elems, tag)
         .map(|elem| text_of(&elem.bytes))
         .unwrap_or_default()
+}
+
+/// The element only when it carries a value — a zero-length element is
+/// present-but-empty, which DICOM reads as "unknown", the same as absent.
+/// The absent-vs-corrupt splits key on this so an empty optional element
+/// takes the default instead of erroring as corrupt.
+fn valued(elems: &[Elem], tag: u32) -> Option<&Elem> {
+    elem(elems, tag).filter(|item| !item.bytes.is_empty())
 }
 
 fn floats_tag(elems: &[Elem], tag: u32) -> Vec<f32> {
@@ -2803,6 +3013,133 @@ mod tests {
         assert!(!inside_structure(&study, &structure, 1, 1, 4));
     }
 
+    fn mask_study(shape: [usize; 3], spacing: [f32; 3]) -> PatientStudy {
+        PatientStudy {
+            frame: String::new(),
+            ct: CtVolume {
+                frame: String::new(),
+                origin: [0.0, 0.0, 0.0],
+                spacing,
+                shape,
+                hu: vec![0.0; shape.iter().product()],
+                position: "HFS".into(),
+                dose_type: String::new(),
+                summation: String::new(),
+                patient_id: String::new(),
+                patient_name: String::new(),
+                study_uid: String::new(),
+                series_uid: String::new(),
+                sop_uids: Vec::new(),
+            },
+            beams: Vec::new(),
+            fractions: 1,
+            structures: Vec::new(),
+            tps: None,
+            prescription: f32::NAN,
+            plan_uid: String::new(),
+            plan_label: String::new(),
+            structures_uid: String::new(),
+        }
+    }
+
+    fn assert_mask_matches(study: &PatientStudy, structure: &Structure, label: &str) {
+        let [nx, ny, nz] = study.ct.shape;
+        let mask = structure_mask(study, structure).voxels;
+        assert_eq!(mask.len(), nx * ny * nz);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let index = z * nx * ny + y * nx + x;
+                    assert_eq!(
+                        mask[index],
+                        inside_structure(study, structure, x, y, z),
+                        "{label} voxel ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structure_mask_matches_the_per_voxel_test() {
+        let study = mask_study([8, 8, 6], [1.0, 1.0, 1.0]);
+        let square = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32| {
+            vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        };
+        // One plane: the simple case.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "one".into(),
+                contour: vec![square(0.0, 0.0, 4.0, 4.0, 2.0)],
+            },
+            "one plane",
+        );
+        // A ring: two coplanar contours — even-odd must pool, not union.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "ring".into(),
+                contour: vec![
+                    square(0.0, 0.0, 6.0, 6.0, 1.0),
+                    square(2.0, 2.0, 4.0, 4.0, 1.0),
+                ],
+            },
+            "ring",
+        );
+        // Several planes with gaps: interior slices inherit the nearest.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "gaps".into(),
+                contour: vec![
+                    square(0.0, 0.0, 4.0, 4.0, 0.0),
+                    square(1.0, 1.0, 5.0, 5.0, 4.0),
+                ],
+            },
+            "gaps",
+        );
+        // A rotated triangle off the grid axes, plus non-integer plane z.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "skew".into(),
+                contour: vec![vec![[1.3, 0.7, 2.4], [6.1, 2.9, 2.4], [2.2, 6.4, 2.4]]],
+            },
+            "skew",
+        );
+        // A contour straddling slices is skipped, not stamped.
+        assert_mask_matches(
+            &study,
+            &Structure {
+                name: "straddle".into(),
+                contour: vec![
+                    square(0.0, 0.0, 4.0, 4.0, 3.0),
+                    vec![
+                        [0.0, 0.0, 1.0],
+                        [4.0, 0.0, 1.5],
+                        [4.0, 4.0, 1.0],
+                        [0.0, 4.0, 1.0],
+                    ],
+                ],
+            },
+            "straddle",
+        );
+        // Spacing that leaves contours between slices, on a coarser pitch.
+        let coarse = mask_study([6, 6, 8], [2.5, 1.5, 0.7]);
+        assert_mask_matches(
+            &coarse,
+            &Structure {
+                name: "coarse".into(),
+                contour: vec![
+                    square(1.0, 0.5, 9.0, 5.5, 1.4),
+                    square(2.0, 1.5, 8.0, 4.5, 2.8),
+                ],
+            },
+            "coarse",
+        );
+    }
+
     #[test]
     fn a_zero_pixel_spacing_is_rejected() {
         let mut bytes = Vec::new();
@@ -2819,6 +3156,15 @@ mod tests {
     fn hfs_gantry_zero_is_the_support_matrix() {
         let got = gantry_to_patient(0.0, 0.0, "HFS").unwrap();
         assert_eq!(got, [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn sitting_support_is_upright() {
+        // Seated at zero angles: superior is room-vertical, posterior faces
+        // the gantry — the composition reduces to the identity. The matrix
+        // must stay a proper rotation so beam geometry is never mirrored.
+        let got = gantry_to_patient(0.0, 0.0, "SITTING").unwrap();
+        assert_eq!(got, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]

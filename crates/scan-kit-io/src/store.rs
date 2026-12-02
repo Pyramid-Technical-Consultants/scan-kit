@@ -4,7 +4,7 @@
 //! ponytail: one process-wide lock serializes every store call. A pool can
 //! replace it if command latency shows up.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -290,6 +290,30 @@ pub fn set_scanners(conn: &Connection, scanners: &[(String, String)]) -> Result<
     prefs_patch(conn, PREF_APP_SETTINGS, &json!({ "scanners": list }))
 }
 
+/// User-registered beam model (BDL) files, `[{label, file}]`.
+pub fn bdls(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let settings = prefs_get(conn, PREF_APP_SETTINGS)?.unwrap_or_else(|| json!({}));
+    Ok(settings
+        .get("bdls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let label = entry.get("label").and_then(Value::as_str)?;
+            let file = entry.get("file").and_then(Value::as_str)?;
+            Some((label.to_owned(), file.to_owned()))
+        })
+        .collect())
+}
+
+pub fn set_bdls(conn: &Connection, bdls: &[(String, String)]) -> Result<(), String> {
+    let list: Vec<Value> = bdls
+        .iter()
+        .map(|(label, file)| json!({ "label": label, "file": file }))
+        .collect();
+    prefs_patch(conn, PREF_APP_SETTINGS, &json!({ "bdls": list }))
+}
+
 pub fn set_note(
     conn: &Connection,
     root: &str,
@@ -373,6 +397,254 @@ pub fn set_selected(
     Ok(unique)
 }
 
+pub(crate) fn cached_zips(
+    conn: &Connection,
+    root: &str,
+) -> Result<super::discover::ZipCache, String> {
+    let Some(lib_id) = library_id(conn, root)? else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT storage_path, session_id, mtime_ns, size
+             FROM sessions
+             WHERE library_id = ?1 AND kind = 'zip'
+               AND storage_path IS NOT NULL AND mtime_ns IS NOT NULL AND size IS NOT NULL",
+        )
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map(params![lib_id], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                (
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ),
+            ))
+        })
+        .map_err(|err| err.to_string())?;
+    let mut cache = HashMap::new();
+    for row in rows {
+        let (path, entry) = row.map_err(|err| err.to_string())?;
+        cache.insert(path, entry);
+    }
+    Ok(cache)
+}
+
+pub(crate) fn sync_entries(
+    conn: &Connection,
+    lib_id: i64,
+    entries: &[Discovered],
+    fingerprints: &[Option<(i64, i64)>],
+) -> Result<Vec<usize>, String> {
+    struct ExistingFull {
+        storage_path: Option<String>,
+        kind: Option<String>,
+        size: Option<i64>,
+        mtime_ns: Option<i64>,
+        map_geom_checked: i64,
+    }
+    let mut existing_map = HashMap::with_capacity(entries.len());
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, storage_path, kind, size, mtime_ns, map_geom_checked
+                 FROM sessions WHERE library_id = ?1",
+            )
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![lib_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ExistingFull {
+                        storage_path: row.get(1)?,
+                        kind: row.get(2)?,
+                        size: row.get(3)?,
+                        mtime_ns: row.get(4)?,
+                        map_geom_checked: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            let (id, info) = row.map_err(|err| err.to_string())?;
+            existing_map.insert(id, info);
+        }
+    }
+    let mut update_path = conn
+        .prepare(
+            "UPDATE sessions SET storage_path = ?1, kind = ?2
+             WHERE library_id = ?3 AND session_id = ?4",
+        )
+        .map_err(|err| err.to_string())?;
+    let mut upsert = conn
+        .prepare(
+            "INSERT INTO sessions(
+                library_id, session_id, storage_path, kind, size, mtime_ns,
+                date, primary_mu, treatment_time_s, room_number, config_name,
+                map_extent_mm, layer_count, map_geom_checked
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0)
+             ON CONFLICT(library_id, session_id) DO UPDATE SET
+                storage_path = excluded.storage_path,
+                kind = excluded.kind,
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                date = NULL,
+                primary_mu = NULL,
+                treatment_time_s = NULL,
+                room_number = NULL,
+                config_name = NULL,
+                map_extent_mm = NULL,
+                layer_count = NULL,
+                map_geom_checked = 0",
+        )
+        .map_err(|err| err.to_string())?;
+    let mut pending = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let fingerprint = fingerprints[index];
+        let (mtime_ns, size) = match fingerprint {
+            Some((mtime, size)) => (Some(mtime), Some(size)),
+            None => (None, None),
+        };
+        let path = entry.storage_path.to_string_lossy();
+        if let Some(existing) = existing_map.get(&entry.session_id) {
+            let keep_meta =
+                fingerprint.is_none() || (existing.size == size && existing.mtime_ns == mtime_ns);
+            if keep_meta {
+                if existing.storage_path.as_deref() != Some(path.as_ref())
+                    || existing.kind.as_deref() != Some(entry.kind)
+                {
+                    update_path
+                        .execute(params![path.as_ref(), entry.kind, lib_id, entry.session_id])
+                        .map_err(|err| err.to_string())?;
+                }
+                if existing.map_geom_checked == 0 {
+                    pending.push(index);
+                }
+                continue;
+            }
+        }
+        upsert
+            .execute(params![
+                lib_id,
+                entry.session_id,
+                path.as_ref(),
+                entry.kind,
+                size,
+                mtime_ns
+            ])
+            .map_err(|err| err.to_string())?;
+        pending.push(index);
+    }
+    Ok(pending)
+}
+
+pub(crate) fn record_meta_batch(
+    conn: &Connection,
+    lib_id: i64,
+    items: &[(&Discovered, Option<SessionMeta>, bool, Option<(i64, i64)>)],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|err| err.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut unchecked_stmt = conn
+            .prepare(
+                "UPDATE sessions SET storage_path = ?3, kind = ?4, map_geom_checked = 0
+                 WHERE library_id = ?1 AND session_id = ?2
+                   AND size IS ?5 AND mtime_ns IS ?6
+                   AND storage_path IS NOT NULL",
+            )
+            .map_err(|err| err.to_string())?;
+        let mut checked_stmt = conn
+            .prepare(
+                "UPDATE sessions SET
+                    storage_path = ?3,
+                    kind = ?4,
+                    date = ?5,
+                    primary_mu = ?6,
+                    treatment_time_s = ?7,
+                    room_number = ?8,
+                    config_name = ?9,
+                    map_extent_mm = ?10,
+                    layer_count = ?11,
+                    map_geom_checked = ?12
+                 WHERE library_id = ?1 AND session_id = ?2
+                   AND size IS ?13 AND mtime_ns IS ?14
+                   AND storage_path IS NOT NULL",
+            )
+            .map_err(|err| err.to_string())?;
+        for (entry, meta, checked, fingerprint) in items {
+            let (fp_mtime, fp_size) = fingerprint.unzip();
+            let path = entry.storage_path.to_string_lossy();
+            if !checked {
+                unchecked_stmt
+                    .execute(params![
+                        lib_id,
+                        entry.session_id,
+                        path.as_ref(),
+                        entry.kind,
+                        fp_size,
+                        fp_mtime
+                    ])
+                    .map_err(|err| err.to_string())?;
+            } else {
+                let date = meta.as_ref().and_then(SessionMeta::date_iso);
+                checked_stmt
+                    .execute(params![
+                        lib_id,
+                        entry.session_id,
+                        path.as_ref(),
+                        entry.kind,
+                        date,
+                        meta.as_ref().and_then(|item| item.primary_mu),
+                        meta.as_ref().and_then(|item| item.treatment_time_s),
+                        meta.as_ref().and_then(|item| item.room_number),
+                        meta.as_ref().and_then(|item| item.config_name.as_deref()),
+                        meta.as_ref().and_then(|item| item.map_extent_mm),
+                        meta.as_ref().and_then(|item| item.layer_count),
+                        1i32,
+                        fp_size,
+                        fp_mtime,
+                    ])
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+        return result;
+    }
+    conn.execute_batch("COMMIT").map_err(|err| err.to_string())
+}
+
+pub(crate) fn session_bindings(
+    conn: &Connection,
+    lib_id: i64,
+) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, storage_path FROM sessions
+             WHERE library_id = ?1 ORDER BY session_id",
+        )
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map(params![lib_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(|err| err.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
 pub enum Cache {
     Ready,
     Hydrate,
@@ -381,6 +653,7 @@ pub enum Cache {
 /// `fingerprint` comes from `discover::storage_fingerprint` — the caller
 /// computes it BEFORE taking STORE_LOCK because a remote stat is a fresh
 /// connection.
+#[cfg(test)]
 pub fn sync_entry(
     conn: &Connection,
     lib_id: i64,
@@ -472,6 +745,7 @@ pub fn sync_entry(
 
 /// `fingerprint` comes from `discover::storage_fingerprint` — the caller
 /// computes it before STORE_LOCK; a remote stat is a fresh connection.
+#[cfg(test)]
 pub fn record_meta(
     conn: &Connection,
     lib_id: i64,
@@ -1030,16 +1304,22 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 /// Table and column names are compile-time constants — never interpolated
 /// input — so the ALTER text can be formatted safely.
 fn migrate_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|err| err.to_string())?;
-    let result = (|| -> Result<(), String> {
-        let existing: HashSet<String> = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
+    let table_columns = |conn: &Connection| -> Result<HashSet<String>, String> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
             .map_err(|err| err.to_string())?
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(|err| err.to_string())?
             .collect::<Result<_, _>>()
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| err.to_string())
+    };
+    let existing = table_columns(conn)?;
+    if columns.iter().all(|(name, _)| existing.contains(*name)) {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|err| err.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let existing = table_columns(conn)?;
         for (name, def) in columns {
             if !existing.contains(*name) {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {def}"))
@@ -1332,19 +1612,28 @@ pub(crate) fn delete_missing(
         .into_iter()
         .filter(|(id, _)| !found.contains(id))
         .collect();
+    let lower_index: HashMap<String, Option<&String>> = if gone.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map: HashMap<String, Option<&String>> = HashMap::with_capacity(found.len());
+        for id in found {
+            let key = id.to_ascii_lowercase();
+            map.entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(id));
+        }
+        map
+    };
     for (session_id, had_storage) in &gone {
         // A case-only rename on a case-insensitive filesystem yields a new
         // id for the same file - rekey the row instead of losing the note.
         // Two same-case-insensitive ids can legitimately coexist on a
         // case-sensitive filesystem — rekeying on an arbitrary match could
         // attach this row's note to the wrong survivor.
-        let mut matches = found
-            .iter()
-            .filter(|id| id.eq_ignore_ascii_case(session_id));
-        let renamed = match (matches.next(), matches.next()) {
-            (Some(only), None) => Some(only.clone()),
-            _ => None,
-        };
+        let renamed = lower_index
+            .get(&session_id.to_ascii_lowercase())
+            .and_then(|slot| *slot)
+            .cloned();
         if let Some(renamed) = renamed {
             let survives: bool = conn
                 .query_row(
@@ -1531,6 +1820,7 @@ fn parse_string_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 struct Existing {
     size: Option<i64>,
     mtime_ns: Option<i64>,
