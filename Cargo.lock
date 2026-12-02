@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-compute"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "naga",
  "scan-kit-core",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-core"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3791,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-desktop"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "scan-kit-compute",
  "scan-kit-core",
@@ -3805,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-dicom"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "scan-kit-core",
  "serde",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-io"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "bzip2",
  "chrono",
@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-mcp"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "rmcp",
  "scan-kit-compute",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "scan-kit-plot"
-version = "2.1.0-dev"
+version = "2.1.0"
 dependencies = [
  "fontdue",
  "naga",
