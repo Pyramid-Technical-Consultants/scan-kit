@@ -2782,25 +2782,6 @@ pub fn write_rtdose(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn probe_real_tps_exports() {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/dicom");
-        if !base.is_dir() {
-            return;
-        }
-        for case in ["LEO-42", "LEO-32", "MPTSGR1"] {
-            let case_dir = base.join(case);
-            if !case_dir.is_dir() {
-                continue;
-            }
-            let study = crate::patient::load_study(&case_dir);
-            match &study {
-                Ok(loaded) => eprintln!("{case}: OK beams={}", loaded.beams.len()),
-                Err(err) => eprintln!("{case}: ERR {err}"),
-            }
-        }
-    }
-
     use super::*;
 
     fn slice(z: f32) -> Slice {

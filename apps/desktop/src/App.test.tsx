@@ -139,13 +139,16 @@ it("mounts the shell, switches tabs, and opens About", async () => {
   await act(async () => {
     locations?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
-  windowHooks.save?.();
-  await act(async () => {
-    await new Promise((resolve) => {
-      window.setTimeout(resolve, 450);
+  vi.useFakeTimers();
+  try {
+    windowHooks.save?.();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+      await windowHooks.closeRequest?.({ preventDefault() {} });
     });
-    await windowHooks.closeRequest?.({ preventDefault() {} });
-  });
+  } finally {
+    vi.useRealTimers();
+  }
   const help = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("Help"));
   await act(async () => {
     help?.dispatchEvent(new MouseEvent("click", { bubbles: true }));

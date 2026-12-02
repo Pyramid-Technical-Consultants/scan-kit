@@ -7,6 +7,9 @@ publish.workspace = true
 authors.workspace = true
 description = "Scan Kit session discovery, sqlite store, and columnar loads"
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 

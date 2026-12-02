@@ -7,11 +7,23 @@
 //! ponytail: directory walks inside a session stop at depth 6, which covers
 //! `layer-N/run-M`. A session laid out deeper than that needs a longer walk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+
+pub(crate) type ZipCache = HashMap<PathBuf, (String, i64, i64)>;
+
+pub(crate) fn io_workers(items: usize) -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(items.max(1))
+}
 
 pub(crate) const ARCHIVE_SUFFIXES: &[(&str, &str)] = &[
     (".tar.gz", "tar"),
@@ -50,8 +62,17 @@ pub(crate) struct Found {
     pub walk_failed: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn discover(
     root: &Path,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Found, String> {
+    discover_with_cache(root, &HashMap::new(), keep)
+}
+
+pub(crate) fn discover_with_cache(
+    root: &Path,
+    zip_cache: &ZipCache,
     keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Found, String> {
     let text = root.to_string_lossy();
@@ -62,14 +83,17 @@ pub(crate) fn discover(
         return Err("cancelled".into());
     }
     let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
     let mut skipped = Vec::new();
-    let mut archives = Vec::new();
+    let mut pending_archives = Vec::new();
     let mut exams = Vec::new();
+    let mut seen_exams = HashSet::new();
     let mut walk_failed = false;
     if is_unpacked_session(root, &mut walk_failed) {
         if let Some(session_id) = file_name(root) {
-            add_directory(
+            add_directory_seen(
                 &mut entries,
+                &mut seen_ids,
                 &mut skipped,
                 Discovered {
                     session_id,
@@ -80,21 +104,24 @@ pub(crate) fn discover(
             );
         }
     } else if let Some(exam) = exam_in(root, &mut walk_failed, keep) {
-        add_exam(&mut exams, &mut skipped, exam, "");
+        add_exam_seen(&mut exams, &mut seen_exams, &mut skipped, exam, "");
     } else {
         walk_local(
             root,
             root,
             0,
             &mut entries,
+            &mut seen_ids,
             &mut skipped,
-            &mut archives,
+            &mut pending_archives,
             &mut exams,
+            &mut seen_exams,
             &mut walk_failed,
             keep,
         )?;
     }
-    add_archives(&mut entries, &mut skipped, archives);
+    let archives = resolve_archives(pending_archives, zip_cache, keep)?;
+    add_archives_seen(&mut entries, &mut seen_ids, &mut skipped, archives);
     exams.sort_by(|left, right| left.folder_name.cmp(&right.folder_name));
     Ok(Found {
         entries,
@@ -104,14 +131,110 @@ pub(crate) fn discover(
     })
 }
 
+struct PendingArchive {
+    path: PathBuf,
+    rel: String,
+    stem: String,
+    kind: &'static str,
+}
+
+fn resolve_one_archive(item: PendingArchive, zip_cache: &ZipCache) -> (Discovered, String) {
+    let session_id = if item.kind == "zip" {
+        cached_zip_id(&item.path, zip_cache)
+            .or_else(|| zip_session_dir(&item.path))
+            .unwrap_or(item.stem)
+    } else {
+        item.stem
+    };
+    (
+        Discovered {
+            session_id,
+            storage_path: item.path,
+            kind: item.kind,
+        },
+        item.rel,
+    )
+}
+
+fn cached_zip_id(path: &Path, zip_cache: &ZipCache) -> Option<String> {
+    let (cached_id, cached_mtime, cached_size) = zip_cache.get(path)?;
+    let (mtime, size) = file_fingerprint(path)?;
+    (mtime == *cached_mtime && size == *cached_size).then(|| cached_id.clone())
+}
+
+fn resolve_archives(
+    pending: Vec<PendingArchive>,
+    zip_cache: &ZipCache,
+    keep: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Vec<(Discovered, String)>, String> {
+    let zip_count = pending.iter().filter(|item| item.kind == "zip").count();
+    if zip_count < 4 {
+        let mut out = Vec::with_capacity(pending.len());
+        for item in pending {
+            if !keep(0, 0) {
+                return Err("cancelled".into());
+            }
+            out.push(resolve_one_archive(item, zip_cache));
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(pending.len());
+    let mut iter = pending.into_iter();
+    loop {
+        let chunk: Vec<PendingArchive> = iter.by_ref().take(64).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        if !keep(0, 0) {
+            return Err("cancelled".into());
+        }
+        let workers = io_workers(chunk.len());
+        let cursor = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<(Discovered, String)>>> =
+            (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = chunk.get(idx) else { break };
+                    let session_id = if item.kind == "zip" {
+                        cached_zip_id(&item.path, zip_cache)
+                            .or_else(|| zip_session_dir(&item.path))
+                            .unwrap_or_else(|| item.stem.clone())
+                    } else {
+                        item.stem.clone()
+                    };
+                    let resolved = (
+                        Discovered {
+                            session_id,
+                            storage_path: item.path.clone(),
+                            kind: item.kind,
+                        },
+                        item.rel.clone(),
+                    );
+                    *slots[idx].lock().unwrap_or_else(|err| err.into_inner()) = Some(resolved);
+                });
+            }
+        });
+        for slot in slots {
+            if let Some(resolved) = slot.into_inner().unwrap_or_else(|err| err.into_inner()) {
+                out.push(resolved);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn walk_local(
     library: &Path,
     dir: &Path,
     depth: u32,
     entries: &mut Vec<Discovered>,
+    seen_ids: &mut HashSet<String>,
     skipped: &mut Vec<String>,
-    archives: &mut Vec<(Discovered, String)>,
+    archives: &mut Vec<PendingArchive>,
     exams: &mut Vec<ExamHit>,
+    seen_exams: &mut HashSet<String>,
     walk_failed: &mut bool,
     keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<(), String> {
@@ -144,79 +267,75 @@ fn walk_local(
         }
     }
     children.sort_by_key(|entry| entry.file_name());
-    let mut sessions = Vec::new();
-    for child in &children {
+    let mut dir_paths = Vec::new();
+    let mut file_paths = Vec::new();
+    for child in children {
         let Ok(kind) = child.file_type() else {
             *walk_failed = true;
             continue;
         };
-        if kind.is_symlink() || !kind.is_dir() {
+        if kind.is_symlink() {
             continue;
         }
-        let path = child.path();
-        if !is_unpacked_session(&path, walk_failed) {
+        if kind.is_dir() {
+            dir_paths.push(child.path());
+        } else if kind.is_file() {
+            file_paths.push(child.path());
+        }
+    }
+    let session_flags = probe_unpacked_sessions(&dir_paths, walk_failed);
+    let mut sessions = HashSet::new();
+    for (idx, path) in dir_paths.iter().enumerate() {
+        if !session_flags[idx] {
             continue;
         }
-        let Some(session_id) = file_name(&path) else {
+        let Some(session_id) = file_name(path) else {
             continue;
         };
-        let rel = relative(library, &path);
-        add_directory(
+        let rel = relative(library, path);
+        add_directory_seen(
             entries,
+            seen_ids,
             skipped,
             Discovered {
                 session_id,
-                storage_path: path,
+                storage_path: path.clone(),
                 kind: "directory",
             },
             &rel,
         );
-        sessions.push(child.file_name());
+        sessions.insert(idx);
     }
-    for child in &children {
-        let Ok(kind) = child.file_type() else {
-            *walk_failed = true;
+    for path in file_paths {
+        let Some(name) = file_name(&path) else {
             continue;
         };
-        if kind.is_symlink() || !kind.is_file() {
-            continue;
-        }
-        let path = child.path();
-        let Some((session_id, kind)) = archive_identity(&path) else {
+        let Some((stem, kind)) = archive_kind(&name) else {
             continue;
         };
-        archives.push((
-            Discovered {
-                session_id,
-                storage_path: path,
-                kind,
-            },
-            relative(library, &child.path()),
-        ));
+        let rel = relative(library, &path);
+        archives.push(PendingArchive {
+            path,
+            rel,
+            stem,
+            kind,
+        });
     }
-    for child in &children {
-        let Ok(kind) = child.file_type() else {
-            *walk_failed = true;
-            continue;
-        };
+    for (idx, path) in dir_paths.into_iter().enumerate() {
         // A leftover download staging dir holds a bare "session/" tree that
         // would catalog as a ghost session — it is not real storage.
-        if kind.is_symlink()
-            || !kind.is_dir()
-            || sessions.iter().any(|name| name == &child.file_name())
-            || child
+        if sessions.contains(&idx)
+            || path
                 .file_name()
-                .to_string_lossy()
-                .starts_with(".session_staging-")
+                .is_some_and(|name| name.to_string_lossy().starts_with(".session_staging-"))
         {
             continue;
         }
         if !keep(0, 0) {
             return Err("cancelled".into());
         }
-        let path = child.path();
         if let Some(exam) = exam_in(&path, walk_failed, keep) {
-            add_exam(exams, skipped, exam, &relative(library, &path));
+            add_exam_seen(exams, seen_exams, skipped, exam, &relative(library, &path));
             continue;
         }
         walk_local(
@@ -224,14 +343,48 @@ fn walk_local(
             &path,
             depth + 1,
             entries,
+            seen_ids,
             skipped,
             archives,
             exams,
+            seen_exams,
             walk_failed,
             keep,
         )?;
     }
     Ok(())
+}
+
+fn probe_unpacked_sessions(dirs: &[PathBuf], walk_failed: &mut bool) -> Vec<bool> {
+    if dirs.len() < 16 {
+        return dirs
+            .iter()
+            .map(|path| is_unpacked_session(path, walk_failed))
+            .collect();
+    }
+    let workers = io_workers(dirs.len());
+    let cursor = AtomicUsize::new(0);
+    let any_failed = AtomicBool::new(false);
+    let flags: Vec<AtomicBool> = (0..dirs.len()).map(|_| AtomicBool::new(false)).collect();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = dirs.get(idx) else { break };
+                let mut failed = false;
+                if is_unpacked_session(path, &mut failed) {
+                    flags[idx].store(true, Ordering::Relaxed);
+                }
+                if failed {
+                    any_failed.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    if any_failed.load(Ordering::Relaxed) {
+        *walk_failed = true;
+    }
+    flags.into_iter().map(AtomicBool::into_inner).collect()
 }
 
 /// True when an unpacked session lives anywhere below `dir` within the
@@ -273,14 +426,49 @@ fn holds_session(
     false
 }
 
+fn is_non_dicom_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "csv"
+            | "txt"
+            | "json"
+            | "xml"
+            | "md5"
+            | "sqlite"
+            | "sqlite-wal"
+            | "sqlite-shm"
+            | "log"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "svg"
+            | "html"
+            | "md"
+            | "ini"
+            | "cfg"
+            | "yaml"
+            | "yml"
+            | "toml"
+    )
+}
+
 fn exam_in(
     dir: &Path,
     walk_failed: &mut bool,
     keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Option<ExamHit> {
-    // A stray .dcm beside session folders does not make this an exam — the
-    // walk must keep descending or the nested sessions disappear.
-    if holds_session(dir, 0, walk_failed, keep) || !keep(0, 0) {
+    if !keep(0, 0) {
         return None;
     }
     let folder_name = file_name(dir)?;
@@ -307,10 +495,18 @@ fn exam_in(
             files.push(entry.path());
         }
     }
+    if files.is_empty() {
+        return None;
+    }
     files.sort();
     let sample = files
         .into_iter()
-        .find(|path| scan_kit_dicom::file_is_dicom(path))?;
+        .find(|path| !is_non_dicom_extension(path) && scan_kit_dicom::file_is_dicom(path))?;
+    // A stray .dcm beside session folders does not make this an exam — the
+    // walk must keep descending or the nested sessions disappear.
+    if holds_session(dir, 0, walk_failed, keep) || !keep(0, 0) {
+        return None;
+    }
     let peek = scan_kit_dicom::peek_file(&sample);
     // An unreadable or non-DICOM sample is not an exam - a folder-name uid
     // fabricates a phantom record, and classifying here stops the walk
@@ -344,6 +540,20 @@ pub(crate) fn add_exam(
     exams.push(exam);
 }
 
+pub(crate) fn add_exam_seen(
+    exams: &mut Vec<ExamHit>,
+    seen: &mut HashSet<String>,
+    skipped: &mut Vec<String>,
+    exam: ExamHit,
+    rel: &str,
+) {
+    if !seen.insert(exam.study_uid.clone()) {
+        skipped.push(format!("{} ({rel})", exam.study_uid));
+        return;
+    }
+    exams.push(exam);
+}
+
 pub(crate) fn add_directory(
     entries: &mut Vec<Discovered>,
     skipped: &mut Vec<String>,
@@ -364,16 +574,41 @@ pub(crate) fn add_directory(
     entries.push(entry);
 }
 
+pub(crate) fn add_directory_seen(
+    entries: &mut Vec<Discovered>,
+    seen: &mut HashSet<String>,
+    skipped: &mut Vec<String>,
+    entry: Discovered,
+    rel: &str,
+) {
+    if !valid_session_id(&entry.session_id) {
+        skipped.push(format!("{} ({rel})", entry.session_id));
+        return;
+    }
+    if !seen.insert(entry.session_id.clone()) {
+        skipped.push(format!("{} ({rel})", entry.session_id));
+        return;
+    }
+    entries.push(entry);
+}
+
 pub(crate) fn add_archives(
     entries: &mut Vec<Discovered>,
     skipped: &mut Vec<String>,
     archives: Vec<(Discovered, String)>,
 ) {
+    let mut seen: HashSet<String> = entries.iter().map(|have| have.session_id.clone()).collect();
+    add_archives_seen(entries, &mut seen, skipped, archives);
+}
+
+pub(crate) fn add_archives_seen(
+    entries: &mut Vec<Discovered>,
+    seen: &mut HashSet<String>,
+    skipped: &mut Vec<String>,
+    archives: Vec<(Discovered, String)>,
+) {
     for (entry, rel) in archives {
-        if entries
-            .iter()
-            .any(|have| have.session_id == entry.session_id)
-        {
+        if !seen.insert(entry.session_id.clone()) {
             skipped.push(format!("{} ({rel})", entry.session_id));
             continue;
         }
@@ -390,72 +625,101 @@ fn relative(library: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-pub fn storage_fingerprint(storage: &Path, session_id: &str) -> Option<(i64, i64)> {
-    let text = storage.to_string_lossy();
-    if crate::location::is_remote_location(&text) {
-        return crate::location::remote_fingerprint(&text, session_id);
+fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((nanos as u64 as i64, meta.len() as i64))
+}
+
+fn local_session_root(storage: &Path, session_id: &str) -> PathBuf {
+    if !valid_session_id(session_id) {
+        return storage.join("\0invalid");
     }
-    // The files hydrate reads (input_map.csv, spot_data.csv) feed the
-    // sealed geom — xor their stamps in so a rewrite of either still
-    // invalidates the row once the summary's mtime is the primary probe.
-    let mut extras: Vec<PathBuf> = Vec::new();
-    let target = if storage.is_dir() {
-        // Stat the file the reader serves — session_directory resolves the
-        // nested root when its marker holds, so the served summary is
-        // probed first and a rewrite always invalidates the cache.
-        let root = session_directory(storage, session_id);
-        for base in [&root, &storage.to_path_buf()] {
-            extras.push(base.join("input_map.csv"));
-            extras.push(base.join("spot_data.csv"));
+    let flat = storage.join(session_id);
+    if unlinked_dir(&flat) {
+        let nested = flat.join(session_id);
+        if unlinked_dir(&nested) && marker_file(&nested.join("input_map.csv")) {
+            return nested;
         }
-        // Flat layout has root == storage — each probe pushed twice would
-        // xor itself out of the fingerprint.
-        extras.sort();
-        extras.dedup();
-        let served = root.join("termination_summary.txt");
-        let outer = storage.join("termination_summary.txt");
-        // The inner dir's mtime freezes once the layer/run dirs exist —
-        // input_map.csv moves on every row write, so probe it too.
-        let served_rows = root.join("input_map.csv");
-        let outer_rows = storage.join("input_map.csv");
-        // Stat every marker candidate, not only the probed target — an
-        // mtime-preserving swap between slots would alias the tuple.
-        extras.extend([served.clone(), outer.clone()]);
-        // When session_directory resolved the nested root, the nested tree
-        // is authoritative — a flat outer file is not what the reader serves.
-        let nested = root != storage;
-        if served.is_file() {
-            served
-        } else if !nested && outer.is_file() {
-            outer
-        } else if served_rows.is_file() {
-            served_rows
-        } else if !nested && outer_rows.is_file() {
-            outer_rows
-        } else {
-            // Still capturing: the inner session dir changes, the outer does not.
-            root
+        if marker_file(&flat.join("input_map.csv")) {
+            return flat;
         }
-    } else {
-        storage.to_path_buf()
+    }
+    if storage.file_name().is_some_and(|name| name == session_id)
+        && marker_file(&storage.join("input_map.csv"))
+    {
+        return storage.to_path_buf();
+    }
+    flat
+}
+
+fn dir_fingerprint(storage: &Path, root: &Path) -> Option<(i64, i64)> {
+    let nested = root != storage;
+    let served = root.join("termination_summary.txt");
+    let outer = storage.join("termination_summary.txt");
+    let served_rows = root.join("input_map.csv");
+    let outer_rows = storage.join("input_map.csv");
+    let mut probe_paths = Vec::with_capacity(6);
+    for base in [root, storage] {
+        probe_paths.push(base.join("input_map.csv"));
+        probe_paths.push(base.join("spot_data.csv"));
+    }
+    probe_paths.push(served.clone());
+    probe_paths.push(outer.clone());
+    probe_paths.sort();
+    probe_paths.dedup();
+
+    // Stat each distinct candidate once — the metadata answers both is_file()
+    // target selection and the extra-probe mix.
+    let probed: Vec<(PathBuf, Option<fs::Metadata>)> = probe_paths
+        .into_iter()
+        .map(|path| {
+            let meta = fs::metadata(&path).ok();
+            (path, meta)
+        })
+        .collect();
+    let meta_of = |candidate: &Path| -> Option<&fs::Metadata> {
+        probed
+            .binary_search_by(|(p, _)| p.as_path().cmp(candidate))
+            .ok()
+            .and_then(|idx| probed[idx].1.as_ref())
     };
-    let meta = fs::metadata(&target).ok()?;
+    let is_file = |candidate: &Path| meta_of(candidate).is_some_and(fs::Metadata::is_file);
+
+    let (target, root_meta_owned) = if is_file(&served) {
+        (served, None)
+    } else if !nested && is_file(&outer) {
+        (outer, None)
+    } else if is_file(&served_rows) {
+        (served_rows, None)
+    } else if !nested && is_file(&outer_rows) {
+        (outer_rows, None)
+    } else {
+        // Still capturing: the inner session dir changes, the outer does not.
+        (root.to_path_buf(), fs::metadata(root).ok())
+    };
+    let meta = match root_meta_owned.as_ref() {
+        Some(meta) => meta,
+        None => meta_of(&target)?,
+    };
     let modified = meta.modified().ok()?;
     let mut nanos = modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     let mut size = meta.len();
-    extras.sort();
-    extras.dedup();
-    for probe in extras {
+    for (probe, probe_meta) in &probed {
         // Mix rather than max: a rewrite that does not take the newest mtime
         // still moves the fingerprint. The combine must not be commutative
         // or self-cancelling — xor lets two same-stamp probes cancel out and
         // a later pair of equal rewrites cancel identically, hiding the
         // change. Multiply-add is order-dependent and never cancels.
-        if probe != target {
-            if let Ok(meta) = fs::metadata(&probe) {
+        if *probe != target {
+            if let Some(meta) = probe_meta {
                 if let Some(extra) = meta
                     .modified()
                     .ok()
@@ -478,12 +742,225 @@ pub fn storage_fingerprint(storage: &Path, session_id: &str) -> Option<(i64, i64
     Some((nanos as u64 as i64, size as i64))
 }
 
+pub(crate) fn entry_fingerprint(entry: &Discovered) -> Option<(i64, i64)> {
+    let text = entry.storage_path.to_string_lossy();
+    if crate::location::is_remote_location(&text) {
+        return crate::location::remote_fingerprint(&text, &entry.session_id);
+    }
+    if entry.kind == "directory" {
+        let root = local_session_root(&entry.storage_path, &entry.session_id);
+        dir_fingerprint(&entry.storage_path, &root)
+    } else {
+        file_fingerprint(&entry.storage_path)
+    }
+}
+
+pub fn storage_fingerprint(storage: &Path, session_id: &str) -> Option<(i64, i64)> {
+    let text = storage.to_string_lossy();
+    if crate::location::is_remote_location(&text) {
+        return crate::location::remote_fingerprint(&text, session_id);
+    }
+    if storage.is_dir() {
+        let root = session_directory(storage, session_id);
+        dir_fingerprint(storage, &root)
+    } else {
+        file_fingerprint(storage)
+    }
+}
+
 /// Lossy wrapper — callers that cannot act on read failure treat it as absence.
 /// Hydrate uses the tri-state form so a transient failure never seals.
 pub fn read_session_file(storage: &Path, session_id: &str, filename: &str) -> Option<Vec<u8>> {
     try_read_session_file(storage, session_id, filename)
         .ok()
         .flatten()
+}
+
+fn read_dir_file(root: &Path, filename: &str) -> Result<Option<Vec<u8>>, String> {
+    // Links are refused the same way the walk refuses them — a planted
+    // spot_data.csv symlink must not read outside the session dir.
+    let path = root.join(filename);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        // Absent is definitive; anything else (permissions, transient
+        // filesystem faults) is present-but-unclassifiable — not absence.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    // A non-regular leaf (including the refused symlink) is deliberately
+    // not session data — that is a structural absence, not a failure.
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    // symlink_metadata only inspects the leaf — a symlinked `config/` or
+    // `ic_hv_toggle/` component reads outside the session dir too.
+    if path
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| *ancestor != root)
+        .any(|ancestor| ancestor.is_symlink())
+    {
+        return Ok(None);
+    }
+    // The leaf is a present regular file — open/read failure is a
+    // transient or permission fault, never absence.
+    let mut file = fs::File::open(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    read_capped(&mut file, filename, MAX_MEMBER_BYTES).map(Some)
+}
+
+fn pick_archive_member(
+    members: &[(String, Vec<u8>)],
+    roots: &std::collections::BTreeSet<String>,
+    session_id: &str,
+    filename: &str,
+) -> Option<Vec<u8>> {
+    let primary = format!("{session_id}/{filename}");
+    let suffix = format!("/{filename}");
+    if let Some((_, bytes)) = members
+        .iter()
+        .find(|(name, _)| normalize_member(name) == primary)
+    {
+        return Some(bytes.clone());
+    }
+    // Bare-name and suffix matches are only safe when the archive holds one
+    // session tree — a stray root-level file can't stand in for a sibling's.
+    if roots.len() > 1 {
+        return None;
+    }
+    if let Some((_, bytes)) = members
+        .iter()
+        .find(|(name, _)| normalize_member(name) == filename)
+    {
+        return Some(bytes.clone());
+    }
+    members.iter().find_map(|(name, bytes)| {
+        let name = normalize_member(name);
+        // The fallback exists for the nested `sess/sess/` layout —
+        // deeper paths are per-run files, not the session marker.
+        (name.ends_with(&suffix) && name.split('/').count() <= 3).then(|| bytes.clone())
+    })
+}
+
+fn matches_hydrate_target(name: &str) -> bool {
+    const TARGETS: &[&str] = &["termination_summary.txt", "input_map.csv", "spot_data.csv"];
+    TARGETS.iter().any(|target| {
+        name == *target
+            || (name.len() > target.len()
+                && name.ends_with(target)
+                && name.as_bytes()[name.len() - target.len() - 1] == b'/')
+    })
+}
+
+/// Open a local session (directory, zip, or tar) once and serve hydrate reads
+/// on demand without re-opening or re-decompressing the archive per file.
+pub(crate) fn with_local_session_files<T>(
+    entry: &Discovered,
+    body: impl FnOnce(&mut dyn FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> T,
+) -> T {
+    if entry.kind == "directory" {
+        let root = local_session_root(&entry.storage_path, &entry.session_id);
+        let mut read = |filename: &str| read_dir_file(&root, filename);
+        return body(&mut read);
+    }
+    if entry.kind == "zip" {
+        let opened = File::open(&entry.storage_path)
+            .map_err(|err| format!("{}: {err}", entry.storage_path.display()))
+            .and_then(|file| {
+                zip::ZipArchive::new(BufReader::new(file))
+                    .map_err(|err| format!("{}: {err}", entry.storage_path.display()))
+            });
+        match opened {
+            Err(err) => {
+                let mut read = |_: &str| Err(err.clone());
+                return body(&mut read);
+            }
+            Ok(mut archive) => {
+                let mut roots = std::collections::BTreeSet::new();
+                // Last-wins dedup per normalized name matching read_zip.
+                let mut candidates: Vec<(String, Vec<usize>)> = Vec::new();
+                for index in 0..archive.len() {
+                    let Some(Ok(raw)) = archive.name_for_index(index) else {
+                        continue;
+                    };
+                    if raw.ends_with('/') || raw.ends_with('\\') {
+                        continue;
+                    }
+                    let name = normalize_member(&raw);
+                    if let Some(root) = member_root(&name) {
+                        roots.insert(root);
+                    }
+                    if matches_hydrate_target(&name) {
+                        if let Some((_, list)) =
+                            candidates.iter_mut().find(|(have, _)| *have == name)
+                        {
+                            list.push(index);
+                        } else {
+                            candidates.push((name, vec![index]));
+                        }
+                    }
+                }
+                let session_id = entry.session_id.as_str();
+                let mut read = |filename: &str| -> Result<Option<Vec<u8>>, String> {
+                    let primary = format!("{session_id}/{filename}");
+                    let suffix = format!("/{filename}");
+                    let mut read_last = |indices: &[usize]| -> Option<Vec<u8>> {
+                        for &idx in indices.iter().rev() {
+                            let Ok(mut member) = archive.by_index(idx) else {
+                                continue;
+                            };
+                            if member.is_dir() {
+                                continue;
+                            }
+                            if let Ok(bytes) = read_capped(&mut member, filename, MAX_MEMBER_BYTES)
+                            {
+                                return Some(bytes);
+                            }
+                        }
+                        None
+                    };
+                    if let Some((_, indices)) = candidates.iter().find(|(name, _)| *name == primary)
+                    {
+                        if let Some(bytes) = read_last(indices) {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                    if roots.len() > 1 {
+                        return Ok(None);
+                    }
+                    if let Some((_, indices)) =
+                        candidates.iter().find(|(name, _)| *name == filename)
+                    {
+                        if let Some(bytes) = read_last(indices) {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                    for (name, indices) in &candidates {
+                        if name.ends_with(&suffix) && name.split('/').count() <= 3 {
+                            if let Some(bytes) = read_last(indices) {
+                                return Ok(Some(bytes));
+                            }
+                        }
+                    }
+                    Ok(None)
+                };
+                return body(&mut read);
+            }
+        }
+    }
+    let tar_result = read_tar(&entry.storage_path, &matches_hydrate_target)
+        .map_err(|err| format!("{}: {err}", entry.storage_path.display()));
+    match tar_result {
+        Err(err) => {
+            let mut read = |_: &str| Err(err.clone());
+            body(&mut read)
+        }
+        Ok((members, roots)) => {
+            let session_id = entry.session_id.as_str();
+            let mut read =
+                |filename: &str| Ok(pick_archive_member(&members, &roots, session_id, filename));
+            body(&mut read)
+        }
+    }
 }
 
 /// Tri-state read: `Ok(None)` is definitively absent (or deliberately refused),
@@ -500,35 +977,7 @@ pub fn try_read_session_file(
     }
     if storage.is_dir() {
         let root = directory_session_root(storage, session_id);
-        // Links are refused the same way the walk refuses them — a planted
-        // spot_data.csv symlink must not read outside the session dir.
-        let path = root.join(filename);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            // Absent is definitive; anything else (permissions, transient
-            // filesystem faults) is present-but-unclassifiable — not absence.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(format!("{}: {err}", path.display())),
-        };
-        // A non-regular leaf (including the refused symlink) is deliberately
-        // not session data — that is a structural absence, not a failure.
-        if !meta.file_type().is_file() {
-            return Ok(None);
-        }
-        // symlink_metadata only inspects the leaf — a symlinked `config/` or
-        // `ic_hv_toggle/` component reads outside the session dir too.
-        if path
-            .ancestors()
-            .skip(1)
-            .take_while(|ancestor| *ancestor != root)
-            .any(|ancestor| ancestor.is_symlink())
-        {
-            return Ok(None);
-        }
-        // The leaf is a present regular file — open/read failure is a
-        // transient or permission fault, never absence.
-        let mut file = fs::File::open(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        return read_capped(&mut file, filename, MAX_MEMBER_BYTES).map(Some);
+        return read_dir_file(&root, filename);
     }
     let primary = format!("{session_id}/{filename}");
     let suffix = format!("/{filename}");
@@ -539,29 +988,7 @@ pub fn try_read_session_file(
         name == primary || name == filename || name.ends_with(&suffix)
     })
     .map_err(|err| format!("{}: {err}", storage.display()))?;
-    if let Some((_, bytes)) = members
-        .iter()
-        .find(|(name, _)| normalize_member(name) == primary)
-    {
-        return Ok(Some(bytes.clone()));
-    }
-    // Bare-name and suffix matches are only safe when the archive holds one
-    // session tree — a stray root-level file can't stand in for a sibling's.
-    if roots.len() > 1 {
-        return Ok(None);
-    }
-    if let Some((_, bytes)) = members
-        .iter()
-        .find(|(name, _)| normalize_member(name) == filename)
-    {
-        return Ok(Some(bytes.clone()));
-    }
-    Ok(members.into_iter().find_map(|(name, bytes)| {
-        let name = normalize_member(&name);
-        // The fallback exists for the nested `sess/sess/` layout —
-        // deeper paths are per-run files, not the session marker.
-        (name.ends_with(&suffix) && name.split('/').count() <= 3).then_some(bytes)
-    }))
+    Ok(pick_archive_member(&members, &roots, session_id, filename))
 }
 
 /// Timeslice files scoped to `session_id`. A directory storage walks only
@@ -761,18 +1188,15 @@ pub(crate) fn archive_identity(path: &Path) -> Option<(String, &'static str)> {
 /// or the one holding a session marker when extra entries are present.
 fn zip_session_dir(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let archive = zip::ZipArchive::new(BufReader::new(file)).ok()?;
     let mut tops = std::collections::HashSet::new();
     let mut markers = std::collections::HashSet::new();
     let mut flat = false;
-    for index in 0..archive.len() {
-        let Ok(entry) = archive.by_index(index) else {
+    for raw in archive.file_names() {
+        let Ok(raw) = raw else {
             continue;
         };
-        let Ok(name) = entry.name() else {
-            continue;
-        };
-        let name = normalize_member(&name);
+        let name = normalize_member(&raw);
         let Some((top, _)) = name.split_once('/') else {
             flat = true;
             continue;
@@ -912,13 +1336,7 @@ pub(crate) fn list_timeslice_paths(storage: &Path) -> Vec<(i64, PathBuf)> {
     if !storage.is_dir() {
         return Vec::new();
     }
-    let _ = refresh_slice(storage);
-    slice_watches()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(storage)
-        .map(|hit| hit.paths.clone())
-        .unwrap_or_default()
+    refresh_slice(storage).1
 }
 
 struct SliceWatch {
@@ -941,12 +1359,12 @@ fn slice_watches() -> &'static Mutex<HashMap<PathBuf, SliceWatch>> {
 /// ponytail: metadata only, so a same-size rewrite in the same timestamp tick
 /// is missed. Hash a prefix if that shows up. 32 sessions stay remembered.
 pub fn timeslice_stamp(storage: &Path) -> u128 {
-    refresh_slice(storage)
+    refresh_slice(storage).0
 }
 
-fn refresh_slice(storage: &Path) -> u128 {
+fn refresh_slice(storage: &Path) -> (u128, Vec<(i64, PathBuf)>) {
     if !storage.is_dir() {
-        return meta_stamp(storage);
+        return (meta_stamp(storage), Vec::new());
     }
     let key = storage.to_path_buf();
     if let Some(hit) = slice_watches()
@@ -963,7 +1381,7 @@ fn refresh_slice(storage: &Path) -> u128 {
                 .iter()
                 .all(|(path, stamp)| meta_stamp(path) == *stamp)
         {
-            return hit.stamp;
+            return (hit.stamp, hit.paths.clone());
         }
     }
     let mut found = Vec::new();
@@ -988,7 +1406,7 @@ fn refresh_slice(storage: &Path) -> u128 {
         &mut failed,
     );
     found.sort_by_key(|item| timeslice_key(&item.0));
-    let paths = found
+    let paths: Vec<(i64, PathBuf)> = found
         .iter()
         .map(|(name, path, _)| {
             let dir_end = name.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
@@ -1019,7 +1437,7 @@ fn refresh_slice(storage: &Path) -> u128 {
     // would freeze the missing subtree out until the recorded paths change,
     // and for a finished session they never do.
     if failed {
-        return stamp;
+        return (stamp, paths);
     }
     let mut cache = slice_watches()
         .lock()
@@ -1034,11 +1452,11 @@ fn refresh_slice(storage: &Path) -> u128 {
         SliceWatch {
             dirs,
             files,
-            paths,
+            paths: paths.clone(),
             stamp,
         },
     );
-    stamp
+    (stamp, paths)
 }
 
 pub(crate) fn meta_stamp(path: &Path) -> u128 {
@@ -1128,30 +1546,36 @@ fn archive_members(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, 
 
 fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|err| err.to_string())?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(file)).map_err(|err| err.to_string())?;
     let mut out = Vec::new();
     let mut roots = std::collections::BTreeSet::new();
-    let mut total = 0u64;
+    let mut wanted = Vec::new();
     for index in 0..archive.len() {
+        let Some(Ok(raw)) = archive.name_for_index(index) else {
+            continue;
+        };
+        if raw.ends_with('/') || raw.ends_with('\\') {
+            continue;
+        }
+        // Dedup and `want` must see the same normalized name the consumers
+        // do — raw-name dedup let "a\b" and "a/b" survive as two entries
+        // and served the stale first instead of the winning last.
+        let name = normalize_member(&raw);
+        if let Some(root) = member_root(&name) {
+            roots.insert(root);
+        }
+        if want(&name) {
+            wanted.push((index, name));
+        }
+    }
+    let mut total = 0u64;
+    for (index, name) in wanted {
         // One unsupported-compression or undecodable member must not brick
         // every read — the discovery peek skips them the same way.
         let Ok(mut entry) = archive.by_index(index) else {
             continue;
         };
         if entry.is_dir() {
-            continue;
-        }
-        let Ok(name) = entry.name().map(|name| name.into_owned()) else {
-            continue;
-        };
-        // Dedup and `want` must see the same normalized name the consumers
-        // do — raw-name dedup let "a" and "a/b" survive as two entries
-        // and served the stale first instead of the winning last.
-        let name = normalize_member(&name);
-        if let Some(root) = member_root(&name) {
-            roots.insert(root);
-        }
-        if !want(&name) {
             continue;
         }
         // Bound the allocation by the remaining aggregate budget — reading a
@@ -1174,7 +1598,7 @@ fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String>
 }
 
 fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
-    let file = File::open(path).map_err(|err| err.to_string())?;
+    let file = BufReader::new(File::open(path).map_err(|err| err.to_string())?);
     let name = file_name(path).unwrap_or_default().to_ascii_lowercase();
     let decoder: Box<dyn Read> = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Box::new(flate2::read::GzDecoder::new(file))
@@ -1657,10 +2081,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let storage = root.join("sess");
         fs::create_dir_all(storage.join("layer-0")).unwrap();
+        let dir_mtime = fs::metadata(storage.join("layer-0"))
+            .ok()
+            .and_then(|meta| meta.modified().ok());
         let first = timeslice_stamp(&storage);
-        // The watch is mtime-based — outlast coarse-granularity filesystems so
-        // the new run directory's timestamp visibly differs from `first`.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // The watch is mtime-based — wait only until the filesystem clock
+        // advances past `dir_mtime` (a few ms on NTFS/ext4, up to 1.2s on
+        // 1-second filesystems).
+        let tick_probe = root.join(".tick");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < deadline {
+            let _ = fs::write(&tick_probe, b"");
+            let now_mtime = fs::metadata(&tick_probe)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            let _ = fs::remove_file(&tick_probe);
+            if now_mtime.is_some() && now_mtime != dir_mtime {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         fs::create_dir_all(storage.join("layer-0/run-0")).unwrap();
         fs::write(
             storage.join("layer-0/run-0/timeslice_data_device_units.csv"),

@@ -372,7 +372,7 @@ export default function App() {
   // a re-sort permutes order without touching rows, so key on displayIds.
   // A rows array rebuilt in place (checkbox toggle, note commit) keeps the
   // sequence and must not wipe the highlight.
-  const rowKey = displayIds.join("\0");
+  const rowKey = useMemo(() => displayIds.join("\0"), [displayIds]);
   const [prevKey, setPrevKey] = useState(rowKey);
   if (prevKey !== rowKey) {
     setPrevKey(rowKey);
@@ -620,6 +620,15 @@ export default function App() {
         if (roots.length === 0) {
           return;
         }
+        // Show the cached catalog right away so massive or slow locations do
+        // not leave the session list blank while indexing refreshes.
+        const initialEpoch = catalogEpoch.current;
+        await pullCatalog(initialEpoch).catch((error: unknown) => {
+          logError(error);
+        });
+        if (!active || catalogEpoch.current !== initialEpoch) {
+          return;
+        }
         await indexMany(roots);
       })
       .catch((error: unknown) => {
@@ -633,7 +642,7 @@ export default function App() {
       libraryToken.current = {};
       cancelAnimationFrame(frame);
     };
-  }, [indexMany]);
+  }, [indexMany, pullCatalog]);
 
   useEffect(() => {
     const node = host.current;

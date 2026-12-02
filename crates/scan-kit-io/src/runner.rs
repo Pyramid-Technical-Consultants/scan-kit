@@ -229,7 +229,11 @@ pub fn read_status(has_plan: bool, dest: &str) -> Result<Value, String> {
             live.session_id = id;
         }
     }
-    if let Err(err) = refresh(live, Duration::from_millis(500)) {
+    #[cfg(test)]
+    const REFRESH_TIMEOUT: Duration = Duration::from_millis(50);
+    #[cfg(not(test))]
+    const REFRESH_TIMEOUT: Duration = Duration::from_millis(500);
+    if let Err(err) = refresh(live, REFRESH_TIMEOUT) {
         // A stalled pong write near the deadline can fault a healthy socket
         // once — only consecutive failures mean it is dead. Evicting then
         // lets the next poll report the disconnected state instead of
@@ -676,11 +680,15 @@ fn poll_keys(
 }
 
 fn open_socket(host: &str) -> Result<WebSocket<DeadlineStream>, String> {
+    #[cfg(test)]
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+    #[cfg(not(test))]
+    const RETRY_DELAY: Duration = Duration::from_millis(500);
     let endpoint = normalize_host(host)?;
     let mut last = "connection failed".to_owned();
     for attempt in 0..2 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(RETRY_DELAY);
         }
         match dial(&endpoint) {
             Ok(socket) => return Ok(socket),
@@ -1786,7 +1794,16 @@ mod tests {
         let short = http(&format!("http://{host}/short-body"), "GET", None).unwrap_err();
         assert!(short.contains("2 of 4"));
         assert!(http("http://not a host/x", "GET", None).is_err());
-        let refused = open_socket("127.0.0.1:1").unwrap_err();
+        let drop_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_port = drop_listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = drop_listener.accept() {
+                    drop(stream);
+                }
+            }
+        });
+        let refused = open_socket(&format!("127.0.0.1:{drop_port}")).unwrap_err();
         assert!(!refused.is_empty());
     }
 
@@ -1945,6 +1962,7 @@ mod tests {
 
     #[test]
     fn a_disconnect_marks_a_connect_in_flight() {
+        let _live_guard = LIVE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         // A disconnect during the open phase must land — the generation the
         // connect snapshotted at entry can no longer match at install time.
         let before = DISCONNECTS.load(Ordering::Acquire);

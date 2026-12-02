@@ -1836,7 +1836,7 @@ mod tests {
                 .expect("inputs");
             let run = scan_kit_io::patient_view::transport(
                 &inputs,
-                Some(&mut |job| crate::mc::run_mc(job).map_err(|err| err.to_string())),
+                Some(&|job| crate::mc::run_mc(job).map_err(|err| err.to_string())),
             )
             .expect("transport");
             let metrics = scan_kit_io::patient_view::metrics(&inputs, &run, &serde_json::json!({}));

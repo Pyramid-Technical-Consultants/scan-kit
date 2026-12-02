@@ -57,6 +57,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(async () => null),
 }));
 
+vi.mock("./index.css", () => ({}));
+
 vi.mock("@/wasm/scan_kit_plot.js", () => ({
   default: async () => undefined,
   WebPlot: { create: async () => ({}) },

@@ -84,7 +84,7 @@ export async function driveTask(
     if (!acceptReport(parsed.report, started.task, started.generation)) {
       misses += 1;
       if (!parsed.report.finished && misses < 8) {
-        await new Promise((resolve) => window.setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 40));
         continue;
       }
       throw new Error("the task was cancelled or superseded");
@@ -113,6 +113,6 @@ export async function driveTask(
     // An unpaced loop spins thousands of IPC round-trips per second for the
     // task's whole duration — each one serializes a report and schedules a
     // setState. 40 ms keeps progress live without saturating the bridge.
-    await new Promise((resolve) => window.setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 40));
   }
 }

@@ -59,8 +59,15 @@ pub async fn request_device() -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
 #[cfg(not(target_arch = "wasm32"))]
 fn native_gpu() -> Result<&'static render::PlotGpu, GpuError> {
     // Cache only successes — a transient request_device failure must not be
-    // remembered as NoAdapter for the rest of the process.
+    // remembered as NoAdapter for the rest of the process. Serialize the
+    // cold-start init so parallel callers/tests do not build N duplicate
+    // GPU devices at once.
     static GPU: std::sync::OnceLock<render::PlotGpu> = std::sync::OnceLock::new();
+    static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(gpu) = GPU.get() {
+        return Ok(gpu);
+    }
+    let _opening = OPENING.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(gpu) = GPU.get() {
         return Ok(gpu);
     }

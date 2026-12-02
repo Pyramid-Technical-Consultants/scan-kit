@@ -45,19 +45,22 @@ pub use volumetric::volumetric;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use scan_kit_core::{
     merge_session_geom, parse_termination_summary_text, SessionMeta, ToolKind, ToolSpec,
 };
 use serde_json::{json, Value};
 
-use columns::map_geom_from_spots;
 use discover::Discovered;
 use store::{
     backfill_blank_notes, data_dirs, delete_missing, delete_missing_exams, ensure_library,
     exam_rows, forget_data_dir, import_legacy, last_main_tab, library_id, library_rows,
-    record_meta, remember_data_dir, set_last_main_tab, set_note, set_selected, sync_entry,
-    upsert_exam, window_geometry, with_store, Cache,
+    remember_data_dir, set_last_main_tab, set_note, set_selected, upsert_exam, window_geometry,
+    with_store,
 };
 
 const TOOLS: &[ToolSpec] = &[
@@ -1129,12 +1132,20 @@ pub fn index_library(
     // A forget_data_dir that lands during the walk must not be resurrected
     // by this index's commit — remember whether the root was registered
     // before the scan started; first-time adds are absent at both reads.
-    let was_member = store::locked(|| data_dirs(conn))?
-        .iter()
-        .any(|dir| dir == &root);
+    let (was_member, zip_cache) = store::locked(|| {
+        let member = data_dirs(conn)?.iter().any(|dir| dir == &root);
+        let zips = if matches!(opened, location::Opened::Local(_)) {
+            store::cached_zips(conn, &root)?
+        } else {
+            Default::default()
+        };
+        Ok((member, zips))
+    })?;
     let found = match &opened {
         location::Opened::Local(path) => {
-            discover::discover(path, &mut |done, total| keep(done, total, None))?
+            discover::discover_with_cache(path, &zip_cache, &mut |done, total| {
+                keep(done, total, None)
+            })?
         }
         location::Opened::Remote(url) => {
             location::discover_remote(url, &mut |done, total| keep(done, total, None))?
@@ -1143,18 +1154,8 @@ pub fn index_library(
     // Remote fingerprints stat each session over a fresh connection —
     // compute them before STORE_LOCK so the write tx below stays short.
     let total = found.entries.len() as u64;
-    let mut fingerprints = Vec::with_capacity(found.entries.len());
-    for entry in &found.entries {
-        fingerprints.push(discover::storage_fingerprint(
-            &entry.storage_path,
-            &entry.session_id,
-        ));
-        // A remote fingerprint opens a connection per session - cancel must
-        // land between them, not only after the whole phase.
-        if !keep(fingerprints.len() as u64, total, None) {
-            return Err("cancelled".into());
-        }
-    }
+    let is_local = matches!(opened, location::Opened::Local(_));
+    let fingerprints = compute_fingerprints(&found.entries, is_local, total, keep)?;
     let places = found
         .entries
         .iter()
@@ -1173,7 +1174,7 @@ pub fn index_library(
         // hydrate does file/network IO — inside the transaction a remote
         // library could hold the write lock for minutes and every other
         // process's write (a note, window geometry) would hit busy_timeout.
-        // record_meta afterwards autocommits per entry, and a checked=0 row
+        // record_meta afterwards commits in batches, and a checked=0 row
         // left by a cancel rehydrates on the next sync.
         // Immediate like the scanner paths — a future SELECT-first edit must
         // not reopen the read-modify-write window this transaction closes.
@@ -1207,12 +1208,7 @@ pub fn index_library(
             upsert_exam(&tx, lib_id, exam)?;
         }
         remember_data_dir(&tx, &root)?;
-        let mut pending = HashSet::new();
-        for (index, entry) in found.entries.iter().enumerate() {
-            if let Cache::Hydrate = sync_entry(&tx, lib_id, entry, fingerprints[index])? {
-                pending.insert(index);
-            }
-        }
+        let pending = store::sync_entries(&tx, lib_id, &found.entries, &fingerprints)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok((lib_id, pending))
     })?;
@@ -1229,7 +1225,7 @@ pub fn index_library(
             return Err("cancelled".into());
         }
         location::replace_sessions(&root, &places, !walk_failed);
-        publish_catalog(conn)
+        refresh_catalog_bindings(conn)
     })?;
     // Both read legacy JSON off disk — autocommit after commit so a
     // stalled share can't sit inside the write lock. Fill-blanks only and
@@ -1237,48 +1233,91 @@ pub fn index_library(
     // committed scan or skip the publish above: demote to retry-next-scan.
     // Prefetch the legacy JSON before the locked apply — same stalled-
     // share rule as the invoke arms.
-    let legacy = store::legacy_files(Path::new(&root));
-    store::locked(|| {
-        let _ = import_legacy(conn, lib_id, Path::new(&root), Some(&legacy));
-        let _ = backfill_blank_notes(conn, lib_id, legacy.notes());
-        Ok(())
-    })?;
+    if is_local {
+        let legacy = store::legacy_files(Path::new(&root));
+        store::locked(|| {
+            let _ = import_legacy(conn, lib_id, Path::new(&root), Some(&legacy));
+            let _ = backfill_blank_notes(conn, lib_id, legacy.notes());
+            Ok(())
+        })?;
+    }
     if !keep(0, total, None) {
         return Err("cancelled".into());
     }
-    for (index, entry) in found.entries.iter().enumerate() {
-        if pending.contains(&index) {
-            // hydrate does file/network IO — outside the lock; the write is
-            // a short autocommit on the shared connection.
-            let (meta, readable) = hydrate(entry, fingerprints[index]);
-            store::locked(|| {
-                record_meta(
-                    conn,
-                    lib_id,
-                    entry,
-                    meta.as_ref(),
-                    readable,
-                    fingerprints[index],
-                )
-            })?;
-        }
-        let done = (index as u64) + 1;
-        // library_rows lists everything indexed so far — per entry that is
-        // O(n²). Refresh the preview on a stride; progress still ticks every
-        // entry and the final result carries the full row set.
-        let preview = if index % 16 == 0 {
-            Some(store::locked(|| {
-                Ok(json!({
-                    "root": root,
-                    "rows": library_rows(conn, lib_id)?,
-                    "selected": [],
-                }))
-            })?)
-        } else {
-            None
-        };
-        if !keep(done, total, preview.as_ref()) {
+    if pending.is_empty() {
+        if total > 0 && !keep(total, total, None) {
             return Err("cancelled".into());
+        }
+    } else if is_local {
+        let mut last_preview = Instant::now();
+        let mut hydrated = 0u64;
+        let cached_count = total.saturating_sub(pending.len() as u64);
+        for chunk in pending.chunks(64) {
+            let results = hydrate_local_chunk(&found.entries, &fingerprints, chunk);
+            store::locked(|| {
+                let batch: Vec<(&Discovered, Option<SessionMeta>, bool, Option<(i64, i64)>)> =
+                    chunk
+                        .iter()
+                        .zip(results)
+                        .map(|(&idx, (meta, readable))| {
+                            (&found.entries[idx], meta, readable, fingerprints[idx])
+                        })
+                        .collect();
+                store::record_meta_batch(conn, lib_id, &batch)
+            })?;
+            hydrated += chunk.len() as u64;
+            let done = (cached_count + hydrated).min(total);
+            let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
+                last_preview = Instant::now();
+                Some(store::locked(|| {
+                    Ok(json!({
+                        "root": root,
+                        "rows": library_rows(conn, lib_id)?,
+                        "selected": [],
+                    }))
+                })?)
+            } else {
+                None
+            };
+            if !keep(done, total, preview.as_ref()) {
+                return Err("cancelled".into());
+            }
+        }
+    } else {
+        let mut last_preview = Instant::now();
+        let mut hydrated = 0u64;
+        let cached_count = total.saturating_sub(pending.len() as u64);
+        for chunk in pending.chunks(16) {
+            let mut batch = Vec::with_capacity(chunk.len());
+            for &idx in chunk {
+                let entry = &found.entries[idx];
+                let (meta, readable) = hydrate_remote(entry, fingerprints[idx]);
+                batch.push((entry, meta, readable, fingerprints[idx]));
+                hydrated += 1;
+                let done = (cached_count + hydrated).min(total);
+                if !keep(done, total, None) {
+                    // Flush what we hydrated so far before cancelling.
+                    let _ = store::locked(|| store::record_meta_batch(conn, lib_id, &batch));
+                    return Err("cancelled".into());
+                }
+            }
+            store::locked(|| store::record_meta_batch(conn, lib_id, &batch))?;
+            let done = (cached_count + hydrated).min(total);
+            let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
+                last_preview = Instant::now();
+                Some(store::locked(|| {
+                    Ok(json!({
+                        "root": root,
+                        "rows": library_rows(conn, lib_id)?,
+                        "selected": [],
+                    }))
+                })?)
+            } else {
+                None
+            };
+            if !keep(done, total, preview.as_ref()) {
+                return Err("cancelled".into());
+            }
         }
     }
     let (rows, selected) = store::locked(|| {
@@ -1300,6 +1339,106 @@ pub fn index_library(
     Ok(
         json!({ "root": root, "rows": rows, "selected": selected, "skipped": skipped, "walk_failed": walk_failed }),
     )
+}
+
+fn compute_fingerprints(
+    entries: &[Discovered],
+    is_local: bool,
+    total: u64,
+    keep: &mut dyn FnMut(u64, u64, Option<&Value>) -> bool,
+) -> Result<Vec<Option<(i64, i64)>>, String> {
+    let mut fingerprints = Vec::with_capacity(entries.len());
+    if is_local && entries.len() >= 16 {
+        for chunk in entries.chunks(128) {
+            let workers = discover::io_workers(chunk.len());
+            let cursor = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<(i64, i64)>>> =
+                (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = chunk.get(idx) else { break };
+                        let fp = discover::entry_fingerprint(entry);
+                        *slots[idx].lock().unwrap_or_else(|err| err.into_inner()) = fp;
+                    });
+                }
+            });
+            for slot in slots {
+                fingerprints.push(slot.into_inner().unwrap_or_else(|err| err.into_inner()));
+            }
+            if !keep(fingerprints.len() as u64, total, None) {
+                return Err("cancelled".into());
+            }
+        }
+        return Ok(fingerprints);
+    }
+    for entry in entries {
+        let fp = if is_local {
+            discover::entry_fingerprint(entry)
+        } else {
+            discover::storage_fingerprint(&entry.storage_path, &entry.session_id)
+        };
+        fingerprints.push(fp);
+        // A remote fingerprint opens a connection per session - cancel must
+        // land between them, not only after the whole phase.
+        if !keep(fingerprints.len() as u64, total, None) {
+            return Err("cancelled".into());
+        }
+    }
+    Ok(fingerprints)
+}
+
+fn hydrate_local_chunk(
+    entries: &[Discovered],
+    fingerprints: &[Option<(i64, i64)>],
+    chunk: &[usize],
+) -> Vec<(Option<SessionMeta>, bool)> {
+    if chunk.len() < 4 {
+        return chunk
+            .iter()
+            .map(|&idx| hydrate_local(&entries[idx], fingerprints[idx]))
+            .collect();
+    }
+    let workers = discover::io_workers(chunk.len());
+    let cursor = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<(Option<SessionMeta>, bool)>>> =
+        (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&idx) = chunk.get(pos) else { break };
+                let result = hydrate_local(&entries[idx], fingerprints[idx]);
+                *slots[pos].lock().unwrap_or_else(|err| err.into_inner()) = Some(result);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|err| err.into_inner())
+                .unwrap_or((None, false))
+        })
+        .collect()
+}
+
+fn refresh_catalog_bindings(conn: &rusqlite::Connection) -> Result<(), String> {
+    let locations = data_dirs(conn)?;
+    let mut used_sessions = HashSet::new();
+    let mut places = Vec::new();
+    for root in &locations {
+        let Some(lib_id) = library_id(conn, root)? else {
+            continue;
+        };
+        for (folder_id, place) in store::session_bindings(conn, lib_id)? {
+            let key = catalog_key(&folder_id, &place, &mut used_sessions);
+            places.push((key, root.clone(), place, folder_id));
+        }
+    }
+    location::replace_catalog(&places);
+    Ok(())
 }
 
 fn publish_catalog(conn: &rusqlite::Connection) -> Result<Value, String> {
@@ -1393,10 +1532,62 @@ pub fn remember_password(spec: &str, password: &str) {
     location::remember_password(spec, password);
 }
 
-fn hydrate(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMeta>, bool) {
+fn hydrate_local(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMeta>, bool) {
     // Tri-state reads: a transient failure is not absence — sealing NULL or
     // partial metadata under the fingerprint would never heal, because a
     // permissions fix does not move the probed mtimes.
+    let (meta, reads_failed) = discover::with_local_session_files(entry, |read| {
+        let summary = read("termination_summary.txt");
+        let mut reads_failed = summary.is_err();
+        let mut meta = summary.ok().flatten().map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            parse_termination_summary_text(&text)
+        });
+        if geom_incomplete(meta.as_ref()) {
+            let mut extent = None;
+            let mut layers = None;
+            for name in ["input_map.csv", "spot_data.csv"] {
+                if extent.is_some() && layers.is_some() {
+                    break;
+                }
+                let bytes = match read(name) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        reads_failed = true;
+                        continue;
+                    }
+                };
+                let (file_extent, file_layers) = columns::geom_from_csv(&bytes);
+                if extent.is_none() {
+                    extent = file_extent;
+                }
+                if layers.is_none() {
+                    layers = file_layers;
+                }
+            }
+            meta = merge_session_geom(meta, extent, layers);
+        }
+        (meta, reads_failed)
+    });
+    // A None meta is ambiguous: a reachable storage path without a summary is
+    // a legitimate absence, but an unreachable one is a transient failure —
+    // the fingerprint stat is the same probe sync_entry already pays for.
+    let fresh = discover::entry_fingerprint(entry);
+    // Meta hydrated after the fingerprint stat can describe newer bytes than
+    // the row certifies — a moved file stays retryable instead of sealing
+    // stale meta under the old fingerprint.
+    // A NULL-stamped row sealing on another failed stat (None == None)
+    // certifies no bytes at all — only a real fingerprint may seal.
+    // Stat-ok is not read-ok (locked zip, remote auth flap): any transient
+    // read failure keeps the row retryable instead of sealing partial or
+    // NULL meta. Files definitively absent need no proof — their later
+    // appearance moves the fingerprint's probes and reopens the row.
+    let readable = stamped.is_some() && fresh == stamped && !reads_failed;
+    (meta, readable)
+}
+
+fn hydrate_remote(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMeta>, bool) {
     let summary = discover::try_read_session_file(
         &entry.storage_path,
         &entry.session_id,
@@ -1408,23 +1599,11 @@ fn hydrate(entry: &Discovered, stamped: Option<(i64, i64)>) -> (Option<SessionMe
         parse_termination_summary_text(&text)
     });
     if geom_incomplete(meta.as_ref()) {
-        let (extent, layers, geom_failed) = map_geom_from_spots(entry);
+        let (extent, layers, geom_failed) = columns::map_geom_from_spots(entry);
         reads_failed |= geom_failed;
         meta = merge_session_geom(meta, extent, layers);
     }
-    // A None meta is ambiguous: a reachable storage path without a summary is
-    // a legitimate absence, but an unreachable one is a transient failure —
-    // the fingerprint stat is the same probe sync_entry already pays for.
     let fresh = discover::storage_fingerprint(&entry.storage_path, &entry.session_id);
-    // Meta hydrated after the fingerprint stat can describe newer bytes than
-    // the row certifies — a moved file stays retryable instead of sealing
-    // stale meta under the old fingerprint.
-    // A NULL-stamped row sealing on another failed stat (None == None)
-    // certifies no bytes at all — only a real fingerprint may seal.
-    // Stat-ok is not read-ok (locked zip, remote auth flap): any transient
-    // read failure keeps the row retryable instead of sealing partial or
-    // NULL meta. Files definitively absent need no proof — their later
-    // appearance moves the fingerprint's probes and reopens the row.
     let readable = stamped.is_some() && fresh == stamped && !reads_failed;
     (meta, readable)
 }
@@ -2467,6 +2646,76 @@ Layer delivery: 27/27
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn parallel_library_index_hydrates_dirs_and_zips_and_reuses_cache() {
+        let root = workspace("parallel-index");
+        let lib = root.join("lib");
+        let db = root.join("test.sqlite");
+        fs::create_dir_all(&lib).unwrap();
+        let map = b"#NO,ENERGY(MeV),X_POSITION(mm),Y_POSITION(mm),LAYER_ID\n0,100,-10,5,0\n1,120,15,-5,1\n";
+        let summary = b"Configuration name: ParallelCfg\nRoom number: 3\n";
+        for i in 0..20 {
+            let sid = format!("dir_{i:02}");
+            let dir = lib.join(&sid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("input_map.csv"), map).unwrap();
+            fs::write(dir.join("termination_summary.txt"), summary).unwrap();
+        }
+        for i in 0..6 {
+            let inner = format!("zip_inner_{i:02}");
+            let zip_path = lib.join(format!("archive_{i:02}.zip"));
+            discover::write_zip(
+                &zip_path,
+                &[
+                    (&format!("{inner}/input_map.csv"), map),
+                    (&format!("{inner}/termination_summary.txt"), summary),
+                    (
+                        &format!("{inner}/layer-0/run-0/timeslice_data_device_units.csv"),
+                        b"t,x\n0,1\n",
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        let cold = open_library(&db, &lib).unwrap();
+        let cold_rows = cold["rows"].as_array().unwrap();
+        assert_eq!(cold_rows.len(), 26);
+        let zip_row = cold_rows
+            .iter()
+            .find(|r| r["session_id"] == "zip_inner_03")
+            .unwrap();
+        assert_eq!(zip_row["config"], "ParallelCfg");
+        assert_eq!(zip_row["layers_value"], 2);
+        assert_eq!(zip_row["extent_value"], 25.0);
+
+        let warm = open_library(&db, &lib).unwrap();
+        assert_eq!(warm["rows"], cold["rows"]);
+
+        // Rewriting a zip with a different inner session id invalidates the zip cache.
+        let rewritten = lib.join("archive_00.zip");
+        discover::write_zip(
+            &rewritten,
+            &[
+                ("renamed_inner/input_map.csv", map),
+                (
+                    "renamed_inner/termination_summary.txt",
+                    b"Configuration name: UpdatedCfg\n",
+                ),
+            ],
+        )
+        .unwrap();
+        let after = open_library(&db, &lib).unwrap();
+        let after_rows = after["rows"].as_array().unwrap();
+        assert_eq!(after_rows.len(), 26);
+        let updated = after_rows
+            .iter()
+            .find(|r| r["session_id"] == "renamed_inner")
+            .unwrap();
+        assert_eq!(updated["config"], "UpdatedCfg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn bdls_register_list_remove_roundtrip() {
         let root = workspace("bdls");
