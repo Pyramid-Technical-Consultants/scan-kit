@@ -5,7 +5,7 @@ import { createElement } from "react";
 import { toast } from "@/components/ui/toast";
 import { appendLog } from "@/debug-log";
 
-const logged = new Set<string>();
+const logged = new Map<string, object>();
 
 function textOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -32,9 +32,14 @@ export function notifyError(error: unknown, id?: string, popup = true): void {
   const key = id == null ? null : `${id}\0${text}`;
   if (key == null || !logged.has(key)) {
     if (key != null) {
-      logged.add(key);
+      const token = {};
+      logged.set(key, token);
       // The dedup entry dies with the toast; a recurring failure logs again.
-      setTimeout(() => logged.delete(key), 8000);
+      setTimeout(() => {
+        if (logged.get(key) === token) {
+          logged.delete(key);
+        }
+      }, 8000);
     }
     appendLog("ERROR", "app", text);
   }
@@ -82,7 +87,7 @@ export function dismissNotice(id?: string): void {
     logged.clear();
     return;
   }
-  for (const key of logged) {
+  for (const key of logged.keys()) {
     if (key.startsWith(`${id}\0`)) {
       logged.delete(key);
     }
