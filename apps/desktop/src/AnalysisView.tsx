@@ -1040,7 +1040,7 @@ export function AnalysisView({
           // would have kept. Cancelling now would drop that calculation and
           // leave the bar idle.
           queueMicrotask(() => {
-            if (taskId.current === id || issuedSeq.current > ticket) {
+            if (issuedSeq.current > ticket) {
               return;
             }
             void invoke("scan_kit_cancel", {

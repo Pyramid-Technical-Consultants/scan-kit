@@ -630,11 +630,11 @@ pub fn project(matrix: [f32; 16], point: [f32; 3], width: f32, height: f32) -> [
 /// 1-2-5 tick values that cover `lo` to `hi`.
 pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-    if !lo.is_finite() || !hi.is_finite() || hi - lo < 1.0e-6 {
+    if !lo.is_finite() || !hi.is_finite() || hi == lo {
         return vec![lo];
     }
     let raw = (hi - lo) / 4.0;
-    let mag = 10.0f32.powf(raw.abs().max(1.0e-20).log10().floor());
+    let mag = 10.0f32.powf(raw.abs().log10().floor());
     let residual = raw / mag;
     let nice = if residual < 1.5 {
         1.0
@@ -685,17 +685,16 @@ pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
     }
 }
 
-/// A short tick label.
+/// A short tick label. Display precision is shortest-round-trip precision —
+/// adjacent ticks must never collapse onto one misleading label.
 pub fn format_tick(value: f32) -> String {
     if !value.is_finite() {
         return String::new();
     }
-    if value.abs() < 1.0e6 && (value.abs() >= 100.0 || (value - value.round()).abs() < 1.0e-3) {
-        format!("{}", value.round() as i64)
-    } else if value.abs() >= 10.0 {
-        format!("{value:.1}")
+    if value != 0.0 && (value.abs() < 0.01 || value.abs() >= 1.0e6) {
+        format!("{value:e}")
     } else {
-        format!("{value:.2}")
+        format!("{value}")
     }
 }
 
@@ -821,5 +820,39 @@ mod tests {
         let out = ticks(1.7e9, 1.7e9 + 200.0);
         let unique: std::collections::HashSet<u32> = out.iter().map(|v| v.to_bits()).collect();
         assert_eq!(unique.len(), out.len(), "duplicate ticks: {out:?}");
+    }
+
+    #[test]
+    fn nanometer_scale_ticks_cover_the_axis() {
+        let out = ticks(0.0, 1.0e-9);
+        assert!(out.len() > 1, "ticks collapsed for a small span: {out:?}");
+        assert_eq!(out.first(), Some(&0.0));
+        assert!((out.last().unwrap() - 1.0e-9).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn small_nonzero_tick_labels_keep_significant_digits() {
+        for value in [2.0e-6, -4.0e-10] {
+            let label = format_tick(value);
+            let parsed: f32 = label
+                .parse()
+                .unwrap_or_else(|_| panic!("unparseable tick label {label:?}"));
+            assert!(
+                (parsed - value).abs() / value.abs() < 0.1,
+                "label {label:?} lost {value}"
+            );
+        }
+        assert_eq!(format_tick(0.0), "0");
+    }
+
+    #[test]
+    fn adjacent_small_scale_tick_labels_stay_distinct() {
+        let labels: Vec<String> = ticks(0.01, 0.02)
+            .iter()
+            .map(|tick| format_tick(*tick))
+            .collect();
+        let unique: std::collections::HashSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "duplicate labels: {labels:?}");
+        assert!(labels.iter().any(|label| label == "0.014"), "{labels:?}");
     }
 }

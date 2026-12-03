@@ -1054,6 +1054,75 @@ it("keeps the replacement calculation when an older start finishes late", async 
   }
 });
 
+it("cancels a superseded start that reuses a finished task id", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  const waiters: Array<() => void> = [];
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "scan_kit_cancel") {
+        return null;
+      }
+      if (command === "scan_kit_start") {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+        return { task: 1, generation: 2 };
+      }
+      return original?.call(invokeMock, command);
+    });
+    invokeMock.mockClear();
+    const monteCarlo = [...host.querySelectorAll("button")].find((node) =>
+      node.textContent?.includes("Monte Carlo"),
+    );
+    const histories = [...host.querySelectorAll("button")].find((node) => node.textContent === "5e7");
+    await act(async () => {
+      monteCarlo?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(waiters).toHaveLength(1);
+    await act(async () => {
+      histories?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      waiters[0]?.();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      root?.unmount();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const cancels = invokeMock.mock.calls.filter(([name]) => name === "scan_kit_cancel");
+    expect(cancels).toContainEqual([
+      "scan_kit_cancel",
+      { task: 1, generation: 2 },
+    ]);
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
 it("does not queue another calculation for the choice already showing", async () => {
   const host = document.createElement("div");
   document.body.append(host);

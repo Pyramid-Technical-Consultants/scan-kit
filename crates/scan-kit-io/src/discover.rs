@@ -815,6 +815,7 @@ fn pick_archive_member(
     filename: &str,
 ) -> Option<Vec<u8>> {
     let primary = format!("{session_id}/{filename}");
+    let nested = format!("/{session_id}/{filename}");
     let suffix = format!("/{filename}");
     if let Some((_, bytes)) = members
         .iter()
@@ -822,8 +823,17 @@ fn pick_archive_member(
     {
         return Some(bytes.clone());
     }
-    // Bare-name and suffix matches are only safe when the archive holds one
-    // session tree — a stray root-level file can't stand in for a sibling's.
+    // An immediate parent equal to the session id is explicit even inside a
+    // wrapper (`outer/sess/file`), so sibling trees cannot steal that member.
+    if let Some((_, bytes)) = members.iter().find(|(name, _)| {
+        let name = normalize_member(name);
+        name.ends_with(&nested) && name.split('/').count() <= 3
+    }) {
+        return Some(bytes.clone());
+    }
+    // Bare-name and shallow suffix matches are only safe when the archive
+    // holds one unlabelled tree — a stray root-level file can't stand in
+    // for a sibling's.
     if roots.len() > 1 {
         return None;
     }
@@ -835,9 +845,7 @@ fn pick_archive_member(
     }
     members.iter().find_map(|(name, bytes)| {
         let name = normalize_member(name);
-        // The fallback exists for the nested `sess/sess/` layout —
-        // deeper paths are per-run files, not the session marker.
-        (name.ends_with(&suffix) && name.split('/').count() <= 3).then(|| bytes.clone())
+        (name.ends_with(&suffix) && name.split('/').count() <= 2).then(|| bytes.clone())
     })
 }
 
@@ -902,25 +910,33 @@ pub(crate) fn with_local_session_files<T>(
                 let session_id = entry.session_id.as_str();
                 let mut read = |filename: &str| -> Result<Option<Vec<u8>>, String> {
                     let primary = format!("{session_id}/{filename}");
+                    let nested = format!("/{session_id}/{filename}");
                     let suffix = format!("/{filename}");
-                    let mut read_last = |indices: &[usize]| -> Option<Vec<u8>> {
+                    let mut read_last = |indices: &[usize]| -> Result<Option<Vec<u8>>, String> {
                         for &idx in indices.iter().rev() {
-                            let Ok(mut member) = archive.by_index(idx) else {
-                                continue;
-                            };
+                            let mut member = archive
+                                .by_index(idx)
+                                .map_err(|err| format!("{filename}: {err}"))?;
                             if member.is_dir() {
                                 continue;
                             }
-                            if let Ok(bytes) = read_capped(&mut member, filename, MAX_MEMBER_BYTES)
-                            {
-                                return Some(bytes);
-                            }
+                            return read_capped(&mut member, filename, MAX_MEMBER_BYTES)
+                                .map(Some)
+                                .map_err(|err| format!("{filename}: {err}"));
                         }
-                        None
+                        Ok(None)
                     };
                     if let Some((_, indices)) = candidates.iter().find(|(name, _)| *name == primary)
                     {
-                        if let Some(bytes) = read_last(indices) {
+                        if let Some(bytes) = read_last(indices)? {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                    if let Some((_, indices)) = candidates
+                        .iter()
+                        .find(|(name, _)| name.ends_with(&nested) && name.split('/').count() <= 3)
+                    {
+                        if let Some(bytes) = read_last(indices)? {
                             return Ok(Some(bytes));
                         }
                     }
@@ -930,13 +946,13 @@ pub(crate) fn with_local_session_files<T>(
                     if let Some((_, indices)) =
                         candidates.iter().find(|(name, _)| *name == filename)
                     {
-                        if let Some(bytes) = read_last(indices) {
+                        if let Some(bytes) = read_last(indices)? {
                             return Ok(Some(bytes));
                         }
                     }
                     for (name, indices) in &candidates {
-                        if name.ends_with(&suffix) && name.split('/').count() <= 3 {
-                            if let Some(bytes) = read_last(indices) {
+                        if name.ends_with(&suffix) && name.split('/').count() <= 2 {
+                            if let Some(bytes) = read_last(indices)? {
                                 return Ok(Some(bytes));
                             }
                         }
@@ -947,7 +963,7 @@ pub(crate) fn with_local_session_files<T>(
             }
         }
     }
-    let tar_result = read_tar(&entry.storage_path, &matches_hydrate_target)
+    let tar_result = read_tar(&entry.storage_path, &matches_hydrate_target, true)
         .map_err(|err| format!("{}: {err}", entry.storage_path.display()));
     match tar_result {
         Err(err) => {
@@ -983,7 +999,7 @@ pub fn try_read_session_file(
     let suffix = format!("/{filename}");
     // An archive that cannot be read at all is corrupt/unreadable storage —
     // every member is present-but-unreadable, not absent.
-    let (members, roots) = archive_members(storage, &|name| {
+    let (members, roots) = archive_members_strict(storage, &|name| {
         let name = normalize_member(name);
         name == primary || name == filename || name.ends_with(&suffix)
     })
@@ -1005,19 +1021,9 @@ pub fn read_timeslices_for(storage: &Path, session_id: &str) -> Vec<Vec<u8>> {
         found.sort_by_key(|member| timeslice_key(&member.0));
         return found.into_iter().map(|(_, bytes)| bytes).collect();
     }
-    let (mut members, roots) =
+    let (members, roots) =
         archive_members(storage, &|name| is_timeslice(&normalize_member(name))).unwrap_or_default();
-    let prefix = format!("{session_id}/");
-    if members
-        .iter()
-        .any(|(name, _)| normalize_member(name).starts_with(&prefix))
-    {
-        members.retain(|(name, _)| normalize_member(name).starts_with(&prefix));
-    } else if roots.len() > 1 {
-        // No member carries this session's prefix — a multi-tree archive
-        // can't tell which tree is this session's, a single flat tree can.
-        members.clear();
-    }
+    let mut members = scope_archive_timeslices(members, &roots, session_id);
     members.sort_by_key(|member| timeslice_key(&member.0));
     members.into_iter().map(|(_, bytes)| bytes).collect()
 }
@@ -1036,19 +1042,10 @@ pub fn read_timeslice_frames(storage: &Path, session_id: &str) -> Vec<(i64, Vec<
         // The dir branch already walks only the session dir; the archive
         // branch needs the same rule read_timeslices_for uses — a single
         // tree, or members under the session's own prefix.
-        let (mut members, roots) =
+        let (members, roots) =
             archive_members(storage, &|name| is_timeslice(&normalize_member(name)))
                 .unwrap_or_default();
-        let prefix = format!("{session_id}/");
-        if members
-            .iter()
-            .any(|(name, _)| normalize_member(name).starts_with(&prefix))
-        {
-            members.retain(|(name, _)| normalize_member(name).starts_with(&prefix));
-        } else if roots.len() > 1 {
-            members.clear();
-        }
-        members
+        scope_archive_timeslices(members, &roots, session_id)
     };
     members.sort_by_key(|member| timeslice_key(&member.0));
     members
@@ -1232,6 +1229,44 @@ fn is_timeslice(name: &str) -> bool {
     // Run-index prefixes ("000_timeslice_...") are real frame names —
     // match the leaf's suffix.
     normalize_member(name).ends_with("timeslice_data_device_units.csv")
+}
+
+fn timeslice_tree_owner(name: &str) -> Option<String> {
+    let normalized = normalize_member(name);
+    let parts: Vec<&str> = normalized.split('/').collect();
+    parts.windows(2).find_map(|pair| {
+        let owner = pair[0];
+        let next = pair[1];
+        (valid_session_id(owner)
+            && !owner.starts_with("layer-")
+            && !owner.starts_with("run-")
+            && (next.starts_with("layer-")
+                || next.starts_with("run-")
+                || next == "timeslice_data_device_units.csv"))
+            .then(|| owner.to_owned())
+    })
+}
+
+fn scope_archive_timeslices(
+    mut members: Vec<(String, Vec<u8>)>,
+    roots: &std::collections::BTreeSet<String>,
+    session_id: &str,
+) -> Vec<(String, Vec<u8>)> {
+    if members
+        .iter()
+        .any(|(name, _)| timeslice_tree_owner(name).as_deref() == Some(session_id))
+    {
+        members.retain(|(name, _)| timeslice_tree_owner(name).as_deref() == Some(session_id));
+    } else if members
+        .iter()
+        .any(|(name, _)| timeslice_tree_owner(name).is_some())
+        || roots.len() > 1
+    {
+        // A labelled foreign tree must not fall through the single-tree
+        // fallback just because its outer wrapper shares this session's name.
+        members.clear();
+    }
+    members
 }
 
 fn timeslice_key(name: &str) -> (i64, i64, String) {
@@ -1536,15 +1571,27 @@ fn member_root(name: &str) -> Option<String> {
 }
 
 fn archive_members(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
+    archive_members_mode(path, want, false)
+}
+
+fn archive_members_strict(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
+    archive_members_mode(path, want, true)
+}
+
+fn archive_members_mode(
+    path: &Path,
+    want: &dyn Fn(&str) -> bool,
+    strict: bool,
+) -> Result<Members, String> {
     let name = file_name(path).unwrap_or_default().to_ascii_lowercase();
     if name.ends_with(".zip") {
-        read_zip(path, want)
+        read_zip(path, want, strict)
     } else {
-        read_tar(path, want)
+        read_tar(path, want, strict)
     }
 }
 
-fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
+fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool, strict: bool) -> Result<Members, String> {
     let file = File::open(path).map_err(|err| err.to_string())?;
     let mut archive = zip::ZipArchive::new(BufReader::new(file)).map_err(|err| err.to_string())?;
     let mut out = Vec::new();
@@ -1565,15 +1612,23 @@ fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String>
             roots.insert(root);
         }
         if want(&name) {
-            wanted.push((index, name));
+            // A writer updating in place can carry the member twice — decode
+            // only the winning last copy, like extraction semantics.
+            if let Some(existing) = wanted.iter().position(|(_, have)| *have == name) {
+                wanted[existing].0 = index;
+            } else {
+                wanted.push((index, name));
+            }
         }
     }
     let mut total = 0u64;
     for (index, name) in wanted {
         // One unsupported-compression or undecodable member must not brick
         // every read — the discovery peek skips them the same way.
-        let Ok(mut entry) = archive.by_index(index) else {
-            continue;
+        let mut entry = match archive.by_index(index) {
+            Ok(entry) => entry,
+            Err(err) if strict => return Err(format!("{name}: {err}")),
+            Err(_) => continue,
         };
         if entry.is_dir() {
             continue;
@@ -1581,23 +1636,18 @@ fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String>
         // Bound the allocation by the remaining aggregate budget — reading a
         // full member first would spend the cap twice over. A corrupt member
         // loses only itself; zip entries decode independently.
-        let Ok(bytes) = read_capped(&mut entry, &name, MAX_MEMBER_BYTES.saturating_sub(total))
-        else {
-            continue;
+        let bytes = match read_capped(&mut entry, &name, MAX_MEMBER_BYTES.saturating_sub(total)) {
+            Ok(bytes) => bytes,
+            Err(err) if strict => return Err(err),
+            Err(_) => continue,
         };
         total = total.saturating_add(bytes.len() as u64);
-        // A writer updating in place can carry the member twice — last wins,
-        // like extraction semantics.
-        if let Some((_, have)) = out.iter_mut().find(|(have, _)| *have == name) {
-            *have = bytes;
-        } else {
-            out.push((name, bytes));
-        }
+        out.push((name, bytes));
     }
     Ok((out, roots))
 }
 
-fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
+fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool, strict: bool) -> Result<Members, String> {
     let file = BufReader::new(File::open(path).map_err(|err| err.to_string())?);
     let name = file_name(path).unwrap_or_default().to_ascii_lowercase();
     let decoder: Box<dyn Read> = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
@@ -1618,15 +1668,19 @@ fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String>
         // Same rule as the zip reader — one undecodable member must not
         // brick every read. A failed entry may leave the stream desynced,
         // so keep what was read and stop; a bad path skips just the member.
-        let Ok(mut entry) = entry else {
-            break;
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if strict => return Err(err.to_string()),
+            Err(_) => break,
         };
         let kind = entry.header().entry_type();
         if !kind.is_file() && kind != tar::EntryType::Link {
             continue;
         }
-        let Ok(path) = entry.path() else {
-            continue;
+        let path = match entry.path() {
+            Ok(path) => path,
+            Err(err) if strict => return Err(err.to_string()),
+            Err(_) => continue,
         };
         let name = normalize_member(&path.to_string_lossy());
         if let Some(root) = member_root(&name) {
@@ -1652,9 +1706,10 @@ fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String>
         }
         // A mid-entry read failure can leave the tar stream desynced —
         // keep what was read and stop rather than drop the whole archive.
-        let Ok(bytes) = read_capped(&mut entry, &name, MAX_MEMBER_BYTES.saturating_sub(total))
-        else {
-            break;
+        let bytes = match read_capped(&mut entry, &name, MAX_MEMBER_BYTES.saturating_sub(total)) {
+            Ok(bytes) => bytes,
+            Err(err) if strict => return Err(err),
+            Err(_) => break,
         };
         total = total.saturating_add(bytes.len() as u64);
         if let Some((_, have)) = out.iter_mut().find(|(have, _)| *have == name) {
@@ -1894,6 +1949,141 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_corrupt_zip_member_is_not_reported_as_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-zipcorrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let zip = root.join("sess.zip");
+        write_zip(
+            &zip,
+            &[("sess/spot_data.csv", b"unique corruptible payload")],
+        )
+        .unwrap();
+        let mut bytes = fs::read(&zip).unwrap();
+        let needle = b"unique corruptible payload";
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        bytes[at] ^= 1;
+        fs::write(&zip, bytes).unwrap();
+        assert!(try_read_session_file(&zip, "sess", "spot_data.csv").is_err());
+        let entry = Discovered {
+            session_id: "sess".into(),
+            storage_path: zip,
+            kind: "zip",
+        };
+        let hydrated = with_local_session_files(&entry, |read| read("spot_data.csv"));
+        assert!(hydrated.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_last_duplicate_zip_member_is_decoded() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-zipdup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let corrupt = |zip: &Path, needle: &[u8]| {
+            let mut bytes = fs::read(zip).unwrap();
+            let at = bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap();
+            bytes[at] ^= 1;
+            fs::write(zip, bytes).unwrap();
+        };
+        let zip = root.join("sess.zip");
+        let write_duplicate = |first: &[u8], second: &[u8]| {
+            // zip::ZipWriter refuses duplicate names, so write an equal-length
+            // alias and patch both header spellings like an external writer can.
+            write_zip(
+                &zip,
+                &[
+                    ("sess/spot_data.csv", first),
+                    ("sess/spot_data.csw", second),
+                ],
+            )
+            .unwrap();
+            let mut bytes = fs::read(&zip).unwrap();
+            let alias = b"sess/spot_data.csw";
+            let name = b"sess/spot_data.csv";
+            for at in 0..=bytes.len() - alias.len() {
+                if bytes[at..at + alias.len()] == *alias {
+                    bytes[at..at + alias.len()].copy_from_slice(name);
+                }
+            }
+            fs::write(&zip, bytes).unwrap();
+        };
+        write_duplicate(b"stale corrupt payload", b"current payload");
+        corrupt(&zip, b"stale corrupt payload");
+        assert_eq!(
+            try_read_session_file(&zip, "sess", "spot_data.csv").unwrap(),
+            Some(b"current payload".to_vec())
+        );
+
+        write_duplicate(b"stale valid payload", b"current corrupt payload");
+        corrupt(&zip, b"current corrupt payload");
+        assert!(try_read_session_file(&zip, "sess", "spot_data.csv").is_err());
+        assert!(read_session_file(&zip, "sess", "spot_data.csv").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_truncated_tar_member_is_not_reported_as_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-tarcorrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bytes);
+            for (name, data) in [
+                ("sess/input_map.csv", b"energy\n70\n".as_slice()),
+                ("sess/spot_data.csv", vec![b'x'; 2000].as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        bytes.truncate(2500);
+        let tar = root.join("sess.tar");
+        fs::write(&tar, bytes).unwrap();
+        assert!(try_read_session_file(&tar, "sess", "spot_data.csv").is_err());
+        let entry = Discovered {
+            session_id: "sess".into(),
+            storage_path: tar,
+            kind: "tar",
+        };
+        let hydrated = with_local_session_files(&entry, |read| read("spot_data.csv"));
+        assert!(hydrated.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // [req:SK-SFTW-017]
     #[test]
     fn a_zip_named_session_takes_the_wrapped_session_id() {
@@ -1969,6 +2159,69 @@ mod tests {
         // a sibling tree means the archive is multi-session and no file may
         // resolve across the boundary.
         assert!(read_session_file(&storage, "sessA", "spot_data.csv").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_archive_siblings_do_not_merge_under_this_session() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-zipnest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let zip = root.join("bundle.zip");
+        write_zip(
+            &zip,
+            &[
+                ("sess/sess/input_map.csv", b"energy\n70\n"),
+                ("sess/other/input_map.csv", b"energy\n99\n"),
+                (
+                    "sess/sess/layer-0/run-0/timeslice_data_device_units.csv",
+                    b"target\n1\n",
+                ),
+                (
+                    "sess/other/layer-9/run-0/timeslice_data_device_units.csv",
+                    b"foreign\n9\n",
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_file(&zip, "sess", "input_map.csv"),
+            Some(b"energy\n70\n".to_vec())
+        );
+        let frames = read_timeslice_frames(&zip, "sess");
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(String::from_utf8_lossy(&frames[0].1).contains("target"));
+
+        write_zip(
+            &zip,
+            &[
+                ("sess/other/input_map.csv", b"energy\n99\n"),
+                (
+                    "sess/other/layer-9/run-0/timeslice_data_device_units.csv",
+                    b"foreign\n9\n",
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(read_session_file(&zip, "sess", "input_map.csv").is_none());
+        assert!(read_timeslice_frames(&zip, "sess").is_empty());
+
+        write_zip(
+            &zip,
+            &[(
+                "layer-0/run-0/timeslice_data_device_units.csv",
+                b"flat\n1\n",
+            )],
+        )
+        .unwrap();
+        assert_eq!(read_timeslice_frames(&zip, "sess").len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
