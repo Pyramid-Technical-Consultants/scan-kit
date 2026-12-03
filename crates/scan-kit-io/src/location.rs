@@ -231,12 +231,13 @@ pub(crate) fn try_read_remote_session_file(
     // The nested candidate must carry the session marker — a stray
     // {id}/{id}/ dir with no input_map.csv cannot steal the read, the same
     // way the local session_directory gates nested on marker_file.
-    if discover::valid_session_id(session_id)
-        && matches!(
-            fs.read(&format!("{base}/{session_id}/input_map.csv")),
-            Ok(Some(_))
-        )
-    {
+    let nested_marker = if discover::valid_session_id(session_id) {
+        fs.read(&format!("{base}/{session_id}/input_map.csv"))?
+            .is_some()
+    } else {
+        false
+    };
+    if nested_marker {
         candidates.push(format!("{base}/{session_id}/{filename}"));
     } else {
         // No nested marker — the flat file is what the reader serves. When
@@ -265,7 +266,11 @@ pub(crate) fn remote_fingerprint(session_url: &str, session_id: &str) -> Option<
         // Reads serve the nested file only when the nested marker exists —
         // probe in the order the reader resolves so the fingerprint
         // certifies the file that is actually read.
-        let inner_first = matches!(fs.stat(&format!("{nested}/input_map.csv")), Ok(Some(_)));
+        let inner_first = match fs.stat(&format!("{nested}/input_map.csv")) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => return None,
+        };
         // With the nested marker the nested tree is authoritative — probing
         // the flat files would fingerprint bytes the reader never serves.
         if inner_first {
@@ -570,10 +575,11 @@ fn remote_stamp(session: &Remote) -> Result<String, String> {
     // Same resolved order remote_fingerprint and the local
     // storage_fingerprint use — the nested files first when the nested
     // marker exists, because that is the file the reader serves.
-    let inner_first = matches!(
-        fs.stat(&format!("{base}/{leaf}/input_map.csv")),
-        Ok(Some(_))
-    );
+    let inner_first = match fs.stat(&format!("{base}/{leaf}/input_map.csv")) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => return Err(err),
+    };
     // With the nested marker the nested tree is authoritative — probing
     // the flat markers would stamp bytes the reader never serves.
     let markers: Vec<String> = if inner_first {
@@ -2435,6 +2441,57 @@ mod tests {
         assert_eq!((mtime, size), (1_000_000_000, 14)); // "nested-marker\n"
         let remote = require_remote(&canonical).unwrap();
         assert_eq!(remote_stamp(&remote).unwrap(), "1000000000\n14");
+    }
+
+    #[test]
+    fn a_nested_marker_probe_error_is_not_flat_absence() {
+        // Both layouts exist. If probing the nested marker fails, reading the
+        // stale flat file would certify the wrong bytes under the nested fingerprint.
+        let url = format!(
+            "sftp://u@host.invalid/probeerr/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                (
+                    "input_map.csv",
+                    b"energy
+70
+",
+                ),
+                (
+                    "termination_summary.txt",
+                    b"flat
+",
+                ),
+                (
+                    "sess/input_map.csv",
+                    b"energy
+70
+",
+                ),
+                (
+                    "sess/termination_summary.txt",
+                    b"nested
+",
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        let remote = require_remote(&canonical).unwrap();
+        let marker = format!("{}/sess/input_map.csv", remote.path.trim_end_matches('/'));
+        crate::remote::fail_fixture_read(&remote.canonical, &marker);
+        assert!(
+            try_read_remote_session_file(&canonical, "sess", "termination_summary.txt").is_err()
+        );
+        assert!(remote_fingerprint(&canonical, "sess").is_none());
+        assert!(remote_stamp(&remote).is_err());
     }
 
     #[test]

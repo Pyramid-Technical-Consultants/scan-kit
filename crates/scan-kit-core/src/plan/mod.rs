@@ -599,8 +599,14 @@ fn format_sig(value: f64, digits: usize) -> String {
 }
 
 fn round_sig(abs: f64, digits: usize, exp: i32) -> f64 {
-    let scale = 10f64.powi(digits as i32 - 1 - exp);
-    (abs * scale).round() / scale
+    // One decimal scale overflows for subnormal/tiny values and underflows for
+    // huge ones. Split the shift so every intermediate power stays finite.
+    let shift = digits as i32 - 1 - exp;
+    let a = shift / 2;
+    let b = shift - a;
+    let scale_a = 10f64.powi(a);
+    let scale_b = 10f64.powi(b);
+    ((abs * scale_a * scale_b).round() / scale_a) / scale_b
 }
 
 fn with_commas(value: usize) -> String {
@@ -1438,6 +1444,7 @@ mod tests {
         assert!(format_summary(&rows, 1).contains("preview shows first 1 rows"));
         assert_eq!(format_delivery(125.0), "2 min 5 s");
         assert_eq!(format_delivery(3660.0), "1 h 1 min");
+        assert_eq!(format_sig(1e-307, 3), "1e-307");
     }
 
     #[test]

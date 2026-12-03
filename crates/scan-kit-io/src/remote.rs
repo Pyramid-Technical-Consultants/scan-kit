@@ -100,6 +100,7 @@ struct Fixture {
     files: BTreeMap<String, Vec<u8>>,
     auth: bool,
     copies: u32,
+    errors: std::collections::BTreeSet<String>,
 }
 
 fn fixtures() -> &'static Mutex<BTreeMap<String, Fixture>> {
@@ -124,6 +125,7 @@ pub(crate) fn install_fixture(canonical: &str, root: &str, files: &[(&str, &[u8]
                 files: stored,
                 auth,
                 copies: 0,
+                errors: std::collections::BTreeSet::new(),
             },
         );
 }
@@ -136,6 +138,17 @@ pub(crate) fn fixture_copies(canonical: &str) -> u32 {
         .get(canonical)
         .map(|fixture| fixture.copies)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn fail_fixture_read(canonical: &str, path: &str) {
+    if let Some(fixture) = fixtures()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get_mut(canonical)
+    {
+        fixture.errors.insert(path.trim_end_matches('/').to_owned());
+    }
 }
 
 pub(crate) fn connect(remote: &Remote, password: &str) -> Result<Box<dyn Fs>, String> {
@@ -176,6 +189,21 @@ struct MemoryFs {
     key: String,
 }
 
+impl MemoryFs {
+    fn fail_path(&self, path: &str) -> Result<(), String> {
+        let failed = fixtures()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&self.key)
+            .is_some_and(|fixture| fixture.errors.contains(path.trim_end_matches('/')));
+        if failed {
+            Err(format!("fixture read failed for {path}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Fs for MemoryFs {
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
         let files = self.files()?;
@@ -183,6 +211,7 @@ impl Fs for MemoryFs {
     }
 
     fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.fail_path(path)?;
         let files = self.files()?;
         Ok(files.get(path.trim_end_matches('/')).cloned())
     }
@@ -195,6 +224,7 @@ impl Fs for MemoryFs {
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<Stat>, String> {
+        self.fail_path(path)?;
         let files = self.files()?;
         Ok(stat_memory(&files, path))
     }

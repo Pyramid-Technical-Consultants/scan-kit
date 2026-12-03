@@ -212,7 +212,7 @@ pub(super) fn dose_grid(
 }
 
 pub(super) fn hypot(a: f32, b: f32) -> f32 {
-    (a * a + b * b).sqrt()
+    a.hypot(b)
 }
 
 pub(super) fn index_span(
@@ -1471,6 +1471,11 @@ pub(super) fn scatter_planes(
 mod tests {
     use super::super::{csda_range_mm, Pencil, Quantity, Volume, WATER};
     use super::{analytic_on, analytic_volume, dose_frame, scatter_planes};
+
+    #[test]
+    fn hypot_keeps_finite_extreme_widths_finite() {
+        assert_eq!(super::hypot(1e20, 0.0), 1e20);
+    }
 
     #[test]
     fn the_proton_weight_uses_the_incident_energy_through_an_absorber() {

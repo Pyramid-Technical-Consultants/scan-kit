@@ -819,12 +819,23 @@ fn image_slices(elems: &[Elem], scale: f32) -> Result<Vec<Slice>, String> {
     // An absent High Bit defaults to Bits Stored - 1 — a sloppy writer
     // omitting it on a 12-in-16 image would otherwise read the sign bit at
     // 15 and never sign-extend.
-    let stored_bits = int_tag(elems, tag(0x0028, 0x0101)).unwrap_or(bits).max(1);
+    let stored_bits = int_tag(elems, tag(0x0028, 0x0101)).unwrap_or(bits);
     let high_bit = i64::from(
         int_tag(elems, tag(0x0028, 0x0102))
             .unwrap_or_else(|| stored_bits - 1)
             .clamp(0, 62),
     );
+    // The CT/RTDOSE objects this reader supports place the stored sample at the
+    // bottom of the allocated cell. A historically shifted placement needs a
+    // right shift this reader does not implement, so reject it rather than
+    // reading the sample at the wrong magnitude.
+    if stored_bits < 1
+        || stored_bits > bits
+        || high_bit >= i64::from(bits)
+        || high_bit + 1 != i64::from(stored_bits)
+    {
+        return Err("unsupported pixel bit placement".into());
+    }
     let sample_bytes = if bits == 8 {
         1
     } else if bits > 16 {
@@ -1867,7 +1878,7 @@ fn pairs(text: &str) -> (Vec<f32>, Vec<f32>) {
 }
 
 fn below(values: &[f32], x: f32) -> usize {
-    match values.iter().position(|value| *value >= x) {
+    match values.iter().position(|value| *value > x) {
         Some(0) => 0,
         Some(index) => index - 1,
         None => values.len().saturating_sub(1),
@@ -2119,10 +2130,35 @@ fn valued(elems: &[Elem], tag: u32) -> Option<&Elem> {
     elem(elems, tag).filter(|item| !item.bytes.is_empty())
 }
 
+fn implicit_fl_tag(value: u32) -> bool {
+    value == tag(0x300A, 0x0394) || value == tag(0x300A, 0x0396) || value == tag(0x300A, 0x0398)
+}
+
+fn implicit_us_tag(value: u32) -> bool {
+    value == tag(0x0028, 0x0010)
+        || value == tag(0x0028, 0x0011)
+        || value == tag(0x0028, 0x0100)
+        || value == tag(0x0028, 0x0101)
+        || value == tag(0x0028, 0x0102)
+        || value == tag(0x0028, 0x0103)
+}
+
 fn floats_tag(elems: &[Elem], tag: u32) -> Vec<f32> {
     let Some(elem) = elem(elems, tag) else {
         return Vec::new();
     };
+    if elem.vr == [0, 0] && implicit_fl_tag(tag) {
+        if elem.bytes.len() % 4 != 0 {
+            return Vec::new();
+        }
+        return elem
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+    }
     // Known binary VRs decode as little-endian floats on the VR, not on the
     // payload's byte shape — an "AAAA" OF would otherwise read as DS text.
     if matches!(&elem.vr, b"FL" | b"OF") {
@@ -2140,8 +2176,8 @@ fn floats_tag(elems: &[Elem], tag: u32) -> Vec<f32> {
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
     }
-    // FD/OD are the doubles — 300A spot position/meterset maps are spec'd
-    // FD, so an explicit-VR plan reads f64s, not pairs of garbage f32s.
+    // FD/OD are doubles. Honor the explicit VR even in a nonconformant file
+    // rather than splitting its payload into pairs of garbage f32s.
     if matches!(&elem.vr, b"FD" | b"OD") {
         if elem.bytes.len() % 8 != 0 {
             return Vec::new();
@@ -2228,6 +2264,15 @@ fn float_tag(elems: &[Elem], tag: u32) -> Option<f32> {
 
 fn int_tag(elems: &[Elem], tag: u32) -> Option<i32> {
     let elem = elem(elems, tag)?;
+    if elem.vr == [0, 0] && implicit_us_tag(tag) {
+        if elem.bytes.len() != 2 {
+            return None;
+        }
+        return Some(i32::from(u16::from_le_bytes([
+            elem.bytes[0],
+            elem.bytes[1],
+        ])));
+    }
     // Known integer VRs decode on the VR — a US value of 0x3839 ("98" as
     // bytes) must not ASCII-parse to 98.
     match (&elem.vr, elem.bytes.len()) {
@@ -3177,6 +3222,8 @@ mod tests {
         assert!((scanner_density("default", 0.0) - hu_density(0.0)).abs() < 1e-6);
         assert!((scanner_density("water", 0.0) - 1.0).abs() < 1e-3);
         assert_eq!(hu_label(0.0), 44);
+        assert_eq!(hu_label(-950.0), 40);
+        assert_eq!(scanner_label("water", -200.5), 17);
         assert!(hu_label(-2000.0) != hu_label(0.0));
     }
 
@@ -3684,7 +3731,7 @@ mod tests {
         for (number, mode, wet) in settings {
             let mut item = Vec::new();
             is(&mut item, 0x300C, 0x0100, *number).unwrap();
-            cs(&mut item, 0x300A, 0x0362, mode).unwrap();
+            lo(&mut item, 0x300A, 0x0362, mode).unwrap();
             ds(&mut item, 0x300A, 0x0364, &[300.0]).unwrap();
             if let Some(wet) = wet {
                 ds(&mut item, 0x300A, 0x0366, &[*wet]).unwrap();
@@ -4006,6 +4053,32 @@ mod tests {
             floats_tag(&elems, tag(0x3004, 0x000C)),
             vec![1.5, -2.25, 3.0]
         );
+    }
+
+    #[test]
+    fn implicit_vr_binary_tags_decode_from_the_dictionary_vr() {
+        // Rows 569 is bytes [0x39, 0x02]: stripping the control byte leaves
+        // ASCII "9", so byte-shape guessing corrupts it without the dictionary.
+        let rows = vec![Elem {
+            tag: tag(0x0028, 0x0010),
+            vr: [0, 0],
+            items: Vec::new(),
+            bytes: vec![0x39, 0x02],
+        }];
+        assert_eq!(int_tag(&rows, tag(0x0028, 0x0010)), Some(569));
+
+        // The scan-spot maps are FL even when implicit VR omits the VR bytes.
+        let raw: Vec<u8> = [1.5f32, -2.25]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let spots = vec![Elem {
+            tag: tag(0x300A, 0x0394),
+            vr: [0, 0],
+            items: Vec::new(),
+            bytes: raw,
+        }];
+        assert_eq!(floats_tag(&spots, tag(0x300A, 0x0394)), vec![1.5, -2.25]);
     }
 
     #[test]
@@ -4406,6 +4479,33 @@ mod tests {
         ow(&mut bytes, 0x7FE0, 0x0010, &[0x0800]).unwrap();
         let slices = image_slices(&parse_dataset(&bytes).unwrap(), 1.0).unwrap();
         assert!((slices[0].values[0] + 2048.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_shifted_high_bit_is_rejected() {
+        // The reader does not implement historical high-bit placement; accepting
+        // it would read the stored value at the shifted magnitude.
+        let mut bytes = Vec::new();
+        us(&mut bytes, 0x0028, 0x0010, 1).unwrap();
+        us(&mut bytes, 0x0028, 0x0011, 1).unwrap();
+        ds(&mut bytes, 0x0028, 0x0030, &[1.0, 1.0]).unwrap();
+        ds(&mut bytes, 0x0020, 0x0032, &[0.0, 0.0, 0.0]).unwrap();
+        us(&mut bytes, 0x0028, 0x0100, 16).unwrap();
+        us(&mut bytes, 0x0028, 0x0101, 12).unwrap();
+        us(&mut bytes, 0x0028, 0x0102, 15).unwrap();
+        ow(&mut bytes, 0x7FE0, 0x0010, &[100 << 4]).unwrap();
+        assert!(image_slices(&parse_dataset(&bytes).unwrap(), 1.0).is_err());
+
+        let mut zero = Vec::new();
+        us(&mut zero, 0x0028, 0x0010, 1).unwrap();
+        us(&mut zero, 0x0028, 0x0011, 1).unwrap();
+        ds(&mut zero, 0x0028, 0x0030, &[1.0, 1.0]).unwrap();
+        ds(&mut zero, 0x0020, 0x0032, &[0.0, 0.0, 0.0]).unwrap();
+        us(&mut zero, 0x0028, 0x0100, 16).unwrap();
+        us(&mut zero, 0x0028, 0x0101, 0).unwrap();
+        us(&mut zero, 0x0028, 0x0102, 0).unwrap();
+        ow(&mut zero, 0x7FE0, 0x0010, &[0x1235]).unwrap();
+        assert!(image_slices(&parse_dataset(&zero).unwrap(), 1.0).is_err());
     }
 
     #[test]

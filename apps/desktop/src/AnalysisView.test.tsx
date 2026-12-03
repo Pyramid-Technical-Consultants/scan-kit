@@ -2,6 +2,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 
 import { AnalysisView } from "./AnalysisView";
 import { PageLoad } from "./page-load";
@@ -65,6 +66,11 @@ function pollFrame(payload: Uint8Array): Uint8Array {
   out.set(payload, 4 + json.length);
   return out;
 }
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(async () => null),
+  save: vi.fn(async () => null),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, _args?: { view?: string }) => {
@@ -1047,6 +1053,132 @@ it("keeps the replacement calculation when an older start finishes late", async 
     const cancels = invokeMock.mock.calls.filter(([name]) => name === "scan_kit_cancel");
     expect(cancels).toEqual([]);
     expect(invokeMock.mock.calls.some(([name]) => name === "scan_kit_poll")).toBe(true);
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+it("keeps scanner registration guarded until the backend add settles", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const invokeMock = vi.mocked(invoke);
+  const openMock = vi.mocked(open);
+  const original = invokeMock.getMockImplementation();
+  const originalOpen = openMock.getMockImplementation();
+  let releaseAdd: () => void = () => {};
+  try {
+    openMock.mockImplementation(async () => "C:/scanner");
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "scan_kit_scanners") {
+        await new Promise<void>((resolve) => {
+          releaseAdd = resolve;
+        });
+        return { scanners: [] };
+      }
+      return original?.call(invokeMock, command, args as { view?: string });
+    });
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    const register = [...host.querySelectorAll("button")].find((node) =>
+      node.textContent?.includes("Register scanner"),
+    );
+    openMock.mockClear();
+    await act(async () => {
+      register?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      register?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      releaseAdd();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      register?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openMock).toHaveBeenCalledTimes(2);
+  } finally {
+    releaseAdd();
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+    if (originalOpen != null) {
+      openMock.mockImplementation(originalOpen);
+    }
+  }
+});
+
+it("serializes plot starts across analysis remounts", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  const waiters: Array<() => void> = [];
+  try {
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "scan_kit_start") {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+        return { task: waiters.length, generation: waiters.length };
+      }
+      return original?.call(invokeMock, command, args as { view?: string });
+    });
+    const view = (
+      <AnalysisView
+        viewId="volumetric"
+        folder="C:/data"
+        sessions={[{ id: "a", note: "" }]}
+        onBack={() => undefined}
+        onOpenView={() => undefined}
+      />
+    );
+    await act(() => {
+      root = createRoot(host);
+      root.render(view);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(waiters).toHaveLength(1);
+    await act(() => {
+      root?.unmount();
+    });
+    await act(() => {
+      root = createRoot(host);
+      root.render(view);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(waiters).toHaveLength(1);
+    await act(async () => {
+      waiters[0]?.();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(waiters).toHaveLength(2);
+    await act(async () => {
+      waiters[1]?.();
+      await vi.advanceTimersByTimeAsync(0);
+    });
   } finally {
     if (original != null) {
       invokeMock.mockImplementation(original);

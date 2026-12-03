@@ -378,6 +378,10 @@ function slotRows(slots: readonly ControlSlot[]): { inline: boolean; slots: Cont
   return rows;
 }
 
+// Plot starts are backend-slot ordered, not component-instance state. A keyed
+// remount must not give a replacement view a fresh queue behind an old start.
+let plotStartChain: Promise<unknown> = Promise.resolve();
+
 export function AnalysisView({
   viewId,
   folder,
@@ -412,9 +416,6 @@ export function AnalysisView({
   const [opening, setOpening] = useState(false);
   const frame = useRef(0);
   const openSeq = useRef(0);
-  // spawn_blocking start order is not FIFO — serialize the invokes so the
-  // backend takes/creates tasks in the order the tickets were issued.
-  const startChain = useRef<Promise<unknown>>(Promise.resolve());
   const issuedSeq = useRef(0);
   const [options, setOptions] = useState<Record<string, string>>({});
   const optionsRef = useRef(options);
@@ -1011,8 +1012,8 @@ export function AnalysisView({
             foreground: parseColor(tokenColor("--foreground")),
             palette: palette(order, shown),
           });
-        startChain.current = startChain.current.then(run, run);
-        const started = (await startChain.current) as {
+        plotStartChain = plotStartChain.then(run, run);
+        const started = (await plotStartChain) as {
           task: number;
           generation: number;
           superseded?: boolean;
@@ -1804,7 +1805,7 @@ export function AnalysisView({
                   if (typeof selected !== "string") {
                     return;
                   }
-                  void invoke<{ scanners: { label: string; folder: string }[] }>(
+                  return invoke<{ scanners: { label: string; folder: string }[] }>(
                     "scan_kit_scanners",
                     { action: "add", folder: selected },
                   )
@@ -1841,7 +1842,7 @@ export function AnalysisView({
                   if (typeof selected !== "string") {
                     return;
                   }
-                  void invoke<{ bdls: { label: string; file: string }[] }>(
+                  return invoke<{ bdls: { label: string; file: string }[] }>(
                     "scan_kit_bdls",
                     { action: "add", file: selected },
                   )
