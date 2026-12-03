@@ -43,8 +43,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "path": { "type": "string" },
                 "session_ids": { "type": "array", "items": { "type": "string" }, "maxItems": 5 },
                 "options": { "type": "object" },
-                "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
-                "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+                "width": { "type": "integer", "minimum": 16, "maximum": 8192 },
+                "height": { "type": "integer", "minimum": 16, "maximum": 8192 },
                 "background": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                 "foreground": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                 "palette": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 } }
@@ -101,9 +101,9 @@ pub fn invoke_flag(name: &str, input: &Value, cancel: &Cancel) -> Result<Value, 
             let width = dim(input, "width", 960)?;
             let height = dim(input, "height", 640)?;
             // The frame returns base64 RGBA — 16/3 bytes per pixel before
-            // JSON framing. Past this product the answer cannot fit the MCP
-            // transport anyway, so the render cost must not be paid.
-            if u64::from(width) * u64::from(height) > 983_040 {
+            // JSON framing. Keep 4 KiB of the 5 MiB result budget for the
+            // serialized keys, controls, and table.
+            if u64::from(width) * u64::from(height) > 982_272 {
                 return Err("width x height exceeds the transportable frame budget".into());
             }
             let background = color4(
@@ -492,18 +492,18 @@ fn strings(input: &Value, key: &str) -> Result<Vec<String>, String> {
 fn dim(input: &Value, key: &str, fallback: u32) -> Result<u32, String> {
     match input.get(key) {
         Some(value) => {
-            let dim = u32::try_from(
-                value
-                    .as_u64()
-                    .ok_or_else(|| format!("{key} must be an integer"))?,
-            )
-            .map_err(|_| format!("{key} is out of range"))?;
+            let dim = value
+                .as_f64()
+                .ok_or_else(|| format!("{key} must be an integer"))?;
+            if !dim.is_finite() || dim.fract() != 0.0 {
+                return Err(format!("{key} must be an integer"));
+            }
             // The same bound Plot::apply clamps to — a huge dim would ask the
-            // renderer for an oversized frame buffer; 0 yields an empty view.
-            if dim == 0 || dim > 8192 {
+            // renderer for an oversized frame buffer; smaller yields an empty view.
+            if !(16.0..=8192.0).contains(&dim) {
                 return Err(format!("{key} is out of range"));
             }
-            Ok(dim)
+            Ok(dim as u32)
         }
         None => Ok(fallback),
     }
@@ -632,6 +632,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("description"), "{err}");
+    }
+
+    #[test]
+    fn dimensions_match_the_renderer_and_schema_contract() {
+        let schema = tool_input_schema("scan_kit_run_view");
+        assert_eq!(schema["properties"]["width"]["minimum"], 16);
+        assert_eq!(schema["properties"]["height"]["minimum"], 16);
+        let base = json!({"view": "bins", "path": ".", "session_ids": []});
+        for (key, value) in [("width", json!(1)), ("height", json!(15))] {
+            let mut input = base.clone();
+            input[key] = value;
+            let err = invoke("scan_kit_run_view", &input).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        assert_eq!(dim(&json!({"width": 960.0}), "width", 640).unwrap(), 960);
+    }
+
+    #[test]
+    fn the_frame_budget_leaves_json_transport_slack() {
+        let err = invoke(
+            "scan_kit_run_view",
+            &json!({
+                "view": "bins",
+                "path": ".",
+                "session_ids": [],
+                "width": 1280,
+                "height": 768
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("transportable frame budget"), "{err}");
     }
 
     #[test]
