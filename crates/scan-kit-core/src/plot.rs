@@ -685,21 +685,16 @@ pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
     }
 }
 
-/// A short tick label.
+/// A short tick label. Display precision is shortest-round-trip precision —
+/// adjacent ticks must never collapse onto one misleading label.
 pub fn format_tick(value: f32) -> String {
     if !value.is_finite() {
         return String::new();
     }
-    if value != 0.0 && value.abs() < 0.01 {
-        format!("{value:.1e}")
-    } else if value.abs() < 1.0e6
-        && (value.abs() >= 100.0 || (value - value.round()).abs() < 1.0e-3)
-    {
-        format!("{}", value.round() as i64)
-    } else if value.abs() >= 10.0 {
-        format!("{value:.1}")
+    if value != 0.0 && (value.abs() < 0.01 || value.abs() >= 1.0e6) {
+        format!("{value:e}")
     } else {
-        format!("{value:.2}")
+        format!("{value}")
     }
 }
 
@@ -848,5 +843,16 @@ mod tests {
             );
         }
         assert_eq!(format_tick(0.0), "0");
+    }
+
+    #[test]
+    fn adjacent_small_scale_tick_labels_stay_distinct() {
+        let labels: Vec<String> = ticks(0.01, 0.02)
+            .iter()
+            .map(|tick| format_tick(*tick))
+            .collect();
+        let unique: std::collections::HashSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "duplicate labels: {labels:?}");
+        assert!(labels.iter().any(|label| label == "0.014"), "{labels:?}");
     }
 }
