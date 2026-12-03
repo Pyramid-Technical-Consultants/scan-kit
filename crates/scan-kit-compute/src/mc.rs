@@ -390,33 +390,43 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
         let y = request.y.get(i).copied().unwrap_or(f32::NAN);
         let sx = request.sx.get(i).copied().unwrap_or(0.0);
         let sy = request.sy.get(i).copied().unwrap_or(0.0);
-        let spread = f64::from(request.spread_pct).max(0.0) / 100.0 * f64::from(energy);
-        if energy.is_finite()
-            && weight.is_finite()
-            && x.is_finite()
-            && y.is_finite()
-            && sx.is_finite()
-            && sy.is_finite()
-            && energy > 0.0
-            && energy <= 400.0
-            && weight > 0.0
-            && spread.is_finite()
-            && spread <= f64::from(f32::MAX)
-        {
-            spots.extend([
-                x / 10.0,
-                y / 10.0,
-                // Same 0.2 mm floor the analytic deposit uses — a zero
-                // sigma spot must not be pencil-thin here and Gaussian there.
-                sx.max(0.2) / 10.0,
-                sy.max(0.2) / 10.0,
-                energy,
-                spread as f32,
-                0.0,
-                0.0,
-            ]);
-            weights.push(f64::from(weight));
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(ComputeError::Message(format!(
+                "spot {i} has a non-finite or negative meterset weight"
+            )));
         }
+        if weight == 0.0 {
+            continue;
+        }
+        if ![energy, x, y, sx, sy].iter().all(|value| value.is_finite()) {
+            return Err(ComputeError::Message(format!(
+                "spot {i} holds a non-finite field"
+            )));
+        }
+        if energy <= 0.0 || energy > 400.0 {
+            return Err(ComputeError::Message(
+                "spot energy outside the table range".into(),
+            ));
+        }
+        let spread = f64::from(request.spread_pct).max(0.0) / 100.0 * f64::from(energy);
+        if !spread.is_finite() || spread > f64::from(f32::MAX) {
+            return Err(ComputeError::Message(format!(
+                "spot {i} energy spread out of range"
+            )));
+        }
+        spots.extend([
+            x / 10.0,
+            y / 10.0,
+            // Same 0.2 mm floor the analytic deposit uses — a zero
+            // sigma spot must not be pencil-thin here and Gaussian there.
+            sx.max(0.2) / 10.0,
+            sy.max(0.2) / 10.0,
+            energy,
+            spread as f32,
+            0.0,
+            0.0,
+        ]);
+        weights.push(f64::from(weight));
     }
     let protons = weights.iter().sum::<f64>();
     if protons > 0.0 {
@@ -2357,14 +2367,22 @@ mod tests {
             })
             .is_err());
         }
-        // A non-finite spot sigma drops the spot like a non-finite energy —
-        // with one spot the launch then has no protons, not an inf sigma.
-        let dropped = slab_launch(&SlabRequest {
+        // A positive-weight malformed spot is bad input, not a zero-dose plan.
+        assert!(slab_launch(&SlabRequest {
             sx: vec![f32::INFINITY],
             ..slab(1)
         })
-        .unwrap();
-        assert!(dropped.spots.is_empty());
+        .is_err());
+        assert!(slab_launch(&SlabRequest {
+            energy: vec![500.0],
+            ..slab(1)
+        })
+        .is_err());
+        assert!(slab_launch(&SlabRequest {
+            protons: vec![-1.0],
+            ..slab(1)
+        })
+        .is_err());
         assert!(slab_launch(&slab(1)).is_ok());
     }
 }

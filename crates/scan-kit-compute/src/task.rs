@@ -815,10 +815,15 @@ impl Stage for SessionStage {
                 .collect();
             let seen = seen_stamps();
             let seen = seen.lock().unwrap_or_else(|err| err.into_inner());
-            self.cached = self
-                .stamps
+            let timeslice = self
+                .sessions
                 .iter()
-                .all(|stamp| seen.get(stamp_id(stamp)).is_some_and(|have| have == stamp));
+                .any(|session| scan_kit_io::session_pieces(&self.root, session).timeslice);
+            self.cached = !timeslice
+                && self
+                    .stamps
+                    .iter()
+                    .all(|stamp| seen.get(stamp_id(stamp)).is_some_and(|have| have == stamp));
         }
         let total = self.sessions.len();
         let unlimited = budget >= DRAIN;
@@ -1664,37 +1669,18 @@ fn panic_note(payload: &dyn std::any::Any) -> String {
 }
 
 fn blank_result(job: &McJob) -> McResult {
-    let (origin, shape, spacing) = match job {
-        McJob::Slab(request) => (
-            request.origin,
-            request.shape,
-            [request.voxel_mm.max(0.25); 3],
-        ),
-        McJob::Patient(request) => (
-            request.origin_mm,
-            request.shape,
-            // Mirror patient_launch exactly — a blank result must report the
-            // same geometry the transport would have used.
-            request.spacing_mm,
-        ),
+    let (origin, spacing) = match job {
+        McJob::Slab(request) => (request.origin, [request.voxel_mm.max(0.25); 3]),
+        McJob::Patient(request) => (request.origin_mm, request.spacing_mm),
     };
-    // Clamp like empty_result does so product(shape) == values.len() —
-    // a zero dim would otherwise emit an empty-values Volume whose shape
-    // still sizes the renderer's padded lattice.
-    let shape = shape.map(|dim| dim.max(1));
-    let count = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
-    // The placeholder must not allocate an unbounded request shape.
-    let (shape, values) = if count > 1 << 28 {
-        ([0, 0, 0], Vec::new())
-    } else {
-        (shape, vec![0.0; count])
-    };
+    // capture_job discards the scene whenever this callback ran, so the
+    // placeholder must not materialize the requested cube at all.
     McResult {
         volume: Volume {
             origin,
-            shape,
+            shape: [0, 0, 0],
             spacing,
-            values,
+            values: Vec::new(),
         },
         uncertainty: 0.0,
         // The placeholder never transported — 0 is the honest count.
@@ -2713,6 +2699,7 @@ mod tests {
             &[[0.2, 0.4, 0.8, 1.0]],
         );
         let mut sizes = Vec::new();
+        let mut sliced_ready = false;
         for _ in 0..8 {
             match stage.poll(Duration::ZERO, &cancel) {
                 Poll::Pending {
@@ -2720,15 +2707,35 @@ mod tests {
                     ..
                 } => sizes.push(bytes.len()),
                 Poll::Pending { preview: None, .. } => {}
-                Poll::Ready(_) => break,
+                Poll::Ready(_) => {
+                    sliced_ready = true;
+                    break;
+                }
                 other => panic!("each timeslice file should publish: {other:?}"),
             }
         }
+        assert!(sliced_ready, "the tiny timeslice session should finish");
         assert!(
             sizes.len() >= 2,
             "expected a growing picture, got {sizes:?}"
         );
         assert!(sizes.windows(2).all(|pair| pair[1] >= pair[0]));
+        let mut cached_timeslice = SessionStage::new(
+            "timeline",
+            &sliced,
+            &["wide".into()],
+            &json!({}),
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            &[[0.2, 0.4, 0.8, 1.0]],
+        );
+        assert!(
+            !matches!(
+                cached_timeslice.poll(Duration::ZERO, &cancel),
+                Poll::Ready(_)
+            ),
+            "a timeslice session must keep progressive loading instead of using the whole-session cache"
+        );
         let _ = std::fs::remove_dir_all(&sliced);
         let mut again = session_stage(&root, &["a", "b", "c"]);
         match again.poll(Duration::ZERO, &cancel) {
@@ -3506,9 +3513,8 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_result_bounds_the_placeholder_shape() {
-        // An unchecked request shape must not allocate its product — the
-        // placeholder collapses to empty past the cap.
+    fn a_blank_result_never_materializes_the_cube() {
+        // capture_job discards the placeholder scene whenever a job was captured.
         let job = McJob::Slab(scan_kit_core::SlabRequest {
             medium: "water".into(),
             x: vec![0.0],
@@ -3524,7 +3530,7 @@ mod tests {
             depth_mm: 100.0,
             voxel_mm: 4.0,
             origin: [0.0; 3],
-            shape: [1 << 31, 2, 2],
+            shape: [8, 8, 20],
         });
         let result = blank_result(&job);
         assert_eq!(result.volume.shape, [0, 0, 0]);
