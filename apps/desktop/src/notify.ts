@@ -30,20 +30,35 @@ export function notify(message: string, id?: string): void {
 export function notifyError(error: unknown, id?: string, popup = true): void {
   const text = textOf(error);
   const key = id == null ? null : `${id}\0${text}`;
-  if (key == null || !logged.has(key)) {
-    if (key != null) {
-      const token = {};
-      logged.set(key, token);
-      // The dedup entry dies with the toast; a recurring failure logs again.
-      setTimeout(() => {
-        if (logged.get(key) === token) {
-          logged.delete(key);
+  let token = key == null ? null : (logged.get(key) ?? null);
+  if (key == null || token == null) {
+    if (key != null && id != null) {
+      // A different message with the same toast id replaces that toast, so
+      // its superseded dedup generation no longer has a visible owner.
+      for (const old of logged.keys()) {
+        if (old !== key && old.startsWith(`${id}\0`)) {
+          logged.delete(old);
         }
-      }, 8000);
+      }
+      token = {};
+      logged.set(key, token);
     }
     appendLog("ERROR", "app", text);
   }
+  const generation = token;
+  const release =
+    key == null || generation == null
+      ? undefined
+      : () => {
+          if (logged.get(key) === generation) {
+            logged.delete(key);
+          }
+        };
   if (!popup) {
+    // No toast owns this generation, so keep the prior bounded dedup lifetime.
+    if (release != null) {
+      setTimeout(release, 8000);
+    }
     return;
   }
   toast.add({
@@ -52,6 +67,9 @@ export function notifyError(error: unknown, id?: string, popup = true): void {
     title: text,
     timeout: 8000,
     priority: "high",
+    // Toast updates refresh their visible lifetime; the dedup entry dies with
+    // that generation rather than on an independent blind timer.
+    onClose: release,
   });
 }
 
