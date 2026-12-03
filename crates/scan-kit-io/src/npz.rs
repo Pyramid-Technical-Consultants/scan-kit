@@ -201,6 +201,7 @@ pub fn write_npz(path: &Path, entries: &[(String, Npy)]) -> Result<(), String> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
+    let mut seen = std::collections::BTreeSet::new();
     for (name, entry) in entries {
         // The reader normalizes `\` to `/` — writing that spelling would not
         // round-trip byte for byte.
@@ -211,6 +212,14 @@ pub fn write_npz(path: &Path, entries: &[(String, Npy)]) -> Result<(), String> {
         // key — refuse it instead.
         if name.is_empty() {
             return Err("npz entry name is empty".into());
+        }
+        // The reader drops AppleDouble metadata forks before keying arrays;
+        // writing that key would silently vanish on read.
+        if name.split('/').any(|part| part == "__MACOSX") {
+            return Err(format!("npz entry name uses __MACOSX: {name}"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate npz member {name}"));
         }
         writer
             .start_file(format!("{name}.npy"), options)
@@ -527,6 +536,17 @@ mod tests {
         assert_eq!(files["f16s"].f16s().unwrap(), vec![0.5, 1.5]);
         assert_eq!(files["nested/dose"].f64s().unwrap(), vec![2.0]);
         assert_eq!(files["text"].strings().unwrap(), vec!["water"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_npz_rejects_names_its_reader_cannot_return() {
+        let dir = std::env::temp_dir().join(format!("npz_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("names.npz");
+        let entry = || ("x".to_string(), npy_f64(&[1], &[1.0]));
+        assert!(write_npz(&path, &[("__MACOSX/dose".to_string(), entry().1)]).is_err());
+        assert!(write_npz(&path, &[entry(), entry()]).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

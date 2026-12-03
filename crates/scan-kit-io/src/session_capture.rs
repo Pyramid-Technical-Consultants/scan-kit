@@ -1133,8 +1133,7 @@ fn join_spot_data(spots: &[(&CaptureDevice, Sheet)], warnings: &mut Vec<String>)
             continue;
         };
         let state_i = sheet.column("state");
-        let (dest, sources) = spot_columns(device, sheet);
-        let src_idx: Vec<Option<usize>> = sources.iter().map(|name| sheet.column(name)).collect();
+        let (dest, src_idx) = spot_columns(device, sheet);
         let mut part = Part {
             dest,
             rows: BTreeMap::new(),
@@ -1237,9 +1236,10 @@ fn join_spot_data(spots: &[(&CaptureDevice, Sheet)], warnings: &mut Vec<String>)
 }
 
 /// (G3 destination, device source) column pairs for a device's spot block.
-/// Measured columns land on their `*_raw` names (raw-only mode).
-fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<String>) {
-    let mut pairs: Vec<(String, String)> = vec![];
+/// Measured columns land on their `*_raw` names (raw-only mode). Sources are
+/// positional indexes because repeated identical headers are distinct cells.
+fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Option<usize>>) {
+    let mut pairs: Vec<(String, Option<usize>)> = vec![];
     // A meta column the device lacks lands as an all-empty shadow that
     // renames the real column in a later block to "timestamp.1" — only emit
     // what the sheet actually carries.
@@ -1250,12 +1250,12 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Stri
         ("timestamp", "timeslice_timestamp"),
         ("point_time", "point_time"),
     ] {
-        if sheet.column(src).is_some() {
-            pairs.push((dest.into(), src.into()));
+        if let Some(index) = sheet.column(src) {
+            pairs.push((dest.into(), Some(index)));
         }
     }
     if device.name == "RCI" {
-        pairs.push(("c_current_rci".into(), "beam_current_command".into()));
+        pairs.push(("c_current_rci".into(), sheet.column("beam_current_command")));
     } else if let Some(ic) = ic_prefix(sheet) {
         // Python's G3 map: ic3 dose keeps the r_ prefix, ic1/ic2 do not;
         // strip axis B is X and axis A is Y. `point_dose` is the per-spot dose
@@ -1270,22 +1270,25 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Stri
         } else {
             format!("{ic}_total_dose_spot_raw")
         };
-        pairs.push((dose, per_spot.into()));
+        pairs.push((dose, sheet.column(per_spot)));
         if per_spot == "point_dose" {
-            pairs.push((format!("r_{ic}_scan_total_dose_raw"), "total_dose".into()));
+            pairs.push((
+                format!("r_{ic}_scan_total_dose_raw"),
+                sheet.column("total_dose"),
+            ));
         }
         let target = format!("{ic}_dose_target");
-        if sheet.column(&target).is_some() {
-            pairs.push((target.clone(), target));
+        if let Some(index) = sheet.column(&target) {
+            pairs.push((target, Some(index)));
         }
         for (strip, axis) in [("b", "x"), ("a", "y")] {
             pairs.push((
                 format!("r_{ic}_{axis}_spot_position_raw"),
-                format!("{ic}_position_measured_{strip}"),
+                sheet.column(&format!("{ic}_position_measured_{strip}")),
             ));
             pairs.push((
                 format!("r_{ic}_{axis}_spot_sigma_raw"),
-                format!("{ic}_sigma_measured_{strip}"),
+                sheet.column(&format!("{ic}_sigma_measured_{strip}")),
             ));
         }
     } else {
@@ -1302,7 +1305,7 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Stri
             "beam_off",
             "energy",
         ];
-        for name in &sheet.header {
+        for (index, name) in sheet.header.iter().enumerate() {
             if meta.contains(&base_name(name)) {
                 continue;
             }
@@ -1313,7 +1316,7 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Stri
                 dest = format!("{base}_raw_{suffix}");
                 suffix += 1;
             }
-            pairs.push((dest, name.to_owned()));
+            pairs.push((dest, Some(index)));
         }
     }
     (
@@ -2389,6 +2392,14 @@ mod tests {
             "spot_no,layer_id,foo_raw,foo_raw_2,_state,datetime,state"
         );
         assert_eq!(lines.next().unwrap(), "1,0,10,20,1,,");
+    }
+
+    #[test]
+    fn spot_join_reads_exact_duplicate_columns_positionally() {
+        let tx2 = sheet("spot_no,layer_id,foo,foo\n1,0,10,20\n");
+        let parts = vec![(device("TX2"), tx2)];
+        let text = join_spot_data(&refs(&parts), &mut Vec::new()).unwrap();
+        assert_eq!(text.lines().nth(1).unwrap(), "1,0,10,20,1,,");
     }
 
     #[test]
