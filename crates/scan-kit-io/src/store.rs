@@ -993,6 +993,8 @@ pub fn forget_data_dir(conn: &Connection, root: &str) -> Result<(), String> {
                 &json!(dirs.last().cloned().unwrap_or_default()),
             )?;
         }
+        conn.execute("DELETE FROM libraries WHERE root_path = ?1", params![root])
+            .map_err(|err| err.to_string())?;
         Ok(())
     })();
     if result.is_err() {
@@ -2335,8 +2337,27 @@ mod tests {
         forget_data_dir(&conn, "/two").unwrap();
         assert_eq!(data_dirs(&conn).unwrap(), vec!["/one".to_owned()]);
         assert_eq!(last_data_dir(&conn).unwrap().as_deref(), Some("/one"));
+        let library = ensure_library(&conn, "/one").unwrap();
+        conn.execute(
+            "INSERT INTO sessions(library_id, session_id) VALUES (?1, 'sess')",
+            params![library],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams(library_id, study_uid, folder_name) VALUES (?1, 'uid', 'study')",
+            params![library],
+        )
+        .unwrap();
         forget_data_dir(&conn, "/one").unwrap();
         assert!(data_dirs(&conn).unwrap().is_empty());
+        for table in ["libraries", "sessions", "exams"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 
