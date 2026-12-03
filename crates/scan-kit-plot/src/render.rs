@@ -973,14 +973,15 @@ fn cover_box(best: vec4<f32>, cam: RayCam, lo: vec3<f32>, hi: vec3<f32>, origin:
     return nearest;
 }
 
-fn label_every(count: f32) -> f32 {
-    if (count <= 8.0) { return 1.0; }
-    if (count <= 16.0) { return 2.0; }
-    if (count <= 40.0) { return 5.0; }
-    if (count <= 80.0) { return 10.0; }
-    if (count <= 160.0) { return 20.0; }
-    if (count <= 400.0) { return 50.0; }
-    return 100.0;
+fn nice_step(raw: f32) -> f32 {
+    var magnitude = 1.0;
+    for (var digit = 0; digit < 38; digit = digit + 1) {
+        if (raw <= magnitude) { return magnitude; }
+        if (raw <= 2.0 * magnitude) { return 2.0 * magnitude; }
+        if (raw <= 5.0 * magnitude) { return 5.0 * magnitude; }
+        magnitude = magnitude * 10.0;
+    }
+    return 1.0e38;
 }
 
 fn tick_major(k: f32, every: f32, k0: f32, k1: f32) -> bool {
@@ -1010,8 +1011,11 @@ fn hang_ticks(best: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f32>
     }
     let k0 = ceil(lo / 10.0 - 0.000001);
     let k1 = floor(hi / 10.0 + 0.000001);
-    let every = label_every(min(max(k1 - k0 + 1.0, 0.0), 96.0));
-    var k = k0;
+    let count = max(k1 - k0 + 1.0, 0.0);
+    let stride = nice_step(ceil(count / 96.0));
+    let positions = ceil(count / stride);
+    let every = stride * nice_step(ceil(positions / 8.0));
+    var k = ceil(k0 / stride - 0.000001) * stride;
     var n = 0;
     loop {
         if (k > k1 + 0.01 || n >= 96) { break; }
@@ -1020,7 +1024,7 @@ fn hang_ticks(best: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f32>
         let root = edge_root(axis, mark, origin, z1);
         let sample = edge_px(cam, to_view_pt(root, origin, extent), to_view_pt(root + out * len, origin, extent));
         nearest = consider(nearest, sample, ink, t_lo, t_hi);
-        k = k + 1.0;
+        k = k + stride;
         n = n + 1;
     }
     if (k1 < k0 || abs(lo - k0 * 10.0) > 0.05) {
@@ -6621,6 +6625,23 @@ fn mul3(a: [f32; 3], scale: f32) -> [f32; 3] {
     [a[0] * scale, a[1] * scale, a[2] * scale]
 }
 
+fn ceil_div(value: i64, step: i64) -> i64 {
+    (value + step - 1) / step
+}
+
+fn nice_step(raw: i64) -> i64 {
+    let mut magnitude = 1i64;
+    loop {
+        for multiple in [1i64, 2, 5] {
+            let step = magnitude * multiple;
+            if raw <= step {
+                return step;
+            }
+        }
+        magnitude *= 10;
+    }
+}
+
 /// Tick positions every 10 mm, plus the box ends. Numbered ticks stay under eight
 /// per edge; both ends always carry a number.
 fn axis_ticks(lo: f32, hi: f32) -> Vec<(f32, bool)> {
@@ -6639,23 +6660,30 @@ fn axis_ticks(lo: f32, hi: f32) -> Vec<(f32, bool)> {
     let k0 = k0f as i64;
     let k1 = k1f as i64;
     // One-sided saturation (lo = f32::MIN, hi normal) overflows k1 - k0 + 1 —
-    // saturate the subtraction before the cap, not after.
-    let count = k1
-        .saturating_sub(k0)
-        .saturating_add(1)
-        .clamp(0, MAX_TICKS as i64) as usize;
-    let every = [1i64, 2, 5, 10, 20, 50, 100]
-        .into_iter()
-        .find(|step| count <= *step as usize * 8)
-        .unwrap_or(100);
-    let mut ticks = Vec::with_capacity(count + 2);
-    for index in 0..count {
-        let k = k0 + index as i64;
+    // saturate the subtraction before choosing a stride. Long axes stride the
+    // 10 mm base lattice instead of truncating after 96 positions.
+    let span = k1.saturating_sub(k0).saturating_add(1).max(0);
+    let stride = nice_step(ceil_div(span, MAX_TICKS as i64).max(1));
+    let positions = ceil_div(span, stride).max(1);
+    let every = stride.saturating_mul(nice_step(ceil_div(positions, 8).max(1)));
+    let first = {
+        let rem = k0.rem_euclid(stride);
+        if rem == 0 {
+            k0
+        } else {
+            k0 + stride - rem
+        }
+    };
+    let last = k1 - k1.rem_euclid(stride);
+    let mut ticks = Vec::with_capacity(MAX_TICKS + 2);
+    let mut k = first;
+    while k <= k1 && ticks.len() < MAX_TICKS {
         let gap = (k - k0).min(k1.saturating_sub(k));
-        let major = index == 0
-            || index + 1 == count
+        let major = k == first
+            || k == last
             || (k.rem_euclid(every) == 0 && gap as f32 >= 0.6 * every as f32);
         ticks.push((k as f32 * STEP, major));
+        k = k.saturating_add(stride);
     }
     // Match the WGSL stub threshold — a labeled end tick with no stub
     // under it is a floating number.
@@ -9144,7 +9172,20 @@ fn f32_to_f16(value: f32) -> u16 {
         return sign | 0x7c00;
     }
     if exp <= 0 {
-        return sign;
+        if exp < -10 {
+            return sign;
+        }
+        // Half subnormals still carry dose magnitudes below 2^-14 — flushing
+        // them to zero erases a correctly windowed small signal.
+        let full = (bits & 0x7f_ffff) | 0x80_0000;
+        let shift = (14 - exp) as u32;
+        let mut half = full >> shift;
+        if (full >> (shift - 1)) & 1 == 1
+            && (half & 1 == 1 || (full & ((1 << (shift - 1)) - 1)) != 0)
+        {
+            half += 1;
+        }
+        return sign | half as u16;
     }
     let dropped = mantissa & 0x1fff;
     mantissa >>= 13;
@@ -11642,6 +11683,14 @@ mod tests {
         let numbered = century.iter().filter(|tick| tick.1).count();
         assert!(numbered <= 8, "{numbered} numbered ticks");
         assert!(century.iter().any(|tick| !tick.1), "minor ticks");
+        let long = axis_ticks(0.0, 1200.0);
+        assert!(long.len() <= 98, "{} ticks", long.len());
+        assert!(
+            long[..long.len() - 1]
+                .iter()
+                .any(|(value, _)| *value > 1000.0),
+            "long axes must not stop at the first 96 centimetre marks: {long:?}"
+        );
 
         let n = 8usize;
         let mut scene = line_scene();
@@ -11975,6 +12024,8 @@ mod tests {
         assert_eq!(f32_to_f16(0.5), 0x3800);
         assert_eq!(f32_to_f16(2.0), 0x4000);
         assert_eq!(f32_to_f16(4.0), 0x4400);
+        assert_ne!(f32_to_f16(6.0e-5), 0);
+        assert_eq!(f32_to_f16(5.9604645e-8), 1);
     }
 
     #[test]
