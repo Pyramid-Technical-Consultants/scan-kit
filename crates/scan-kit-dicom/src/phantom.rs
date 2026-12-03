@@ -456,7 +456,7 @@ fn write_plan(
                 patient::fl(&mut cp, 0x300A, 0x030D, &[300.0])?;
                 if request.wet > 0.0 {
                     let mut setting = Vec::new();
-                    patient::cs(&mut setting, 0x300A, 0x0362, "IN")?;
+                    patient::lo(&mut setting, 0x300A, 0x0362, "IN")?;
                     patient::fl(&mut setting, 0x300A, 0x0364, &[300.0])?;
                     patient::fl(&mut setting, 0x300A, 0x0366, &[request.wet as f32])?;
                     patient::is(&mut setting, 0x300C, 0x0100, 1)?;
@@ -1015,6 +1015,8 @@ mod tests {
         assert!(find([0x0A, 0x30, 0x0E, 0x01]) < find([0x0A, 0x30, 0x10, 0x01])); // 010E < 0110
         assert!(find([0x0A, 0x30, 0x34, 0x01]) < find([0x0A, 0x30, 0x0D, 0x03])); // 0134 < 030D
         assert!(find([0x0A, 0x30, 0xA8, 0x03]) < find([0x0C, 0x30, 0x6A, 0x00])); // 03A8 < 300C,006A
+        let setting = find([0x0A, 0x30, 0x62, 0x03]);
+        assert_eq!(&plan[setting + 4..setting + 6], b"LO");
         let rs = std::fs::read(dir.join("RS_synthetic.dcm")).unwrap();
         let s40 = rs
             .windows(4)
