@@ -157,10 +157,10 @@ pub fn read_npz(bytes: &[u8]) -> Result<BTreeMap<String, Npy>, String> {
         if name.split(['/', '\\']).any(|part| part == "__MACOSX") {
             continue;
         }
-        let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+        let name = name.replace('\\', "/");
         // np.load only exposes .npy members — a stray note.txt or __MACOSX
         // entry must not fail the whole archive.
-        let Some(name) = base.strip_suffix(".npy") else {
+        let Some(name) = name.strip_suffix(".npy") else {
             continue;
         };
         let name = name.to_owned();
@@ -202,13 +202,13 @@ pub fn write_npz(path: &Path, entries: &[(String, Npy)]) -> Result<(), String> {
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     for (name, entry) in entries {
-        // The reader keys members on the basename — a separator in `name`
-        // would write `a/b.npy` and read it back as `b`.
-        if name.contains(['/', '\\']) {
-            return Err(format!("npz entry name holds a separator: {name}"));
+        // The reader normalizes `\` to `/` — writing that spelling would not
+        // round-trip byte for byte.
+        if name.contains('\\') {
+            return Err(format!("npz entry name holds a backslash: {name}"));
         }
-        // An empty name writes `.npy`, which the reader's basename strip
-        // silently drops — refuse it instead.
+        // An empty name writes `.npy`, which the reader drops as an empty
+        // key — refuse it instead.
         if name.is_empty() {
             return Err("npz entry name is empty".into());
         }
@@ -516,6 +516,7 @@ mod tests {
             ),
             ("i64s".to_string(), npy_i64(&[3], &[7, -8, 9])),
             ("f16s".to_string(), npy_f16(&[2], &[0.5, 1.5])),
+            ("nested/dose".to_string(), npy_f64(&[1], &[2.0])),
             ("text".to_string(), npy_unicode(&["water".to_string()])),
         ];
         write_npz(&path, &entries).unwrap();
@@ -524,6 +525,7 @@ mod tests {
         assert_eq!(files["f64s"].shape, vec![2, 2]);
         assert_eq!(files["i64s"].i64s().unwrap(), vec![7, -8, 9]);
         assert_eq!(files["f16s"].f16s().unwrap(), vec![0.5, 1.5]);
+        assert_eq!(files["nested/dose"].f64s().unwrap(), vec![2.0]);
         assert_eq!(files["text"].strings().unwrap(), vec!["water"]);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -597,6 +599,22 @@ mod tests {
         let files = read_npz(&buf).unwrap();
         assert_eq!(files["ok"].f64s().unwrap(), vec![1.0]);
         assert!(!files.contains_key("note.txt"));
+    }
+
+    #[test]
+    fn nested_npz_members_keep_their_full_key() {
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("nested/dose.npy", options).unwrap();
+            std::io::Write::write_all(&mut writer, &serialize_npy(&npy_f64(&[1], &[2.0])).unwrap())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let files = read_npz(&buf).unwrap();
+        assert_eq!(files["nested/dose"].f64s().unwrap(), vec![2.0]);
+        assert!(!files.contains_key("dose"));
     }
 
     #[test]

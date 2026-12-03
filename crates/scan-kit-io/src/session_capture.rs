@@ -77,7 +77,10 @@ impl Sheet {
     /// `data.csv` headers carry `(unit)` suffixes (`timestamp(ms)`); look up by
     /// the bare column name.
     fn column(&self, name: &str) -> Option<usize> {
-        self.header.iter().position(|cell| base_name(cell) == name)
+        self.header
+            .iter()
+            .position(|cell| cell == name)
+            .or_else(|| self.header.iter().position(|cell| base_name(cell) == name))
     }
 }
 
@@ -1310,7 +1313,7 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Stri
                 dest = format!("{base}_raw_{suffix}");
                 suffix += 1;
             }
-            pairs.push((dest, base_name(name).to_owned()));
+            pairs.push((dest, name.to_owned()));
         }
     }
     (
@@ -2373,6 +2376,19 @@ mod tests {
             }
         });
         host
+    }
+
+    #[test]
+    fn spot_join_reads_unit_suffixed_duplicate_columns_from_their_own_cells() {
+        let tx2 = sheet("spot_no,layer_id,foo(mm),foo(cm)\n1,0,10,20\n");
+        let parts = vec![(device("TX2"), tx2)];
+        let text = join_spot_data(&refs(&parts), &mut Vec::new()).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "spot_no,layer_id,foo_raw,foo_raw_2,_state,datetime,state"
+        );
+        assert_eq!(lines.next().unwrap(), "1,0,10,20,1,,");
     }
 
     #[test]
