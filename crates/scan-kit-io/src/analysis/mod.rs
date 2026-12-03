@@ -1578,4 +1578,188 @@ mod tests {
         let (lo, hi) = span(&[70.0, 70.0]);
         assert!(lo < 70.0 && hi > 70.0, "{lo} {hi}");
     }
+
+    #[test]
+    fn timeline_probe_distribution_shows_plan_for_one_based_single_spot_layers() {
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-parked-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
+        std::fs::create_dir_all(session.join("layer-1/run-0")).unwrap();
+        // Parked multi-layer map: 0-based spot_no across layers with zero spatial span.
+        std::fs::write(
+            session.join("input_map.csv"),
+            "ENERGY,X_POSITION,Y_POSITION,spot_no,layer_id\n250,0.0,0.0,0,101\n240,0.0,0.0,1,102\n",
+        )
+        .unwrap();
+        // Timeslice logs use 1-based spot_no (1, 2) with field probes and IC1 position.
+        std::fs::write(
+            session.join("layer-0/run-0/timeslice_data_device_units.csv"),
+            "spot_no,layer_id,r_tx2_probe_x,r_tx2_probe_y,spot_no,layer_id,rci_in_trigger,r_ic1_x_position,r_ic1_y_position\n\
+             1,101,10.0,20.0,1,101,1,64.5,64.5\n\
+             1,101,10.5,20.5,1,101,1,64.5,64.5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("layer-1/run-0/timeslice_data_device_units.csv"),
+            "spot_no,layer_id,r_tx2_probe_x,r_tx2_probe_y,spot_no,layer_id,rci_in_trigger,r_ic1_x_position,r_ic1_y_position\n\
+             2,102,11.0,21.0,2,102,1,64.5,64.5\n",
+        )
+        .unwrap();
+        let slice = crate::tables::slice_table(&root, "sess");
+        assert_eq!(finite(slice.get("plan_x")), vec![0.0, 0.0, 0.0]);
+        assert_eq!(finite(slice.get("plan_y")), vec![0.0, 0.0, 0.0]);
+        let scene = analysis_scene(
+            "timeline",
+            &root,
+            &["sess".into()],
+            &json!({"y": "probe_field", "scatter": "On"}),
+        )
+        .unwrap();
+        assert!(scene
+            .controls
+            .iter()
+            .any(|control| control.id == "plan" && control.value == "On"));
+        assert!(scene.panels.iter().any(|panel| {
+            panel.equal && panel.x_label == "Plan X (mm)" && panel.y_label == "Plan Y (mm)"
+        }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeline_probe_distribution_resolves_g2_timeslice_plan_and_positions() {
+        let root = std::env::temp_dir().join(format!("scan-kit-g2-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
+        // 12-spot G2 scan: 0-based spot_no in input_map, 1-based in spot_data & timeslice.
+        let mut map = String::from("ENERGY,X_POSITION,Y_POSITION,spot_no,layer_id\n");
+        let mut spot = String::from(
+            "spot_no,layer_id,ic1_total_dose_spot,r_ic1_x_spot_raw,r_ic1_x_spot,r_ic1_y_spot_raw,r_ic1_y_spot\n",
+        );
+        let mut ts = String::from(
+            "spot_no,layer_id,r_xB,r_yB,spot_no,layer_id,r_beamOk,r_ic1_x,r_ic1_x_confidence,spot_no,layer_id,r_ic1_y,r_ic1_y_confidence\n",
+        );
+        for i in 0..12 {
+            let x = -110.0 + i as f32 * 20.0;
+            let y = -55.0 + i as f32 * 10.0;
+            let raw_x = 64.0 + x / 2.0;
+            let raw_y = 64.0 + y / 2.0;
+            map.push_str(&format!("220,{x},{y},{i},3346\n"));
+            let s = i + 1;
+            spot.push_str(&format!("{s},3346,1.0,{raw_x},{x},{raw_y},{y}\n"));
+            ts.push_str(&format!(
+                "{s},3346,{x},{y},{s},3346,1,{raw_x},95.0,{s},3346,{raw_y},95.0\n"
+            ));
+        }
+        std::fs::write(session.join("input_map.csv"), map).unwrap();
+        std::fs::write(session.join("spot_data.csv"), spot).unwrap();
+        std::fs::write(
+            session.join("layer-0/run-0/timeslice_data_device_units.csv"),
+            ts,
+        )
+        .unwrap();
+        let slice = crate::tables::slice_table(&root, "sess");
+        let plan_x = finite(slice.get("plan_x"));
+        let ic1_x = finite(slice.get("ic1_x"));
+        let err_x = finite(slice.get("ic1_x_err"));
+        assert_eq!(plan_x.len(), 12);
+        assert_eq!(ic1_x.len(), 12);
+        assert!((plan_x[0] - (-110.0)).abs() < 1e-3, "{:?}", plan_x);
+        assert!(
+            err_x.iter().all(|e| e.abs() < 1e-2),
+            "spot_no shift should align each G2 spot with zero error: {err_x:?}"
+        );
+        let scene = analysis_scene(
+            "timeline",
+            &root,
+            &["sess".into()],
+            &json!({"y": "probe_field", "scatter": "On"}),
+        )
+        .unwrap();
+        let side_labels: Vec<&str> = scene
+            .panels
+            .iter()
+            .filter(|panel| panel.equal)
+            .map(|panel| panel.x_label.as_str())
+            .collect();
+        assert_eq!(side_labels, ["Plan X (mm)", "IC1 X (mm)"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn distribution_falls_back_to_input_map_when_table_has_no_plan_join() {
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-map-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(session.join("layer-0/run-0")).unwrap();
+        // input_map has plan positions, but no layer_id / spot_no join keys.
+        std::fs::write(
+            session.join("input_map.csv"),
+            "ENERGY,X_POSITION,Y_POSITION\n200,-50,25\n200,50,-25\n",
+        )
+        .unwrap();
+        // spot_data has only -1 sentinel rows (e.g. dry-run / no-beam session),
+        // so spot_table masks all rows out.
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose,r_ic1_x_spot_position,r_ic1_y_spot_position\n-1,-1,-1\n-1,-1,-1\n",
+        )
+        .unwrap();
+        // Timeslice has only Hall probes (no IC positions, no layer_id/spot_no).
+        std::fs::write(
+            session.join("layer-0/run-0/timeslice_data_device_units.csv"),
+            "r_tx2_probe_x,r_tx2_probe_y\n10.0,20.0\n15.0,25.0\n",
+        )
+        .unwrap();
+        // 1. Timeline with Field Probes on left + Distribution on right still shows Plan.
+        let timeline = analysis_scene(
+            "timeline",
+            &root,
+            &["sess".into()],
+            &json!({"y": "probe_field", "scatter": "On"}),
+        )
+        .unwrap();
+        assert!(timeline
+            .controls
+            .iter()
+            .any(|control| control.id == "plan" && control.value == "On"));
+        assert!(timeline.panels.iter().any(|panel| {
+            panel.equal && panel.x_label == "Plan X (mm)" && panel.y_label == "Plan Y (mm)"
+        }));
+        // 2. Spot Distribution with empty/sentinel spot_data still shows Plan from input_map.csv.
+        let dist = analysis_scene(
+            "distribution",
+            &root,
+            &["sess".into()],
+            &json!({"source": "Spot"}),
+        )
+        .unwrap();
+        assert!(dist
+            .controls
+            .iter()
+            .any(|control| control.id == "plan" && control.value == "On"));
+        assert!(dist.panels.iter().any(|panel| {
+            panel.equal && panel.x_label == "Plan X (mm)" && panel.y_label == "Plan Y (mm)"
+        }));
+        // Toggling Plan off still hides it while keeping the checkbox available.
+        let dist_off = analysis_scene(
+            "distribution",
+            &root,
+            &["sess".into()],
+            &json!({"source": "Spot", "plan": "Off"}),
+        )
+        .unwrap();
+        assert!(dist_off
+            .controls
+            .iter()
+            .any(|control| control.id == "plan" && control.value == "Off"));
+        assert!(dist_off
+            .panels
+            .iter()
+            .all(|panel| panel.x_label != "Plan X (mm)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -6,7 +6,7 @@
 //! `spot_no` starts that controller's own block, and the `.1` suffix matches pandas.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1041,6 +1041,23 @@ fn map_sheet(root: &Path, session: &str) -> Arc<Sheet> {
     )
 }
 
+/// Planned `(x, y)` coordinates directly from `input_map.csv`, independent of
+/// `spot_data.csv` or timeslice join keys.
+pub(crate) fn plan_positions(root: &Path, session: &str) -> Option<(Vec<f32>, Vec<f32>)> {
+    let map = map_sheet(root, session);
+    let xs = column(&map, "x_position", &["position_x", "X_POSITION", "x_pos"]);
+    let ys = column(&map, "y_position", &["position_y", "Y_POSITION", "y_pos"]);
+    let mut ox = Vec::new();
+    let mut oy = Vec::new();
+    for (x, y) in xs.iter().zip(ys) {
+        if x.is_finite() && y.is_finite() {
+            ox.push(*x);
+            oy.push(*y);
+        }
+    }
+    (!ox.is_empty()).then_some((ox, oy))
+}
+
 pub(crate) fn merged_timeslice(root: &Path, session: &str) -> Table {
     cached_timeslice(root, session, "merged", false, Family::All, |frames| {
         let mut merged: BTreeMap<String, Vec<f32>> = BTreeMap::new();
@@ -1703,10 +1720,16 @@ fn plan_fit_axis(
     // spot_no pairs IC2 strips with the wrong plan rows.
     let (spots, layers) = clock_columns(sheet, Some(clock));
     let (spots, layers) = (spots?, layers?);
+    let len = n.min(spots.len()).min(layers.len());
+    let mut observed = HashMap::new();
+    record_clock_keys(Some(&layers[..len]), Some(&spots[..len]), &mut observed);
+    let mins = plan_min_spots(&plan.rows);
+    let shift = infer_spot_shift(&observed, &plan.rows, &mins);
     let mut strips = Vec::new();
     let mut isos = Vec::new();
-    for row in 0..n.min(spots.len()).min(layers.len()) {
-        let key = (layers[row].to_bits(), spots[row].to_bits());
+    for row in 0..len {
+        let shifted = spots[row] + shift;
+        let key = (layers[row].to_bits(), shifted.to_bits());
         let Some(&index) = plan.rows.get(&key) else {
             continue;
         };
@@ -1958,7 +1981,9 @@ fn spot_positions<'a>(
         }
         // Raw-only sessions have strips, not millimetres: fit them against the
         // plan so the iso-frame quantities still resolve.
-        let Some((raw_name, raw)) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
+        let Some((raw_name, raw)) =
+            column_suffix(spot, ic, axis, &["spot_position_raw", "spot_raw"])
+        else {
             continue;
         };
         if raw.len() < n {
@@ -2432,26 +2457,34 @@ fn build_slice_metric(
         .as_deref()
         .map(strip_axes)
         .unwrap_or([None, None, None, None]);
-    let (mut axes, shifts) = if let Some((fitted, shifts)) = fitted {
+    let (mut axes, mut shifts, shift_known) = if let Some((fitted, shifts)) = fitted {
         let mut axes = strips;
         let mut out = [0.0; 4];
+        let mut known = [false; 4];
         for index in 0..4 {
             if fitted[index].is_some() {
                 axes[index] = fitted[index];
                 out[index] = shifts[index];
+                known[index] = true;
             }
         }
-        (axes, out)
+        (axes, out, known)
     } else {
-        (strips, [0.0; 4])
+        (strips, [0.0; 4], [false; 4])
     };
+    // Sessions without target columns (G2, older G3) or without spatial span
+    // (parked / single-spot layers) still offset 1-based timeslice spot_no
+    // against 0-based input_map spot_no — infer the shift from key coverage.
+    let plan_shift = resolve_clock_shifts(&frames.sheets, &plan, &mut shifts, &shift_known);
     // A parked map has no span, so the strip fit cannot run. devices.xml is the
     // conversion that wrote the spot file's millimetre columns.
     if !chamber {
         let device = device_axes(&discover::session_directory(root, session));
         for (axis, device) in axes.iter_mut().zip(device) {
-            if let Some(device) = device {
-                *axis = Some(device);
+            if axis.is_none() {
+                if let Some(device) = device {
+                    *axis = Some(device);
+                }
             }
         }
     }
@@ -2491,9 +2524,14 @@ fn build_slice_metric(
     let mut ic2_y_mm = Vec::with_capacity(rows);
     let mut sig: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(rows));
     let mut sig_err: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(rows));
-    let plan_ref = &plan;
-    let axes_ref = &axes;
-    let shifts_ref = &shifts;
+    let config = SliceGeometry {
+        plan: &plan,
+        axes: &axes,
+        shifts: &shifts,
+        plan_shift,
+        chamber,
+        gains,
+    };
     // Files do not share rows once the fit is known. Join before the table is published.
     let parts = std::thread::scope(|scope| {
         let mut jobs = Vec::new();
@@ -2509,11 +2547,7 @@ fn build_slice_metric(
                 frames.layers.get(file_index).copied().unwrap_or(-1),
                 file_index,
             );
-            jobs.push(scope.spawn(move || {
-                sheet_metric(
-                    sheet, plan_ref, axes_ref, shifts_ref, chamber, tagged, gains, start,
-                )
-            }));
+            jobs.push(scope.spawn(move || sheet_metric(sheet, &config, tagged, start)));
         }
         jobs.into_iter()
             .filter_map(|job| job.join().unwrap())
@@ -2743,6 +2777,8 @@ fn num_col<'a>(sheet: &'a Sheet, name: &str) -> Option<&'a [f32]> {
 fn bind_axis<'a>(sheet: &'a Sheet, ic: &str, axis: &str) -> AxisCols<'a> {
     let position = format!("r_{ic}_{axis}_position");
     let spot_position = format!("r_{ic}_{axis}_spot_position");
+    let bare = format!("r_{ic}_{axis}");
+    let spot_bare = format!("r_{ic}_{axis}_spot");
     let gates = [
         format!("{ic}_{axis}_fit_ok"),
         format!("r_{ic}_{axis}_spot_position_ok"),
@@ -2750,6 +2786,8 @@ fn bind_axis<'a>(sheet: &'a Sheet, ic: &str, axis: &str) -> AxisCols<'a> {
     ];
     let raw_name = num_named(sheet, &position)
         .or_else(|| num_named(sheet, &spot_position))
+        .or_else(|| num_named(sheet, &bare))
+        .or_else(|| num_named(sheet, &spot_bare))
         .map(str::to_owned);
     let (spot, layer) = clock_columns(sheet, raw_name.as_deref());
     AxisCols {
@@ -2765,6 +2803,25 @@ fn bind_axis<'a>(sheet: &'a Sheet, ic: &str, axis: &str) -> AxisCols<'a> {
         sigma: num_col(sheet, &format!("r_{ic}_{axis}_sigma")),
         sigma_target: num_col(sheet, &format!("{ic}_sigma_{axis}_target")),
     }
+}
+
+/// First controller block in `sheet` that owns both `spot_no` and `layer_id`.
+/// Used when plan lookup cannot borrow a clock from any chamber axis.
+fn first_clock_columns(sheet: &Sheet) -> (Option<&[f32]>, Option<&[f32]>) {
+    let mut blocks: Vec<u32> = sheet.block.values().copied().collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    for block in blocks {
+        let spot = column_on_block(sheet, "spot_no", block);
+        let layer = column_on_block(sheet, "layer_id", block);
+        if spot.is_some() && layer.is_some() {
+            return (spot, layer);
+        }
+    }
+    (
+        shared_column(sheet, "spot_no"),
+        shared_column(sheet, "layer_id"),
+    )
 }
 
 /// Spot and layer written by the same controller as `column`.
@@ -2818,16 +2875,30 @@ struct SheetMetric {
     sig_err: [Vec<f32>; 4],
 }
 
+#[derive(Clone, Copy)]
+struct SliceGeometry<'a> {
+    plan: &'a HashMap<(u32, u32), (f32, f32)>,
+    axes: &'a [Option<(f32, f32)>; 4],
+    shifts: &'a [f32; 4],
+    plan_shift: f32,
+    chamber: bool,
+    gains: [f32; 4],
+}
+
 fn sheet_metric(
     sheet: &Sheet,
-    plan: &HashMap<(u32, u32), (f32, f32)>,
-    axes: &[Option<(f32, f32)>; 4],
-    shifts: &[f32; 4],
-    chamber: bool,
+    config: &SliceGeometry<'_>,
     tagged: f32,
-    gains: [f32; 4],
     start: usize,
 ) -> Option<SheetMetric> {
+    let SliceGeometry {
+        plan,
+        axes,
+        shifts,
+        plan_shift: fallback_plan_shift,
+        chamber,
+        gains,
+    } = *config;
     let trigger = column_any(sheet, GATE_NAMES);
     // Trigger-less files still emit geometry - align on the longest column
     // like sample_len rather than dropping the metric entirely.
@@ -2845,6 +2916,16 @@ fn sheet_metric(
         bind_axis(sheet, "ic2", "x"),
         bind_axis(sheet, "ic2", "y"),
     ];
+    let (plan_layer, plan_spot, plan_shift) = bound
+        .iter()
+        .zip(shifts.iter().copied())
+        .find_map(|(axis, shift)| {
+            (axis.layer.is_some() && axis.spot.is_some()).then_some((axis.layer, axis.spot, shift))
+        })
+        .unwrap_or_else(|| {
+            let (spot, layer) = first_clock_columns(sheet);
+            (layer, spot, fallback_plan_shift)
+        });
     let plan_x = [true, false, true, false];
     let mut energy = Vec::with_capacity(count);
     let mut beam = Vec::with_capacity(count);
@@ -2855,20 +2936,21 @@ fn sheet_metric(
     let mut sig: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(count));
     let mut sig_err: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::with_capacity(count));
     // One timeslice spot is thousands of rows. The plan key stays put.
+    let mut plan_clock_hit: Option<(u32, u32, Option<(f32, f32)>)> = None;
     let mut plan_hit: [Option<(u32, u32, Option<(f32, f32)>)>; 4] = [None; 4];
     for row in start..n {
         let on = trigger.is_none_or(|trigger| trigger[row] > 0.5);
         beam.push(if on { 1.0 } else { 0.0 });
         energy.push(tagged);
-        let ic1 = plan_cached(
+        let planned_pt = plan_cached(
             plan,
-            bound[0].layer,
-            bound[0].spot,
+            plan_layer,
+            plan_spot,
             row,
-            shifts[0],
-            &mut plan_hit[0],
+            plan_shift,
+            &mut plan_clock_hit,
         );
-        let (x, y) = ic1.unwrap_or((f32::NAN, f32::NAN));
+        let (x, y) = planned_pt.unwrap_or((f32::NAN, f32::NAN));
         planned_x.push(x);
         planned_y.push(y);
         let mut position = [f32::NAN; 4];
@@ -3042,6 +3124,127 @@ fn plan_xy(map: &Sheet) -> HashMap<(u32, u32), (f32, f32)> {
     out
 }
 
+fn plan_min_spots<V>(plan: &HashMap<(u32, u32), V>) -> HashMap<u32, f32> {
+    let mut mins: HashMap<u32, f32> = HashMap::new();
+    for &(layer, spot) in plan.keys() {
+        let spot = f32::from_bits(spot);
+        if !spot.is_finite() {
+            continue;
+        }
+        mins.entry(layer)
+            .and_modify(|have| *have = have.min(spot))
+            .or_insert(spot);
+    }
+    mins
+}
+
+fn record_clock_keys(
+    layer: Option<&[f32]>,
+    spot: Option<&[f32]>,
+    observed: &mut HashMap<(u32, u32), usize>,
+) {
+    let (Some(layer), Some(spot)) = (layer, spot) else {
+        return;
+    };
+    let mut current: Option<((u32, u32), usize)> = None;
+    for (&l, &s) in layer.iter().zip(spot) {
+        if !l.is_finite() || !s.is_finite() {
+            continue;
+        }
+        let key = (l.to_bits(), s.to_bits());
+        match &mut current {
+            Some((have, count)) if *have == key => *count += 1,
+            Some((have, count)) => {
+                *observed.entry(*have).or_insert(0) += *count;
+                *have = key;
+                *count = 1;
+            }
+            None => current = Some((key, 1)),
+        }
+    }
+    if let Some((key, count)) = current {
+        *observed.entry(key).or_insert(0) += count;
+    }
+}
+
+fn infer_spot_shift<V>(
+    observed: &HashMap<(u32, u32), usize>,
+    plan: &HashMap<(u32, u32), V>,
+    mins: &HashMap<u32, f32>,
+) -> f32 {
+    if observed.is_empty() || plan.is_empty() {
+        return 0.0;
+    }
+    let mut best: Option<((usize, usize, usize, i32, i32), f32)> = None;
+    for shift in -2i32..=2 {
+        let mut unique_hits = 0usize;
+        let mut row_hits = 0usize;
+        let mut min_hits = HashSet::new();
+        for (&(layer, spot), &rows) in observed {
+            let shifted = f32::from_bits(spot) + shift as f32;
+            if !shifted.is_finite() {
+                continue;
+            }
+            let key = (layer, shifted.to_bits());
+            if plan.contains_key(&key) {
+                unique_hits += 1;
+                row_hits += rows;
+                if mins.get(&layer).is_some_and(|&min| min.to_bits() == key.1) {
+                    min_hits.insert(layer);
+                }
+            }
+        }
+        if unique_hits == 0 {
+            continue;
+        }
+        let rank = (unique_hits, min_hits.len(), row_hits, -shift.abs(), shift);
+        if best.as_ref().is_none_or(|(have, _)| rank > *have) {
+            best = Some((rank, shift as f32));
+        }
+    }
+    best.map_or(0.0, |(_, shift)| shift)
+}
+
+fn resolve_clock_shifts(
+    sheets: &[Arc<Sheet>],
+    plan: &HashMap<(u32, u32), (f32, f32)>,
+    shifts: &mut [f32; 4],
+    known: &[bool; 4],
+) -> f32 {
+    if plan.is_empty() {
+        return 0.0;
+    }
+    let mins = plan_min_spots(plan);
+    let axes = [("ic1", "x"), ("ic1", "y"), ("ic2", "x"), ("ic2", "y")];
+    let mut any_axis_clock = false;
+    for (index, (ic, axis)) in axes.into_iter().enumerate() {
+        if known[index] {
+            any_axis_clock = true;
+            continue;
+        }
+        let mut observed = HashMap::new();
+        for sheet in sheets {
+            let bound = bind_axis(sheet, ic, axis);
+            if bound.layer.is_some() && bound.spot.is_some() {
+                any_axis_clock = true;
+                record_clock_keys(bound.layer, bound.spot, &mut observed);
+            }
+        }
+        if !observed.is_empty() {
+            shifts[index] = infer_spot_shift(&observed, plan, &mins);
+        }
+    }
+    if any_axis_clock {
+        return shifts[0];
+    }
+    let mut observed = HashMap::new();
+    for sheet in sheets {
+        let (spot, layer) = first_clock_columns(sheet);
+        record_clock_keys(layer, spot, &mut observed);
+    }
+    infer_spot_shift(&observed, plan, &mins)
+}
+
 fn plan_spans(plan: &HashMap<(u32, u32), (f32, f32)>) -> bool {
     let mut x_lo = f32::MAX;
     let mut x_hi = f32::MIN;
@@ -3145,10 +3348,11 @@ fn strip_axes(spot: &Sheet) -> [Option<(f32, f32)>; 4] {
         .into_iter()
         .enumerate()
     {
-        let Some((_, strip)) = column_suffix(spot, ic, axis, &["spot_position_raw"]) else {
+        let Some((_, strip)) = column_suffix(spot, ic, axis, &["spot_position_raw", "spot_raw"])
+        else {
             continue;
         };
-        let Some((_, iso)) = column_suffix(spot, ic, axis, &["spot_position"]) else {
+        let Some((_, iso)) = column_suffix(spot, ic, axis, &["spot_position", "spot"]) else {
             continue;
         };
         axes[index] = fit_strip_iso(strip, iso);
@@ -4471,6 +4675,17 @@ fn slice_column(name: &str) -> bool {
         || lower.contains("fit_ok")
         || lower.contains("confidence")
         || lower.contains("error_code")
+        || matches!(
+            lower.as_str(),
+            "r_ic1_x"
+                | "r_ic1_y"
+                | "r_ic2_x"
+                | "r_ic2_y"
+                | "r_ic1_x_spot"
+                | "r_ic1_y_spot"
+                | "r_ic2_x_spot"
+                | "r_ic2_y_spot"
+        )
 }
 
 fn family_parse(family: Family) -> (Keep, fn(&str) -> bool) {

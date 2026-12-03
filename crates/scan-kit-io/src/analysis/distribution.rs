@@ -602,17 +602,48 @@ fn column_scene(
     let tables = crate::tables::map_sessions(session_ids, |session| {
         session_table(root, session, mode, grain)
     });
-    let has_plan = tables
-        .iter()
-        .any(|table| finite_col(table, "plan_x").is_some());
+    // When a session's spot or timeslice table has no joined plan coordinates
+    // (missing or all-sentinel spot_data, missing layer/spot join keys, or a
+    // plan-only folder), read the plan directly from input_map.csv.
+    let map_plans: Vec<Option<(Vec<f32>, Vec<f32>)>> = if mode == "position" {
+        session_ids
+            .iter()
+            .zip(&tables)
+            .map(|(session, table)| {
+                if finite_col(table, "plan_x").is_some() && finite_col(table, "plan_y").is_some() {
+                    None
+                } else {
+                    crate::tables::plan_positions(root, session)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_plan = tables.iter().any(|table| {
+        finite_col(table, "plan_x").is_some() && finite_col(table, "plan_y").is_some()
+    }) || map_plans.iter().any(Option::is_some);
     let drawn_plan = mode == "position" && plan && has_plan;
     let stripped = live.then(|| without_playhead(segments));
     let mut columns = Vec::new();
     for (name, x_key, y_key) in column_specs(mode, ic1, ic2, drawn_plan) {
         let mut clouds = Vec::new();
         let mut windowed = Vec::new();
-        for table in &tables {
-            let (xs, ys, times) = if let Some(full) = stripped.as_deref() {
+        for (index, table) in tables.iter().enumerate() {
+            let (xs, ys, times) = if name == "Plan" {
+                if let Some((px, py)) = map_plans.get(index).and_then(Option::as_ref) {
+                    (px.clone(), py.clone(), Vec::new())
+                } else if let Some(full) = stripped.as_deref() {
+                    let timed = kept_pairs(table, x_key, y_key, full, true);
+                    if timed.2.is_empty() {
+                        kept_pairs(table, x_key, y_key, segments, false)
+                    } else {
+                        timed
+                    }
+                } else {
+                    kept_pairs(table, x_key, y_key, segments, false)
+                }
+            } else if let Some(full) = stripped.as_deref() {
                 let timed = kept_pairs(table, x_key, y_key, full, true);
                 if timed.2.is_empty() {
                     kept_pairs(table, x_key, y_key, segments, false)
