@@ -1566,7 +1566,16 @@ fn member_root(name: &str) -> Option<String> {
     let name = normalize_member(name);
     name.split('/')
         .next()
-        .filter(|root| name.contains('/') && !root.is_empty())
+        .filter(|root| {
+            name.contains('/')
+                && !root.is_empty()
+                // Flat session trees use structural layer/run directories;
+                // they are not independent session roots.
+                && !root.starts_with("layer-")
+                && !root.starts_with("run-")
+                && *root != "config"
+                && *root != "ic_hv_toggle"
+        })
         .map(str::to_owned)
 }
 
@@ -2215,13 +2224,26 @@ mod tests {
 
         write_zip(
             &zip,
-            &[(
-                "layer-0/run-0/timeslice_data_device_units.csv",
-                b"flat\n1\n",
-            )],
+            &[
+                ("input_map.csv", b"energy\n70\n"),
+                ("config/dcs/RCI.xml", b"<xml/>\n"),
+                ("ic_hv_toggle/IX256_1_HCC.csv", b"hv\n1\n"),
+                (
+                    "layer-0/run-0/timeslice_data_device_units.csv",
+                    b"flat\n1\n",
+                ),
+                (
+                    "layer-1/run-0/timeslice_data_device_units.csv",
+                    b"flat\n2\n",
+                ),
+            ],
         )
         .unwrap();
-        assert_eq!(read_timeslice_frames(&zip, "sess").len(), 1);
+        assert_eq!(
+            read_session_file(&zip, "sess", "input_map.csv"),
+            Some(b"energy\n70\n".to_vec())
+        );
+        assert_eq!(read_timeslice_frames(&zip, "sess").len(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 
