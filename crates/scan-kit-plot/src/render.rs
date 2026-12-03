@@ -6157,26 +6157,6 @@ fn superscript_exp(exp: i32) -> String {
         .collect()
 }
 
-fn short_tick(value: f32) -> String {
-    if !value.is_finite() || value.abs() < 1e-8 {
-        return "0".into();
-    }
-    let exp = value.abs().log10().floor();
-    let scale = 10.0_f32.powf(exp - 3.0);
-    let rounded = (value / scale).round() * scale;
-    if rounded.abs() < 1e-8 {
-        return "0".into();
-    }
-    let decimals = (3 - rounded.abs().log10().floor() as i32).max(0) as usize;
-    let text = format!("{rounded:.decimals$}");
-    let trimmed = if text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        text
-    };
-    trimmed.replace('-', "−")
-}
-
 fn tick_labels(values: &[f32]) -> (Vec<String>, String) {
     if values.is_empty() {
         return (Vec::new(), String::new());
@@ -6187,15 +6167,23 @@ fn tick_labels(values: &[f32]) -> (Vec<String>, String) {
     let mut scale = 1.0_f32;
     let mut offset = String::new();
     if peak > 0.0 && peak.is_finite() {
+        let lo = values
+            .iter()
+            .fold(f32::INFINITY, |lo, value| lo.min(*value));
+        let hi = values
+            .iter()
+            .fold(f32::NEG_INFINITY, |hi, value| hi.max(*value));
         let exp = peak.log10().floor() as i32;
-        if !(-2..=3).contains(&exp) {
+        // Scaling a narrow span in f32 can erase the endpoint distinction it
+        // is meant to compact. Keep close ranges unscaled and exact instead.
+        if !(-2..=3).contains(&exp) && hi - lo > peak * 1e-5 {
             scale = 10.0_f32.powi(exp);
             offset = format!("×10{}", superscript_exp(exp));
         }
     }
     let labels = values
         .iter()
-        .map(|value| short_tick(*value / scale))
+        .map(|value| format_tick(*value / scale).replace('-', "−"))
         .collect();
     (labels, offset)
 }
@@ -11736,6 +11724,12 @@ mod tests {
         assert!(offset.contains('⁻'), "{offset}");
         let (_, _, labels, _) = color_axis_ticks(-2.0, 0.0, 4);
         assert!(labels.iter().any(|label| label.contains('−')), "{labels:?}");
+        let (_, _, close, _) = color_axis_ticks(1.000001, 1.000002, 4);
+        assert_eq!(
+            close.iter().collect::<std::collections::HashSet<_>>().len(),
+            close.len(),
+            "close color-axis endpoints collapsed: {close:?}"
+        );
 
         let mut scene = line_scene();
         scene.panels[0].title = "Axial".into();
