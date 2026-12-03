@@ -1015,24 +1015,26 @@ fn hang_ticks(best: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f32>
     let stride = nice_step(ceil(count / 96.0));
     let positions = ceil(count / stride);
     let every = stride * nice_step(ceil(positions / 8.0));
-    var k = ceil(k0 / stride - 0.000001) * stride;
+    let first = ceil(k0 / stride - 0.000001) * stride;
+    let last = floor(k1 / stride + 0.000001) * stride;
+    var k = first;
     var n = 0;
     loop {
         if (k > k1 + 0.01 || n >= 96) { break; }
         let mark = k * 10.0;
-        let len = select(stub * 0.55, stub, tick_major(k, every, k0, k1));
+        let len = select(stub * 0.55, stub, tick_major(k, every, first, last));
         let root = edge_root(axis, mark, origin, z1);
         let sample = edge_px(cam, to_view_pt(root, origin, extent), to_view_pt(root + out * len, origin, extent));
         nearest = consider(nearest, sample, ink, t_lo, t_hi);
         k = k + stride;
         n = n + 1;
     }
-    if (k1 < k0 || abs(lo - k0 * 10.0) > 0.05) {
+    if (k1 < k0 || abs(lo - first * 10.0) > 0.05) {
         let root = edge_root(axis, lo, origin, z1);
         let sample = edge_px(cam, to_view_pt(root, origin, extent), to_view_pt(root + out * stub, origin, extent));
         nearest = consider(nearest, sample, ink, t_lo, t_hi);
     }
-    if (k1 < k0 || abs(hi - k1 * 10.0) > 0.05) {
+    if (k1 < k0 || abs(hi - last * 10.0) > 0.05) {
         let root = edge_root(axis, hi, origin, z1);
         let sample = edge_px(cam, to_view_pt(root, origin, extent), to_view_pt(root + out * stub, origin, extent));
         nearest = consider(nearest, sample, ink, t_lo, t_hi);
