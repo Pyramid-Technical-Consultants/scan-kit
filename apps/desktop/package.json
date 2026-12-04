@@ -13,7 +13,9 @@
     "lint": "oxlint",
     "knip": "knip",
     "tauri": "node scripts/tauri.mjs",
-    "screenshots": "node scripts/capture-doc-screenshots.mjs"
+    "screenshots": "node scripts/capture-doc-screenshots.mjs",
+    "stress:fixture": "cargo run -p scan-kit-plot --example stress_fixture --release -- stress/fixture.plot",
+    "stress": "npm run wasm:canary && npm run stress:fixture && echo stress harness ready - run npx vite and open /stress/"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
