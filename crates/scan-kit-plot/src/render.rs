@@ -3390,8 +3390,8 @@ impl Plot {
         if !inside(layout[index].plot, input.x, input.y) {
             return true;
         }
+        let buttons = if input.buttons == 0 { 1 } else { input.buttons };
         if plane == 3 {
-            let buttons = if input.buttons == 0 { 1 } else { input.buttons };
             let left = (buttons & 1) != 0;
             let right = (buttons & 2) != 0;
             if input.drag && !(left && right) {
@@ -3427,7 +3427,7 @@ impl Plot {
             self.refresh_dose_overlay();
             return true;
         }
-        if input.drag {
+        if input.drag && (buttons & 1) != 0 {
             let cell = &layout[index];
             let [x, y] = self.view_camera(panel, &cell.plot).data_at(
                 input.x,
@@ -11248,6 +11248,48 @@ mod tests {
                 plot.pan[axis]
             );
         }
+    }
+
+    #[test]
+    fn a_right_drag_does_not_move_a_dose_slice_cursor() {
+        let mut plot = Plot::new(&dose_scene(4, vec![0.0; 64], 1, 0), [0.0; 4], [1.0; 4]);
+        let (width, height) = (640u32, 480u32);
+        let layout = plot.layout(width, height);
+        let cell = layout
+            .iter()
+            .find(|cell| plot.panels[cell.panel].title == "Axial")
+            .expect("axial cell")
+            .plot;
+        let x = cell.x + cell.w * 0.25;
+        let y = cell.y + cell.h * 0.75;
+        let before = plot.cursor;
+        plot.apply(
+            width,
+            height,
+            &PlotInput {
+                x,
+                y,
+                dx: 8.0,
+                drag: true,
+                buttons: 2,
+                ..PlotInput::default()
+            },
+        );
+        assert_eq!(plot.cursor, before);
+        plot.apply(width, height, &PlotInput::default());
+        plot.apply(
+            width,
+            height,
+            &PlotInput {
+                x,
+                y,
+                dx: 8.0,
+                drag: true,
+                buttons: 1,
+                ..PlotInput::default()
+            },
+        );
+        assert_ne!(plot.cursor, before);
     }
 
     #[test]
