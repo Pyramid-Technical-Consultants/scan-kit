@@ -11,6 +11,7 @@ pub(super) use super::discover;
 pub(super) use super::marks::{control, flag, labeled, pick, text};
 pub(super) use super::tables::{slice_table, spot_table, timeslice_metric, timeslice_signals};
 mod distribution;
+pub(crate) use distribution::z_orientation;
 mod session_log;
 mod timeline;
 
