@@ -6,6 +6,13 @@
 
 import init, { WebPlot, PlotPayload } from "/src/wasm/scan_kit_plot.js";
 
+// ?gl=1 forces the WebGL2 backend — the production corruption report ran on
+// Gl, so reproduction needs wgpu's GL path, not WebGPU. Hiding navigator.gpu
+// before init makes wgpu's detection fall through to GL.
+if (new URLSearchParams(location.search).get("gl") != null) {
+  Object.defineProperty(Navigator.prototype, "gpu", { get: () => undefined, configurable: true });
+}
+
 const log = (text, cls) => {
   const line = document.createElement("div");
   if (cls) line.className = cls;
