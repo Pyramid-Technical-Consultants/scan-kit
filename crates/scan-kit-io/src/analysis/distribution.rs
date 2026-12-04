@@ -61,6 +61,16 @@ fn z_choices(mode: &str, grain: &str) -> &'static [(&'static str, &'static str)]
     }
 }
 
+/// Panel z endpoints and the plane for clouds without a z value. Energy is a
+/// depth axis: higher energy penetrates farther, so it draws lower.
+fn z_orientation(zlo: f32, zhi: f32, z_key: Option<&str>) -> (f32, f32, f32) {
+    if z_key == Some("energy") {
+        (zhi, zlo, zhi)
+    } else {
+        (zlo, zhi, zlo)
+    }
+}
+
 fn z_grain<'a>(mode: &'a str, grain: &'a str) -> &'a str {
     if matches!(
         mode,
@@ -881,6 +891,7 @@ fn column_scene(
     } else {
         (0.0, 1.0)
     };
+    let (zmin, zmax, zfloor) = z_orientation(zlo, zhi, z_key);
     for column in &columns {
         let mut series = Vec::new();
         // Planar guides have no correct z plane in an orbit cloud; drawing
@@ -910,7 +921,7 @@ fn column_scene(
                 // Plan overlays (and a session missing the chosen column) sit
                 // on the floor rather than truncating to zero points.
                 let depth = if zs.is_empty() {
-                    vec![zlo; xs.len()]
+                    vec![zfloor; xs.len()]
                 } else {
                     zs.clone()
                 };
@@ -936,8 +947,8 @@ fn column_scene(
         let mut top = panel(String::new(), lo, hi, lo, hi, series);
         top.equal = !orbit;
         top.orbit = orbit;
-        top.zmin = zlo;
-        top.zmax = zhi;
+        top.zmin = zmin;
+        top.zmax = zmax;
         top.z_label = z_label.to_string();
         top.x_label = axis_name(column.name, "X", mode);
         top.y_label = axis_name(column.name, "Y", mode);
@@ -1103,6 +1114,7 @@ fn confidence_scene(
         } else {
             (0.0, 1.0)
         };
+        let (zmin, zmax, zfloor) = z_orientation(zlo, zhi, z_key);
         let series = clouds
             .iter()
             .flat_map(|(xs, ys, zs)| {
@@ -1110,7 +1122,7 @@ fn confidence_scene(
                     // A session missing the chosen column sits on the floor
                     // rather than truncating to zero points.
                     let depth = if zs.is_empty() {
-                        vec![zlo; xs.len()]
+                        vec![zfloor; xs.len()]
                     } else {
                         zs.clone()
                     };
@@ -1137,8 +1149,8 @@ fn confidence_scene(
             .collect();
         let mut view = placed(title.to_owned(), series);
         view.orbit = orbit;
-        view.zmin = zlo;
-        view.zmax = zhi;
+        view.zmin = zmin;
+        view.zmax = zmax;
         view.z_label = z_label.to_string();
         panels.push(view);
     }
@@ -1255,6 +1267,15 @@ mod tests {
             (-f32::MAX, f32::MAX)
         );
         assert_eq!(padded_span(&samples), (-f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn energy_is_the_only_depth_oriented_z_axis() {
+        assert_eq!(
+            z_orientation(70.0, 150.0, Some("energy")),
+            (150.0, 70.0, 150.0)
+        );
+        assert_eq!(z_orientation(0.0, 10.0, Some("time_s")), (0.0, 10.0, 0.0));
     }
 
     #[test]

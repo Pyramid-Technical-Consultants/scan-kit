@@ -1591,7 +1591,10 @@ fn orbit_matrix(
 ) -> [f32; 16] {
     let (xc, xh) = orbit_half(panel.xmin, panel.xmax);
     let (yc, yh) = orbit_half(panel.ymin, panel.ymax);
-    let (zc, zh) = orbit_half(panel.zmin, panel.zmax);
+    let (zc, mut zh) = orbit_half(panel.zmin, panel.zmax);
+    if panel.zmin > panel.zmax {
+        zh = -zh;
+    }
     let (right, up) = turntable_axes(pose.azimuth, pose.elevation);
     let mut reach_x = 0.0f32;
     let mut reach_y = 0.0f32;
@@ -14361,6 +14364,28 @@ mod tests {
         let high = project(matrix, [0.0, 0.0, 1.0], 100.0, 100.0);
         let separation = (low[0] - high[0]).hypot(low[1] - high[1]);
         assert!(separation > 5.0, "{low:?} {high:?}");
+    }
+
+    #[test]
+    fn a_reversed_z_axis_draws_high_values_lower() {
+        let mut panel = line_scene().panels.remove(0);
+        panel.orbit = true;
+        panel.xmin = -1.0;
+        panel.xmax = 1.0;
+        panel.ymin = -1.0;
+        panel.ymax = 1.0;
+        panel.zmin = 150.0;
+        panel.zmax = 70.0;
+        let rect = PlotRect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        let matrix = orbit_matrix(&panel, &rect, 100.0, 100.0, TurntablePose::home(), [0.0; 2]);
+        let shallow = project(matrix, [0.0, 0.0, 70.0], 100.0, 100.0);
+        let deep = project(matrix, [0.0, 0.0, 150.0], 100.0, 100.0);
+        assert!(deep[1] > shallow[1], "{shallow:?} {deep:?}");
     }
 
     #[test]

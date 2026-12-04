@@ -556,6 +556,7 @@ mod tests {
             .expect("plan column");
         assert!(plan.orbit);
         assert_eq!(plan.z_label, "Energy (MeV)");
+        assert!(plan.zmin > plan.zmax, "energy draws deeper downward");
         let points = plan
             .series
             .iter()
