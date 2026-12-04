@@ -2,12 +2,20 @@
 //! and tests. Built for `wasm32`, the desktop webview draws the same marks into
 //! its canvas with WebGPU or WebGL2.
 
+#[cfg(any(test, all(target_arch = "wasm32", feature = "canary-heap")))]
+mod canary;
 mod dose;
 mod payload;
 mod render;
 mod text;
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+// Diagnostic heap-canary allocator — wasm dev builds only, never the native
+// shell or a default wasm build. The canary module docs cover the build flag.
+#[cfg(all(target_arch = "wasm32", feature = "canary-heap"))]
+#[global_allocator]
+static CANARY_HEAP: canary::CanaryAlloc = canary::CanaryAlloc;
 
 pub use payload::{encode_plot, encode_plot_quality, encode_plot_reusing, plot_header, PlotHeader};
 #[cfg(not(target_arch = "wasm32"))]

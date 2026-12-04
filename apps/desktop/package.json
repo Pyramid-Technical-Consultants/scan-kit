@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "wasm": "cargo build -p scan-kit-plot --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/wasm ../../target/wasm32-unknown-unknown/release/scan_kit_plot.wasm",
+    "wasm:canary": "cargo build -p scan-kit-plot --target wasm32-unknown-unknown --release --features canary-heap && wasm-bindgen --target web --out-dir src/wasm ../../target/wasm32-unknown-unknown/release/scan_kit_plot.wasm",
     "dev": "node scripts/dev-server.mjs",
     "build": "npm run wasm && tsc && vite build",
     "preview": "vite preview",
