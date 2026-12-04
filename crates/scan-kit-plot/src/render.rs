@@ -1,7 +1,8 @@
 //! Rasterize a [`scan_kit_core::PlotScene`].
 //!
-//! Mark positions stay in data space (`z = 0`). The vertex shader multiplies by
-//! `clip_from_data`. Pan and zoom rewrite that matrix. Stroke width stays in pixels.
+//! Mark positions stay in data space. Planar marks use `z = 0`; an orbit scatter
+//! carries its third coordinate there. The vertex shader multiplies by
+//! `clip_from_data`. Pan, zoom, and orbit rewrite that matrix. Stroke width stays in pixels.
 //!
 //! Each panel paints the grid, solid quads and heatmaps, lines, points, the
 //! 1px bound, then labels. A dose color axis is drawn with the labels, in
@@ -47,7 +48,8 @@
 //! and that pass keeps the extrema in the pixel. A camera that gives a sample
 //! its own pixel draws it. Do not thin the series before it reaches this crate.
 //! Points that share a cell of a 4096 grid over the panel range keep the first
-//! sample. That is the mark that is uploaded, so a later zoom does not restore
+//! sample; orbit scatters bin the third axis too. That is the mark that is
+//! uploaded, so a later zoom does not restore
 //! samples that shared the cell. A point series that carries a sample time keeps
 //! every sample, sorted by that time. A time trace is monotonic in x and keeps
 //! every sample too. Playback draws each of those as one buffer range inside
