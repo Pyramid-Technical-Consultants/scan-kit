@@ -14,7 +14,9 @@
 //! centers, in the vertex shader and in [`stroke_cpu`], so a 1px line is one
 //! pixel. The bound is that stroke on the rectangle's outer pixels.
 //! A panel with `equal` letterboxes that rectangle to the camera's data
-//! aspect, so one data unit has the same pixel length on both axes.
+//! aspect, so one data unit has the same pixel length on both axes. Orbit
+//! scatters and the dose turntable share orientation state math, drag deltas,
+//! and Blender-style keys; their projections remain camera-specific.
 //! A dose slice fills its cell. The window grows on the longer side so a
 //! millimetre has the same pixel length on both axes, including after a
 //! quarter turn. That window is the ramp's zero. The volume stays on its
@@ -1518,17 +1520,46 @@ fn opening_azimuth(gantry_deg: f32) -> f32 {
     }
 }
 
-fn orbit_basis(azimuth: f32, elevation: f32) -> ([f32; 3], [f32; 3]) {
-    let (sa, ca) = azimuth.sin_cos();
-    let (se, ce) = elevation.sin_cos();
-    let look = [-ce * sa, ce * ca, -se];
-    let right = [ca, sa, 0.0];
-    let up = [
-        right[1] * look[2],
-        right[2] * look[0] - right[0] * look[2],
-        right[0] * look[1] - right[1] * look[0],
-    ];
-    (right, up)
+/// Shared orientation for the volume turntable and orbit scatter plots.
+/// Panning stays camera-specific: the volume pans a world-space look-at while
+/// scatter pans its orthographic picture in screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TurntablePose {
+    azimuth: f32,
+    elevation: f32,
+    zoom: f32,
+}
+
+impl TurntablePose {
+    fn home() -> Self {
+        Self {
+            azimuth: HOME_AZIMUTH,
+            elevation: HOME_ELEVATION,
+            zoom: 1.0,
+        }
+    }
+
+    fn opening(gantry_deg: f32) -> Self {
+        Self {
+            azimuth: opening_azimuth(gantry_deg),
+            ..Self::home()
+        }
+    }
+
+    fn turn(&mut self, dx: f32, dy: f32) {
+        let step = 0.5_f32.to_radians();
+        self.azimuth -= dx * step;
+        self.elevation = (self.elevation + dy * step)
+            .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+    }
+
+    fn zoom_drag(&mut self, dy: f32) {
+        self.zoom = (self.zoom * 1.007_f32.powf(dy)).clamp(0.2, 8.0);
+    }
+
+    fn zoom_wheel(&mut self, wheel: f32) {
+        self.zoom = (self.zoom * (wheel * 0.0015).exp()).clamp(0.2, 8.0);
+    }
 }
 
 fn orbit_half(lo: f32, hi: f32) -> (f32, f32) {
@@ -1555,15 +1586,13 @@ fn orbit_matrix(
     plot: &PlotRect,
     width: f32,
     height: f32,
-    azimuth: f32,
-    elevation: f32,
-    zoom: f32,
+    pose: TurntablePose,
     pan: [f32; 2],
 ) -> [f32; 16] {
     let (xc, xh) = orbit_half(panel.xmin, panel.xmax);
     let (yc, yh) = orbit_half(panel.ymin, panel.ymax);
     let (zc, zh) = orbit_half(panel.zmin, panel.zmax);
-    let (right, up) = orbit_basis(azimuth, elevation);
+    let (right, up) = turntable_axes(pose.azimuth, pose.elevation);
     let mut reach_x = 0.0f32;
     let mut reach_y = 0.0f32;
     for x in [-1.0, 1.0] {
@@ -1577,7 +1606,7 @@ fn orbit_matrix(
     let scale = (plot.w.max(1.0) / (2.0 * reach_x.max(1e-3)))
         .min(plot.h.max(1.0) / (2.0 * reach_y.max(1e-3)))
         * 0.84
-        * zoom.max(0.05);
+        * pose.zoom.max(0.05);
     let width = width.max(1.0);
     let height = height.max(1.0);
     let sx = scale * 2.0 / width;
@@ -1598,9 +1627,9 @@ fn orbit_matrix(
 }
 
 fn opening_pose(plot: &Plot, gantry_deg: f32) -> bool {
-    (plot.azimuth - opening_azimuth(gantry_deg)).abs() < 1.0e-4
-        && (plot.elevation - HOME_ELEVATION).abs() < 1.0e-4
-        && (plot.orbit_zoom - 1.0).abs() < 1.0e-4
+    (plot.volume_orbit.azimuth - opening_azimuth(gantry_deg)).abs() < 1.0e-4
+        && (plot.volume_orbit.elevation - HOME_ELEVATION).abs() < 1.0e-4
+        && (plot.volume_orbit.zoom - 1.0).abs() < 1.0e-4
         && plot.pan.iter().all(|axis| axis.abs() < 1.0e-4)
         && (plot.fov - scan_kit_core::FOV_Y).abs() < 1.0e-4
 }
@@ -1635,9 +1664,7 @@ pub struct Plot {
     split_grab: Option<SplitGrab>,
     pan_panel: Option<usize>,
     orbit_panel: Option<usize>,
-    scatter_azimuth: f32,
-    scatter_elevation: f32,
-    scatter_zoom: f32,
+    scatter_orbit: TurntablePose,
     /// Screen-pixel translation of an orbit scatter.
     scatter_pan: [f32; 2],
     /// Gap hit-test already ran for the current drag.
@@ -1649,9 +1676,7 @@ pub struct Plot {
     /// The ramp row changed after the atlas texture was uploaded.
     ramp_dirty: bool,
     cursor: [usize; 3],
-    azimuth: f32,
-    elevation: f32,
-    orbit_zoom: f32,
+    volume_orbit: TurntablePose,
     /// Radians. Zero is orthographic, matching vispy `fov == 0`.
     fov: f32,
     /// Last perspective field of view, restored by the ortho toggle.
@@ -1767,18 +1792,14 @@ impl Plot {
             split_grab: None,
             pan_panel: None,
             orbit_panel: None,
-            scatter_azimuth: HOME_AZIMUTH,
-            scatter_elevation: HOME_ELEVATION,
-            scatter_zoom: 1.0,
+            scatter_orbit: TurntablePose::home(),
             scatter_pan: [0.0; 2],
             split_probed: false,
             dose: None,
             dose_atlas: None,
             ramp_dirty: false,
             cursor: [0, 0, 0],
-            azimuth: HOME_AZIMUTH,
-            elevation: HOME_ELEVATION,
-            orbit_zoom: 1.0,
+            volume_orbit: TurntablePose::home(),
             fov: scan_kit_core::FOV_Y,
             persp_fov: scan_kit_core::FOV_Y,
             pan: [0.0; 3],
@@ -1896,7 +1917,7 @@ impl Plot {
                 self.marks.panels[index].line_runs.clear();
             }
         }
-        self.azimuth = opening_azimuth(grid.gantry);
+        self.volume_orbit.azimuth = opening_azimuth(grid.gantry);
         self.dose = Some(grid);
         self.dose_atlas = Some(atlas);
         self.ramp_dirty = false;
@@ -1982,9 +2003,9 @@ impl Plot {
             &grid.volume,
             grid.bricks.as_slice(),
             grid.brick_shape,
-            self.azimuth,
-            self.elevation,
-            self.orbit_zoom,
+            self.volume_orbit.azimuth,
+            self.volume_orbit.elevation,
+            self.volume_orbit.zoom,
             aspect,
             grid.filter,
             self.fov,
@@ -2019,7 +2040,13 @@ impl Plot {
         // dose0.y is an index in the uploaded lattice. The atlas index stays in
         // dose6.x for CT, which can be coarser than the deposited voxels.
         let (second, third, integral, atlas_slice, ct_on) = if plane == 3 {
-            (self.azimuth, self.elevation, 0.0, 0.0, 0.0)
+            (
+                self.volume_orbit.azimuth,
+                self.volume_orbit.elevation,
+                0.0,
+                0.0,
+                0.0,
+            )
         } else {
             let (full, full_n, atlas_n, shown, axis) = match plane {
                 1 => (self.cursor[1], grid.volume.shape[1], ny, march_shape[1], 1),
@@ -2126,7 +2153,7 @@ impl Plot {
                     integral_peak
                 },
             ],
-            [origin[0], origin[1], origin[2], self.orbit_zoom],
+            [origin[0], origin[1], origin[2], self.volume_orbit.zoom],
             [aspect, line, typical, march_voxel],
             dose6,
             [self.pan[0], self.pan[1], self.pan[2], self.fov],
@@ -2428,7 +2455,9 @@ impl Plot {
         }
     }
 
-    /// Blender numpad orbit for the 3D dose cell. Number-row keys match vispy's emulate-numpad.
+    /// Blender numpad orbit for whichever turntable is present. Number-row keys
+    /// match vispy's emulate-numpad. The public name stays `dose_key` for the
+    /// existing wasm/desktop API.
     pub fn dose_key(&mut self, key: &str, ctrl: bool) -> bool {
         let shows_turntable = match self.solo {
             Some(panel) => self
@@ -2440,23 +2469,34 @@ impl Plot {
                 .iter()
                 .any(|panel| dose_plane(&panel.title) == Some(3)),
         };
-        if self.dose.is_none() || !shows_turntable {
+        if self.dose.is_some() && shows_turntable {
+            let Some((azimuth, elevation, fov, persp)) = blender_step(
+                self.volume_orbit.azimuth,
+                self.volume_orbit.elevation,
+                self.fov,
+                self.persp_fov,
+                key,
+                ctrl,
+            ) else {
+                return false;
+            };
+            self.volume_orbit.azimuth = azimuth;
+            self.volume_orbit.elevation = elevation;
+            self.fov = fov;
+            self.persp_fov = persp;
+            return true;
+        }
+        let shows_scatter = match self.solo {
+            Some(panel) => self.panels.get(panel).is_some_and(|item| item.orbit),
+            None => self.panels.iter().any(|panel| panel.orbit),
+        };
+        if !shows_scatter {
             return false;
         }
-        let Some((azimuth, elevation, fov, persp)) = blender_step(
-            self.azimuth,
-            self.elevation,
-            self.fov,
-            self.persp_fov,
-            key,
-            ctrl,
-        ) else {
+        let Some(pose) = turntable_step(self.scatter_orbit, key, ctrl) else {
             return false;
         };
-        self.azimuth = azimuth;
-        self.elevation = elevation;
-        self.fov = fov;
-        self.persp_fov = persp;
+        self.scatter_orbit = pose;
         true
     }
 
@@ -2467,9 +2507,9 @@ impl Plot {
         let lattice = grid.volume.extent();
         let extent = scan_kit_core::gantry_extent(lattice, grid.gantry);
         let aspect = cell.plot.w / cell.plot.h.max(1.0);
-        let fy = scan_kit_core::film_height(extent, aspect, self.orbit_zoom);
+        let fy = scan_kit_core::film_height(extent, aspect, self.volume_orbit.zoom);
         let scale = fy / cell.plot.h.max(1.0);
-        let (right, up) = turntable_axes(self.azimuth, self.elevation);
+        let (right, up) = turntable_axes(self.volume_orbit.azimuth, self.volume_orbit.elevation);
         // Screen Y is down. World +up is screen up, so a downward drag moves
         // the look-at along +up and the dose follows the pointer.
         for axis in 0..3 {
@@ -2688,16 +2728,12 @@ impl Plot {
                 .map(|grid| grid.gantry)
                 .unwrap_or(0.0);
             if (next - prev).abs() > 0.5 && opening_pose(previous, prev) {
-                self.azimuth = opening_azimuth(next);
-                self.elevation = HOME_ELEVATION;
-                self.orbit_zoom = 1.0;
+                self.volume_orbit = TurntablePose::opening(next);
                 self.fov = scan_kit_core::FOV_Y;
                 self.persp_fov = scan_kit_core::FOV_Y;
                 self.pan = [0.0; 3];
             } else {
-                self.azimuth = previous.azimuth;
-                self.elevation = previous.elevation;
-                self.orbit_zoom = previous.orbit_zoom;
+                self.volume_orbit = previous.volume_orbit;
                 self.fov = previous.fov;
                 self.persp_fov = previous.persp_fov;
                 self.pan = previous.pan;
@@ -2747,9 +2783,7 @@ impl Plot {
         if self.panels.iter().any(|panel| panel.orbit)
             && previous.panels.iter().any(|panel| panel.orbit)
         {
-            self.scatter_azimuth = previous.scatter_azimuth;
-            self.scatter_elevation = previous.scatter_elevation;
-            self.scatter_zoom = previous.scatter_zoom;
+            self.scatter_orbit = previous.scatter_orbit;
             self.scatter_pan = previous.scatter_pan;
         }
         let count = self.cameras.len().min(previous.cameras.len());
@@ -2996,12 +3030,8 @@ impl Plot {
         if input.reset {
             self.cameras.clone_from(&self.home);
             let gantry = self.dose.as_ref().map(|grid| grid.gantry).unwrap_or(0.0);
-            self.azimuth = opening_azimuth(gantry);
-            self.elevation = HOME_ELEVATION;
-            self.orbit_zoom = 1.0;
-            self.scatter_azimuth = HOME_AZIMUTH;
-            self.scatter_elevation = HOME_ELEVATION;
-            self.scatter_zoom = 1.0;
+            self.volume_orbit = TurntablePose::opening(gantry);
+            self.scatter_orbit = TurntablePose::home();
             self.scatter_pan = [0.0; 2];
             self.fov = scan_kit_core::FOV_Y;
             self.persp_fov = scan_kit_core::FOV_Y;
@@ -3292,9 +3322,7 @@ impl Plot {
                 plot,
                 width,
                 height,
-                self.scatter_azimuth,
-                self.scatter_elevation,
-                self.scatter_zoom,
+                self.scatter_orbit,
                 self.scatter_pan,
             );
         }
@@ -3332,16 +3360,13 @@ impl Plot {
                 self.scatter_pan[0] += input.dx;
                 self.scatter_pan[1] += input.dy;
             } else if (buttons & 2) != 0 {
-                self.scatter_zoom = (self.scatter_zoom * 1.007_f32.powf(input.dy)).clamp(0.2, 8.0);
+                self.scatter_orbit.zoom_drag(input.dy);
             } else if (buttons & 1) != 0 {
-                let step = 0.5_f32.to_radians();
-                self.scatter_azimuth -= input.dx * step;
-                self.scatter_elevation = (self.scatter_elevation + input.dy * step)
-                    .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+                self.scatter_orbit.turn(input.dx, input.dy);
             }
         }
         if input.wheel != 0.0 {
-            self.scatter_zoom = (self.scatter_zoom * (input.wheel * 0.0015).exp()).clamp(0.2, 8.0);
+            self.scatter_orbit.zoom_wheel(input.wheel);
         }
         true
     }
@@ -3362,7 +3387,6 @@ impl Plot {
             return true;
         }
         if plane == 3 {
-            let step = 0.5_f32.to_radians();
             let buttons = if input.buttons == 0 { 1 } else { input.buttons };
             let left = (buttons & 1) != 0;
             let right = (buttons & 2) != 0;
@@ -3375,16 +3399,14 @@ impl Plot {
                     let degrees = (self.fov.to_degrees() - input.dy / 5.0).clamp(0.0, 179.0);
                     self.fov = degrees.to_radians();
                 } else if right {
-                    self.orbit_zoom = (self.orbit_zoom * 1.007_f32.powf(input.dy)).clamp(0.2, 8.0);
+                    self.volume_orbit.zoom_drag(input.dy);
                 } else if left {
-                    self.azimuth -= input.dx * step;
-                    self.elevation = (self.elevation + input.dy * step)
-                        .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+                    self.volume_orbit.turn(input.dx, input.dy);
                 }
             }
             if input.wheel != 0.0 {
                 // A positive wheel is scroll-down. That zooms out, matching the charts.
-                self.orbit_zoom = (self.orbit_zoom * (input.wheel * 0.0015).exp()).clamp(0.2, 8.0);
+                self.volume_orbit.zoom_wheel(input.wheel);
             }
             return true;
         }
@@ -3674,9 +3696,9 @@ impl Plot {
             index: cursor_index(plane, self.cursor),
             turns: self.turns.get(cell.panel).copied().unwrap_or(0),
             integral: self.integral.get(cell.panel).copied().unwrap_or(false),
-            azimuth: self.azimuth,
-            elevation: self.elevation,
-            zoom: self.orbit_zoom,
+            azimuth: self.volume_orbit.azimuth,
+            elevation: self.volume_orbit.elevation,
+            zoom: self.volume_orbit.zoom,
             aspect,
             ray_scale,
             fov: self.fov,
@@ -6842,9 +6864,9 @@ struct VolumeLabel {
 
 fn dose_ray(plot: &Plot, grid: &crate::dose::DoseGrid, aspect: f32) -> scan_kit_core::RayView {
     scan_kit_core::RayView {
-        azimuth: plot.azimuth,
-        elevation: plot.elevation,
-        zoom: plot.orbit_zoom,
+        azimuth: plot.volume_orbit.azimuth,
+        elevation: plot.volume_orbit.elevation,
+        zoom: plot.volume_orbit.zoom,
         aspect,
         mode: grid.mode,
         filter: grid.filter,
@@ -9933,43 +9955,35 @@ fn axis_close(a0: f32, a1: f32, b0: f32, b1: f32) -> bool {
 }
 
 /// Vispy key name, or the DOM name, to the next azimuth, elevation, fov, and saved perspective fov.
-fn blender_step(
-    azimuth: f32,
-    elevation: f32,
-    fov: f32,
-    persp: f32,
-    key: &str,
-    ctrl: bool,
-) -> Option<(f32, f32, f32, f32)> {
-    let digit = match key {
-        "1" | "Digit1" | "Numpad1" | "End" => '1',
-        "2" | "Digit2" | "Numpad2" | "ArrowDown" | "Down" => '2',
-        "3" | "Digit3" | "Numpad3" | "PageDown" => '3',
-        "4" | "Digit4" | "Numpad4" | "ArrowLeft" | "Left" => '4',
-        "5" | "Digit5" | "Numpad5" | "Clear" => '5',
-        "6" | "Digit6" | "Numpad6" | "ArrowRight" | "Right" => '6',
-        "7" | "Digit7" | "Numpad7" | "Home" => '7',
-        "8" | "Digit8" | "Numpad8" | "ArrowUp" | "Up" => '8',
-        "9" | "Digit9" | "Numpad9" | "PageUp" => '9',
-        _ => return None,
-    };
+fn orbit_digit(key: &str) -> Option<char> {
+    match key {
+        "1" | "Digit1" | "Numpad1" | "End" => Some('1'),
+        "2" | "Digit2" | "Numpad2" | "ArrowDown" | "Down" => Some('2'),
+        "3" | "Digit3" | "Numpad3" | "PageDown" => Some('3'),
+        "4" | "Digit4" | "Numpad4" | "ArrowLeft" | "Left" => Some('4'),
+        "5" | "Digit5" | "Numpad5" | "Clear" => Some('5'),
+        "6" | "Digit6" | "Numpad6" | "ArrowRight" | "Right" => Some('6'),
+        "7" | "Digit7" | "Numpad7" | "Home" => Some('7'),
+        "8" | "Digit8" | "Numpad8" | "ArrowUp" | "Up" => Some('8'),
+        "9" | "Digit9" | "Numpad9" | "PageUp" => Some('9'),
+        _ => None,
+    }
+}
+
+/// Blender-style orientation keys shared by every turntable. Zoom is pose
+/// state and rides through unchanged; perspective remains volume-specific.
+fn turntable_step(mut pose: TurntablePose, key: &str, ctrl: bool) -> Option<TurntablePose> {
+    let digit = orbit_digit(key)?;
     if digit == '5' {
-        return Some(if fov <= 1.0e-4 {
-            (azimuth, elevation, persp.max(1.0e-3), persp)
-        } else {
-            (azimuth, elevation, 0.0, fov)
-        });
+        return None;
     }
     if digit == '9' {
-        if elevation.abs() >= 80.0_f32.to_radians() {
-            return Some((azimuth, -elevation, fov, persp));
+        if pose.elevation.abs() >= 80.0_f32.to_radians() {
+            pose.elevation = -pose.elevation;
+        } else {
+            pose.azimuth = (pose.azimuth + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
         }
-        return Some((
-            (azimuth + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU),
-            elevation,
-            fov,
-            persp,
-        ));
+        return Some(pose);
     }
     if matches!(digit, '2' | '4' | '6' | '8') && !ctrl {
         let (daz, del) = match digit {
@@ -9978,14 +9992,12 @@ fn blender_step(
             '8' => (0.0, ORBIT_STEP),
             _ => (0.0, -ORBIT_STEP),
         };
-        return Some((
-            azimuth + daz,
-            (elevation + del).clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2),
-            fov,
-            persp,
-        ));
+        pose.azimuth += daz;
+        pose.elevation =
+            (pose.elevation + del).clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        return Some(pose);
     }
-    let pose = match (digit, ctrl) {
+    let (azimuth, elevation) = match (digit, ctrl) {
         ('1', false) => (180.0_f32.to_radians(), 0.0),
         ('1', true) => (0.0, 0.0),
         ('3', false) => (90.0_f32.to_radians(), 0.0),
@@ -9994,7 +10006,36 @@ fn blender_step(
         ('7', true) => (0.0, -std::f32::consts::FRAC_PI_2),
         _ => return None,
     };
-    Some((pose.0, pose.1, fov, persp))
+    pose.azimuth = azimuth;
+    pose.elevation = elevation;
+    Some(pose)
+}
+
+fn blender_step(
+    azimuth: f32,
+    elevation: f32,
+    fov: f32,
+    persp: f32,
+    key: &str,
+    ctrl: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    if orbit_digit(key)? == '5' {
+        return Some(if fov <= 1.0e-4 {
+            (azimuth, elevation, persp.max(1.0e-3), persp)
+        } else {
+            (azimuth, elevation, 0.0, fov)
+        });
+    }
+    let pose = turntable_step(
+        TurntablePose {
+            azimuth,
+            elevation,
+            zoom: 1.0,
+        },
+        key,
+        ctrl,
+    )?;
+    Some((pose.azimuth, pose.elevation, fov, persp))
 }
 
 fn turntable_axes(azimuth: f32, elevation: f32) -> ([f32; 3], [f32; 3]) {
@@ -10660,7 +10701,7 @@ mod tests {
                 ..PlotInput::default()
             },
         );
-        assert!(plot.orbit_zoom > 1.0);
+        assert!(plot.volume_orbit.zoom > 1.0);
     }
 
     #[test]
@@ -11011,7 +11052,7 @@ mod tests {
         assert_eq!(a.volume.values, alone.dose.as_ref().unwrap().volume.values);
         assert_eq!(one.marks, alone.marks);
         assert_eq!(one.cursor, alone.cursor);
-        assert!((one.azimuth - alone.azimuth).abs() < 1.0e-6);
+        assert!((one.volume_orbit.azimuth - alone.volume_orbit.azimuth).abs() < 1.0e-6);
         one.set_dose_cursor([9, 0, 40]);
         assert_eq!(one.cursor, [1, 0, 15]);
     }
@@ -11021,7 +11062,7 @@ mod tests {
         let background = [0.0, 0.0, 0.0, 1.0];
         let foreground = [1.0, 1.0, 1.0, 1.0];
         let sky = Plot::new(&beam_scene(0.0), background, foreground);
-        assert!((sky.azimuth - HOME_AZIMUTH).abs() < 1.0e-5);
+        assert!((sky.volume_orbit.azimuth - HOME_AZIMUTH).abs() < 1.0e-5);
         for gantry in [90.0_f32, 270.0] {
             let mut plot = Plot::new(&beam_scene(gantry), background, foreground);
             let (width, height) = (640u32, 480u32);
@@ -11074,7 +11115,7 @@ mod tests {
                     "the opening view should show the corner, not a flat side ({cross})"
                 );
             }
-            plot.azimuth = 0.2;
+            plot.volume_orbit.azimuth = 0.2;
             plot.apply(
                 width,
                 height,
@@ -11083,18 +11124,18 @@ mod tests {
                     ..PlotInput::default()
                 },
             );
-            assert!((plot.azimuth - opening_azimuth(gantry)).abs() < 1.0e-5);
+            assert!((plot.volume_orbit.azimuth - opening_azimuth(gantry)).abs() < 1.0e-5);
             let mut reframed = Plot::new(&beam_scene(0.0), background, foreground);
             reframed.adopt_view(&Plot::new(&beam_scene(gantry), background, foreground));
             assert!(
-                (reframed.azimuth - HOME_AZIMUTH).abs() < 1.0e-4,
+                (reframed.volume_orbit.azimuth - HOME_AZIMUTH).abs() < 1.0e-4,
                 "changing gantry from the opening view reframes the beam"
             );
             let mut orbited = Plot::new(&beam_scene(gantry), background, foreground);
-            orbited.azimuth = 0.4;
+            orbited.volume_orbit.azimuth = 0.4;
             let mut kept = Plot::new(&beam_scene(gantry), background, foreground);
             kept.adopt_view(&orbited);
-            assert!((kept.azimuth - 0.4).abs() < 1.0e-5);
+            assert!((kept.volume_orbit.azimuth - 0.4).abs() < 1.0e-5);
         }
     }
 
@@ -11153,7 +11194,7 @@ mod tests {
             "pan scale has to use the gantry box"
         );
         let scale = fy / cell.plot.h.max(1.0);
-        let (right, up) = turntable_axes(plot.azimuth, plot.elevation);
+        let (right, up) = turntable_axes(plot.volume_orbit.azimuth, plot.volume_orbit.elevation);
         for axis in 0..3 {
             let expected = -(right[axis] * dx - up[axis] * dy) * scale;
             assert!(
@@ -11222,9 +11263,9 @@ mod tests {
             (0.15, 1.15, 0.4, "close"),
         ];
         for (azimuth, elevation, zoom, name) in views {
-            plot.azimuth = azimuth;
-            plot.elevation = elevation;
-            plot.orbit_zoom = zoom;
+            plot.volume_orbit.azimuth = azimuth;
+            plot.volume_orbit.elevation = elevation;
+            plot.volume_orbit.zoom = zoom;
             let layout = plot.layout(width, height);
             let cell = layout
                 .iter()
@@ -14312,16 +14353,7 @@ mod tests {
             w: 100.0,
             h: 100.0,
         };
-        let matrix = orbit_matrix(
-            &panel,
-            &rect,
-            100.0,
-            100.0,
-            HOME_AZIMUTH,
-            HOME_ELEVATION,
-            1.0,
-            [0.0; 2],
-        );
+        let matrix = orbit_matrix(&panel, &rect, 100.0, 100.0, TurntablePose::home(), [0.0; 2]);
         let center = project(matrix, [0.0, 0.0, 0.0], 100.0, 100.0);
         assert!((center[0] - 50.0).abs() < 1e-3, "{center:?}");
         assert!((center[1] - 50.0).abs() < 1e-3, "{center:?}");
@@ -14351,6 +14383,21 @@ mod tests {
     }
 
     #[test]
+    fn blender_keys_turn_a_scatter_without_a_dose_volume() {
+        let mut scene = line_scene();
+        for panel in &mut scene.panels {
+            panel.orbit = true;
+            panel.zmin = 0.0;
+            panel.zmax = 1.0;
+        }
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        let before = plot.scatter_orbit;
+        assert!(plot.dose_key("ArrowLeft", false));
+        assert!((plot.scatter_orbit.azimuth - before.azimuth - ORBIT_STEP).abs() < 1.0e-5);
+        assert_eq!(plot.scatter_orbit.zoom, before.zoom);
+    }
+
+    #[test]
     fn a_reload_keeps_the_scatter_orbit() {
         let mut scene = line_scene();
         for panel in &mut scene.panels {
@@ -14359,15 +14406,15 @@ mod tests {
             panel.zmax = 1.0;
         }
         let mut first = Plot::new(&scene, [0.0; 4], [1.0; 4]);
-        first.scatter_azimuth = 0.7;
-        first.scatter_elevation = -0.2;
-        first.scatter_zoom = 1.8;
+        first.scatter_orbit.azimuth = 0.7;
+        first.scatter_orbit.elevation = -0.2;
+        first.scatter_orbit.zoom = 1.8;
         first.scatter_pan = [4.0, -3.0];
         let mut second = Plot::new(&scene, [0.0; 4], [1.0; 4]);
         second.adopt_view(&first);
-        assert_eq!(second.scatter_azimuth, 0.7);
-        assert_eq!(second.scatter_elevation, -0.2);
-        assert_eq!(second.scatter_zoom, 1.8);
+        assert_eq!(second.scatter_orbit.azimuth, 0.7);
+        assert_eq!(second.scatter_orbit.elevation, -0.2);
+        assert_eq!(second.scatter_orbit.zoom, 1.8);
         assert_eq!(second.scatter_pan, [4.0, -3.0]);
     }
 }
