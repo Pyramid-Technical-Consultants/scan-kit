@@ -1532,9 +1532,13 @@ fn orbit_basis(azimuth: f32, elevation: f32) -> ([f32; 3], [f32; 3]) {
 }
 
 fn orbit_half(lo: f32, hi: f32) -> (f32, f32) {
-    let half = ((hi - lo) * 0.5).abs();
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, 0.5);
+    }
+    let mid = lo.midpoint(hi);
+    let half = (mid - lo).abs().max((hi - mid).abs());
     (
-        (lo + hi) * 0.5,
+        mid,
         if half.is_finite() && half > 1e-12 {
             half
         } else {
@@ -14325,6 +14329,25 @@ mod tests {
         let high = project(matrix, [0.0, 0.0, 1.0], 100.0, 100.0);
         let separation = (low[0] - high[0]).hypot(low[1] - high[1]);
         assert!(separation > 5.0, "{low:?} {high:?}");
+    }
+
+    #[test]
+    fn orbit_matrix_keeps_extreme_finite_extents_finite() {
+        let mut scene = line_scene();
+        for panel in &mut scene.panels {
+            panel.orbit = true;
+            panel.xmin = -f32::MAX;
+            panel.xmax = f32::MAX;
+            panel.ymin = -f32::MAX;
+            panel.ymax = f32::MAX;
+            panel.zmin = -f32::MAX;
+            panel.zmax = f32::MAX;
+        }
+        let plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        let layout = plot.layout(200, 160);
+        let matrix = plot.view_matrix(0, &layout[0].plot, 200.0, 160.0);
+        let center = project(matrix, [0.0, 0.0, 0.0], 200.0, 160.0);
+        assert!(center.iter().all(|value| value.is_finite()), "{center:?}");
     }
 
     #[test]
