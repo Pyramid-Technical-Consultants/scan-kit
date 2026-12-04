@@ -81,6 +81,11 @@ async function main() {
     log(`PASS: ${total} operations, zero errors`, "pass");
   });
   log("ready — press start");
+  const auto = new URLSearchParams(location.search).get("auto");
+  if (auto != null) {
+    document.getElementById("count").value = auto;
+    document.getElementById("go").click();
+  }
 }
 
 main().catch((reason) => log(`harness init failed: ${reason?.message ?? reason}`, "fail"));
