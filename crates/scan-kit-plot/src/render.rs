@@ -3772,8 +3772,8 @@ impl Plot {
                 depth_or_array_layers: 1,
             },
         );
-        gpu.queue.submit(Some(encoder.finish()));
-        read_buffer(&gpu.device, stage, width, height, padded)
+        let submission = gpu.queue.submit(Some(encoder.finish()));
+        read_buffer(&gpu.device, stage, width, height, padded, &submission)
     }
 
     /// Record one frame into `view`. The caller submits it and, offscreen, reads it back.
@@ -4224,6 +4224,22 @@ impl Plot {
         let heats = if let Some(heats) = self.kept_heats.take() {
             heats
         } else {
+            // Validate every heatmap before any upload: write_texture stages
+            // into queue memory and only flushes at submit, so failing on a
+            // later texture strands the earlier writes — and every retry of
+            // this frame restages them again.
+            let limit = gpu.device.limits().max_texture_dimension_2d.max(1);
+            if let Some((cols, rows)) = self
+                .marks
+                .heatmap_size
+                .iter()
+                .copied()
+                .find(|(cols, rows)| *cols > limit || *rows > limit)
+            {
+                return Err(GpuError::Message(format!(
+                    "heatmap {cols}x{rows} exceeds the 2D texture limit {limit}"
+                )));
+            }
             self.marks
                 .heatmaps
                 .iter()
@@ -9510,6 +9526,7 @@ fn read_buffer(
     width: u32,
     height: u32,
     padded: u32,
+    submission: &wgpu::SubmissionIndex,
 ) -> Result<Vec<u8>, GpuError> {
     let slice = readback.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -9521,7 +9538,9 @@ fn read_buffer(
     let started = std::time::Instant::now();
     loop {
         match device.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            // This frame's submission, not the newest on the shared queue —
+            // a concurrent render must not stretch this readback's wait.
+            submission_index: Some(submission.clone()),
             timeout: Some(std::time::Duration::from_millis(50)),
         }) {
             Ok(_) | Err(wgpu::PollError::Timeout) => {}
