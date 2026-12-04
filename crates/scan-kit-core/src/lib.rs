@@ -24,7 +24,8 @@ mod tune;
 mod xml_dom;
 
 pub use cloud::{
-    cloud_series, contour_bands, contour_in_frame, count_grid, scatter_cloud, CloudDraw, CLOUD_BINS,
+    cloud_series, contour_bands, contour_in_frame, count_grid, scatter_cloud, scatter_cloud3,
+    CloudDraw, CLOUD_BINS,
 };
 pub use config::{apply_form, config_form};
 pub use dose::{

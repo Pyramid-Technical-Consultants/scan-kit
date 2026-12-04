@@ -244,6 +244,10 @@ fn image_panel(space: &Workspace, cell: CellView) -> Panel {
         series,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 
@@ -291,6 +295,10 @@ fn plot_panel(space: &Workspace, kind: PlotKind) -> Panel {
         series,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 
@@ -790,6 +798,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         let volumes = [low, high];
         overlay_sessions(&mut panel, &volumes, [0.5, 0.5, 0.5], &[], &volumes, "Dose");
@@ -822,6 +834,10 @@ mod tests {
             series: vec![line(measured.depth_profile(0, 0))],
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         widen_profiles(&mut panel, &[&plan], [0.5, 0.5, 0.5]);
         assert!(panel.ymax >= 9.0, "{}", panel.ymax);

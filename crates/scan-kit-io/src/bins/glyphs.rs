@@ -271,6 +271,7 @@ pub(super) fn mean_series(
             color,
             radius: 3.5,
             times: Vec::new(),
+            zs: Vec::new(),
         },
         Series::Polyline {
             xs: curve.0,
@@ -659,6 +660,7 @@ pub(super) fn corr_panel(
             color: [0.8, 0.8, 0.8, 0.45],
             radius: 2.0,
             times: Vec::new(),
+            zs: Vec::new(),
         });
         if let Some((slope, intercept)) = linear_fit(&xs, &ys) {
             let (x0, x1) = span(&xs);
@@ -699,6 +701,10 @@ pub(super) fn corr_panel(
         series,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     })
 }
 
@@ -881,6 +887,10 @@ pub(super) fn note_panel(title: &str) -> Panel {
         series: Vec::new(),
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 
