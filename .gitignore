@@ -30,3 +30,4 @@ scan-kit-linux/
 # reasoning. Everything here is ignored except the README that documents it.
 /ai-scratch/*
 !/ai-scratch/README.md
+apps/desktop/stress/fixture.plot
