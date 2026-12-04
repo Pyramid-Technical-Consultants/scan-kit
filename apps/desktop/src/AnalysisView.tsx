@@ -48,6 +48,7 @@ import { usePageLoad } from "@/page-load";
 import { sessionColor, shownSessionIds } from "@/session-colors";
 import { acceptReport, bytesOf, driveTask, parsePoll, type Report } from "@/task-client";
 import { dismissNotice, logError, notifyError, notifySaved } from "@/notify";
+import { isPlotFatal, PLOT_FATAL_NOTICE } from "@/plot-fatal";
 import { ScrubBar, useScrub, type Scrub } from "@/scrub-bar";
 import { DoseBoard } from "@/DoseBoard";
 import { SidePane } from "@/SidePane";
@@ -292,6 +293,40 @@ function palette(order: readonly string[], shown: readonly string[]): number[][]
 
 function messageOf(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
+}
+
+/** A trapped plot instance is dead forever: pull it from every slot so no
+ * render loop or input handler calls it again, log once, and say how to
+ * recover. Reopening the view builds a fresh instance through the normal
+ * acquire path — deliberately not recreating in place, because the wasm heap
+ * is shared module-wide and a trap means it can no longer be trusted.
+ */
+function retirePlot(
+  plot: Plotter,
+  reason: unknown,
+  slots: { single: { current: Plotter | null }; cells: { current: (Plotter | null)[] } },
+): void {
+  let retired = false;
+  if (slots.single.current === plot) {
+    slots.single.current = null;
+    retired = true;
+  }
+  for (let index = 0; index < slots.cells.current.length; index += 1) {
+    if (slots.cells.current[index] === plot) {
+      slots.cells.current[index] = null;
+      retired = true;
+    }
+  }
+  if (!retired) {
+    return;
+  }
+  logError(reason);
+  try {
+    plot.free();
+  } catch {
+    // A bricked instance can throw even while being freed.
+  }
+  notifyError(PLOT_FATAL_NOTICE, "plot-fatal");
 }
 
 function ChoiceIcon({ name, icon }: { name: string; icon?: string }) {
@@ -612,7 +647,11 @@ export function AnalysisView({
         try {
           plot.render();
         } catch (reason) {
-          notifyError(messageOf(reason), "analysis");
+          if (isPlotFatal(reason)) {
+            retirePlot(plot, reason, { single: plotter, cells: dosePlots });
+          } else {
+            notifyError(messageOf(reason), "analysis");
+          }
         }
       }
     });
@@ -670,7 +709,11 @@ export function AnalysisView({
     try {
       source.render();
     } catch (reason) {
-      notifyError(messageOf(reason), "analysis");
+      if (isPlotFatal(reason)) {
+        retirePlot(source, reason, { single: plotter, cells: dosePlots });
+      } else {
+        notifyError(messageOf(reason), "analysis");
+      }
     }
   };
 
@@ -756,6 +799,10 @@ export function AnalysisView({
       // hitting the same missing-lines payload is the expected retry path,
       // not a new failure.
       if (missing && askedLines.current) {
+        return { painted: "", stop: true };
+      }
+      if (isPlotFatal(reason)) {
+        retirePlot(plot, reason, { single: plotter, cells: dosePlots });
         return { painted: "", stop: true };
       }
       // Drop the bad bytes — each DoseCell's onReady retries this paint, and
@@ -1210,10 +1257,29 @@ export function AnalysisView({
         sy,
       };
     };
+    // A trapped instance throws synchronously here — guard every wasm input
+    // call so the first trap retires the plot instead of erroring uncaught
+    // per event. After retirement the slot is null and these become no-ops.
+    const guardInput = <T,>(run: (plot: Plotter) => T): T | undefined => {
+      const plot = plotter.current;
+      if (plot == null) {
+        return undefined;
+      }
+      try {
+        return run(plot);
+      } catch (reason) {
+        if (isPlotFatal(reason)) {
+          retirePlot(plot, reason, { single: plotter, cells: dosePlots });
+        } else {
+          notifyError(messageOf(reason), "analysis");
+        }
+        return undefined;
+      }
+    };
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       const point = locate(event);
-      plotter.current?.zoom(point.x, point.y, event.deltaY);
+      guardInput((plot) => plot.zoom(point.x, point.y, event.deltaY));
       requestDraw();
     };
     const onDown = (event: PointerEvent) => {
@@ -1234,18 +1300,20 @@ export function AnalysisView({
         return;
       }
       const point = locate(event);
-      plotter.current?.pan(
-        point.x,
-        point.y,
-        event.movementX * point.sx,
-        event.movementY * point.sy,
-        event.buttons,
-        event.shiftKey,
+      guardInput((plot) =>
+        plot.pan(
+          point.x,
+          point.y,
+          event.movementX * point.sx,
+          event.movementY * point.sy,
+          event.buttons,
+          event.shiftKey,
+        ),
       );
       requestDraw();
     };
     const onDouble = () => {
-      plotter.current?.reset();
+      guardInput((plot) => plot.reset());
       requestDraw();
     };
     const onKey = (event: KeyboardEvent) => {
@@ -1253,7 +1321,7 @@ export function AnalysisView({
       if (event.ctrlKey && (event.key === "1" || event.key === "6")) {
         return;
       }
-      const used = plotter.current?.dose_key(event.key, event.ctrlKey) ?? false;
+      const used = guardInput((plot) => plot.dose_key(event.key, event.ctrlKey)) ?? false;
       if (!used) {
         return;
       }
@@ -1638,7 +1706,14 @@ export function AnalysisView({
               });
             }}
             onInput={afterDoseInput}
-            onError={(reason) => notifyError(messageOf(reason), "analysis")}
+            onError={(reason) => {
+              if (isPlotFatal(reason)) {
+                logError(reason);
+                notifyError(PLOT_FATAL_NOTICE, "plot-fatal");
+              } else {
+                notifyError(messageOf(reason), "analysis");
+              }
+            }}
             renderChoice={(control, value, change) => (
               <ChoiceSelect control={control} value={value} disabled={false} fit onChange={change} />
             )}
