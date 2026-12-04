@@ -5,10 +5,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { AnalysisView } from "./AnalysisView";
+import { logLines } from "./debug-log";
 import { PageLoad } from "./page-load";
 import { sessionColor } from "./session-colors";
 
-const { followPlot, paintPlot, plotFail, plotFrames, plotGate, plotInits, plotRecords } = vi.hoisted(() => {
+const { followPlot, paintPlot, plotBrick, plotFail, plotFrames, plotGate, plotInits, plotRecords } = vi.hoisted(() => {
   let ready: Promise<void> = Promise.resolve();
   let release: () => void = () => {};
   return {
@@ -30,6 +31,7 @@ const { followPlot, paintPlot, plotFail, plotFrames, plotGate, plotInits, plotRe
       cursor: number[];
     }[],
     plotFail: { at: 0, loads: 0 },
+    plotBrick: { on: false },
     plotGate: {
       wait: () => ready,
       hold: () => {
@@ -266,6 +268,9 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
         load,
         load_shared: (payload: { bytes: Uint8Array }) => load(payload.bytes),
         render: () => {
+          if (plotBrick.on) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
           record.renders += 1;
         },
         resize: () => undefined,
@@ -282,13 +287,18 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
           record.cursor = [x, y, z];
         },
         dose_key: () => false,
-        zoom: () => undefined,
+        zoom: () => {
+          if (plotBrick.on) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+        },
         pan: () => {
           record.cursor = [3, 4, 5];
         },
         reset: () => undefined,
         follow: (...args: unknown[]) => followPlot(...args),
         paint: (spec: string) => paintPlot(spec),
+        free: () => undefined,
       };
     },
   },
@@ -314,6 +324,7 @@ afterEach(() => {
   plotRecords.splice(0);
   plotFail.at = 0;
   plotFail.loads = 0;
+  plotBrick.on = false;
   plotFrames.mockReset();
   plotFrames.mockReturnValue("[]");
   plotGate.reset();
@@ -1183,6 +1194,52 @@ it("serializes plot starts across analysis remounts", async () => {
     if (original != null) {
       invokeMock.mockImplementation(original);
     }
+  }
+});
+
+it("retires a trapped plot instead of hammering it every frame", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="bins"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    const record = plotRecords[0];
+    expect(record).toBeDefined();
+    const before = record?.renders ?? 0;
+    const canvas = host.querySelector("canvas");
+    expect(canvas).not.toBeNull();
+
+    // The instance traps: the guarded wheel input must retire it — one fatal
+    // notice, no uncaught error, and no further calls into the dead object.
+    plotBrick.on = true;
+    await act(async () => {
+      canvas?.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 1 }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+    const retired = record?.renders ?? 0;
+    await act(async () => {
+      canvas?.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 1 }));
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(record?.renders).toBe(retired);
+    expect(retired).toBeLessThanOrEqual(before + 1);
+  } finally {
+    restoreBox();
   }
 });
 

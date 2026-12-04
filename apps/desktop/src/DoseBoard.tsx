@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { isPlotFatal } from "@/plot-fatal";
 import { backingSize, watchDpr, type ViewControl } from "@/plot-header";
 import { Splitter } from "@/splitter";
 
@@ -117,15 +118,37 @@ function DoseCell({
         sy,
       };
     };
-    const onWheel = (event: WheelEvent) => {
+    // A trapped instance throws synchronously in these event handlers.
+    // Guard the wasm calls: a fatal trap retires the cell's plot (the slot
+    // goes null, so renders and later inputs skip it) instead of throwing
+    // uncaught on every pointer move.
+    const guardInput = (run: (plot: Plotter) => void): boolean => {
       const plot = plots.current[panel];
       if (plot == null) {
-        return;
+        return false;
       }
+      try {
+        run(plot);
+      } catch (reason) {
+        if (isPlotFatal(reason)) {
+          plots.current[panel] = null;
+          try {
+            plot.free();
+          } catch {
+            // A bricked instance can throw even while being freed.
+          }
+        }
+        errorRef.current(reason);
+        return false;
+      }
+      return true;
+    };
+    const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       const point = locate(event);
-      plot.zoom(point.x, point.y, event.deltaY);
-      inputRef.current(panel);
+      if (guardInput((plot) => plot.zoom(point.x, point.y, event.deltaY))) {
+        inputRef.current(panel);
+      }
     };
     let dragging = false;
     const onDown = (event: PointerEvent) => {
@@ -143,37 +166,44 @@ function DoseCell({
       if (!dragging) {
         return;
       }
-      const plot = plots.current[panel];
-      if (plot == null) {
-        return;
-      }
       const point = locate(event);
-      plot.pan(
-        point.x,
-        point.y,
-        event.movementX * point.sx,
-        event.movementY * point.sy,
-        event.buttons,
-        event.shiftKey,
-      );
-      inputRef.current(panel);
+      if (
+        guardInput((plot) =>
+          plot.pan(
+            point.x,
+            point.y,
+            event.movementX * point.sx,
+            event.movementY * point.sy,
+            event.buttons,
+            event.shiftKey,
+          ),
+        )
+      ) {
+        inputRef.current(panel);
+      }
     };
     const onDouble = () => {
-      plots.current[panel]?.reset();
-      inputRef.current(panel);
+      if (guardInput((plot) => plot.reset())) {
+        inputRef.current(panel);
+      }
     };
     const onKey = (event: KeyboardEvent) => {
       // Ctrl+1/6 are the app's tab chords — the camera must not claim them.
       if (event.ctrlKey && (event.key === "1" || event.key === "6")) {
         return;
       }
-      const used = plots.current[panel]?.dose_key(event.key, event.ctrlKey) ?? false;
+      let used = false;
+      const ran = guardInput((plot) => {
+        used = plot.dose_key(event.key, event.ctrlKey);
+      });
       if (!used) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
-      inputRef.current(panel);
+      if (ran) {
+        inputRef.current(panel);
+      }
     };
     const onMenu = (event: Event) => {
       event.preventDefault();
