@@ -51,6 +51,10 @@ pub enum Series {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[serde(deserialize_with = "nan_seq::deserialize")]
         times: Vec<f32>,
+        /// Third data coordinate. Empty keeps the point series planar.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(deserialize_with = "nan_seq::deserialize")]
+        zs: Vec<f32>,
     },
     Bars {
         #[serde(deserialize_with = "nan_seq::deserialize")]
@@ -144,6 +148,16 @@ pub struct Panel {
     /// One data unit has the same pixel length on both axes.
     #[serde(default)]
     pub equal: bool,
+    /// Orbitable scatter cloud in x/y/z data space.
+    #[serde(default)]
+    pub orbit: bool,
+    /// Third-axis window and quantity when `orbit` is on.
+    #[serde(default)]
+    pub zmin: f32,
+    #[serde(default)]
+    pub zmax: f32,
+    #[serde(default)]
+    pub z_label: String,
 }
 
 fn heatmap_white() -> [f32; 4] {

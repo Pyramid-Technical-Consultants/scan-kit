@@ -254,7 +254,7 @@ impl WebPlot {
             .unwrap_or_else(|| "[]".into())
     }
 
-    /// Blender numpad view for the dose turntable. `true` when the key was used.
+    /// Blender numpad view for the active dose or scatter turntable. `true` when used.
     pub fn dose_key(&mut self, key: &str, ctrl: bool) -> bool {
         self.plot
             .as_mut()

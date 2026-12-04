@@ -2140,6 +2140,10 @@ fn note(title: &str) -> Panel {
         series: Vec::new(),
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 

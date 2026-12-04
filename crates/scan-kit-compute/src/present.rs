@@ -450,6 +450,10 @@ fn dvh_figure(
         series,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     });
     // A render failure must fail the export — .ok()? would silently ship a
     // report missing its DVH panel.
@@ -826,6 +830,10 @@ mod tests {
             ],
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         });
         apply_palette(&mut scene, &[[0.8, 0.1, 0.1, 1.0], [0.1, 0.7, 0.2, 1.0]]);
         let colors: Vec<_> = scene.panels[0]

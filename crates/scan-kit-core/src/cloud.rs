@@ -45,6 +45,33 @@ pub fn scatter_cloud(
         times,
         color,
         radius,
+        zs: Vec::new(),
+    }
+}
+
+/// Scatter points with a third coordinate. Inputs are truncated together so
+/// row alignment survives ragged source columns.
+pub fn scatter_cloud3(
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    zs: Vec<f32>,
+    times: Vec<f32>,
+    color: [f32; 4],
+    radius: f32,
+) -> Series {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    let times = if times.len() >= n {
+        times[..n].to_vec()
+    } else {
+        Vec::new()
+    };
+    Series::Points {
+        xs: xs[..n].to_vec(),
+        ys: ys[..n].to_vec(),
+        times,
+        color,
+        radius,
+        zs: zs[..n].to_vec(),
     }
 }
 
@@ -670,6 +697,28 @@ mod tests {
             panic!("scatter is points");
         };
         assert_eq!(xs.len(), ys.len());
+    }
+
+    #[test]
+    fn scatter3_truncates_xyz_and_clock_together() {
+        let series = scatter_cloud3(
+            vec![1.0, 2.0, 3.0],
+            vec![4.0, 5.0],
+            vec![7.0, 8.0, 9.0],
+            vec![0.0, 1.0, 2.0],
+            [1.0; 4],
+            2.0,
+        );
+        let Series::Points {
+            xs, ys, times, zs, ..
+        } = series
+        else {
+            panic!("scatter3 is points");
+        };
+        assert_eq!(xs, [1.0, 2.0]);
+        assert_eq!(ys, [4.0, 5.0]);
+        assert_eq!(zs, [7.0, 8.0]);
+        assert_eq!(times, [0.0, 1.0]);
     }
 
     #[test]
