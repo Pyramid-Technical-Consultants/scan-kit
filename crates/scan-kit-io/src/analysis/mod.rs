@@ -124,6 +124,10 @@ fn panel(title: String, xmin: f32, xmax: f32, ymin: f32, ymax: f32, series: Vec<
         series,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 
@@ -530,6 +534,39 @@ mod tests {
         assert!(scene.panels.iter().any(|panel| {
             panel.equal && panel.x_label == "Plan X (mm)" && panel.y_label == "Plan Y (mm)"
         }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn distribution_3d_keeps_the_plan_overlay() {
+        let root = std::env::temp_dir().join(format!("scan-kit-dist3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_session(&root);
+        let scene = analysis_scene(
+            "distribution",
+            &root,
+            &["sess".into()],
+            &json!({"z": "Energy (MeV)"}),
+        )
+        .unwrap();
+        let plan = scene
+            .panels
+            .iter()
+            .find(|panel| panel.x_label == "Plan X (mm)")
+            .expect("plan column");
+        assert!(plan.orbit);
+        assert_eq!(plan.z_label, "Energy (MeV)");
+        let points = plan
+            .series
+            .iter()
+            .filter_map(|series| match series {
+                Series::Points { xs, zs, .. } => Some((xs, zs)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(points
+            .iter()
+            .any(|(xs, zs)| !xs.is_empty() && xs.len() == zs.len()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

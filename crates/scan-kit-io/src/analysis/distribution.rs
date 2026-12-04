@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use scan_kit_core::{
-    cloud_series, coverage_percent, percentile_nearest, row_mask, scrub_control, segments_control,
-    segments_from, time_end, BeamGate, CloudDraw, Family, Panel, PlotScene, Segment, Series,
-    SESSION,
+    cloud_series, coverage_percent, percentile_nearest, row_mask, scatter_cloud3, scrub_control,
+    segments_control, segments_from, time_end, BeamGate, CloudDraw, Family, Panel, PlotScene,
+    Segment, Series, SESSION,
 };
 use serde_json::Value;
 
@@ -21,6 +21,75 @@ const DRAW_CHOICES: &[(&str, &str)] = &[
     ("density", "Density"),
 ];
 const CUTOFF_CHOICES: &[(&str, &str)] = &[("0", "0"), ("5", "5"), ("10", "10"), ("20", "20")];
+const Z_SPOT: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("energy", "Energy (MeV)"),
+    ("time_s", "Time (s)"),
+    ("layer_id", "Layer"),
+    ("target_mu", "Target MU"),
+    ("ic1_dose", "IC1 dose"),
+    ("ic2_dose", "IC2 dose"),
+    ("ic1_sig_x", "IC1 sigma X"),
+    ("ic1_sig_y", "IC1 sigma Y"),
+];
+const Z_SAMPLE: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("energy", "Energy (MeV)"),
+    ("time_s", "Time (s)"),
+    ("ic1_current", "IC1 current"),
+    ("ic2_current", "IC2 current"),
+    ("ic3_current", "IC3 current"),
+    ("ic1_sig_x", "IC1 sigma X"),
+    ("ic1_sig_y", "IC1 sigma Y"),
+];
+const Z_SIGNAL: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("energy", "Energy (MeV)"),
+    ("time_s", "Time (s)"),
+    ("ic1_current", "IC1 current"),
+    ("ic2_current", "IC2 current"),
+    ("ic3_current", "IC3 current"),
+];
+
+fn z_choices(mode: &str, grain: &str) -> &'static [(&'static str, &'static str)] {
+    if mode == "confidence" {
+        Z_SIGNAL
+    } else if grain == "timeslice" {
+        Z_SAMPLE
+    } else {
+        Z_SPOT
+    }
+}
+
+fn z_grain<'a>(mode: &'a str, grain: &'a str) -> &'a str {
+    if matches!(
+        mode,
+        "amplifier" | "amplifier_voltage" | "probe" | "confidence" | "coverage"
+    ) {
+        "timeslice"
+    } else {
+        grain
+    }
+}
+
+fn z_selection(
+    options: &Value,
+    mode: &str,
+    grain: &str,
+    draw: &str,
+) -> (&'static str, &'static str) {
+    let grain = z_grain(mode, grain);
+    if draw != "scatter" {
+        return ("off", "Off");
+    }
+    let id = pick(options, "z", "off", z_choices(mode, grain));
+    let label = z_choices(mode, grain)
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, label)| *label)
+        .unwrap_or("Off");
+    (id, label)
+}
 
 pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value) -> PlotScene {
     let allow_spot = session_ids.is_empty()
@@ -78,6 +147,8 @@ pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value)
     let show_ic1 = flag(options, "ic1", true);
     let show_ic2 = flag(options, "ic2", true);
     let show_plan = flag(options, "plan", true);
+    let (z_id, z_label) = z_selection(options, mode, grain, draw);
+    let z_key = (z_id != "off").then_some(z_id);
     let hist_raw = text(options, "hist_bins", "Auto");
     let bins = hist_bin_count(hist_raw);
     let timeslice_clock = grain == "timeslice"
@@ -87,7 +158,16 @@ pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value)
         );
     let (panels, columns, has_plan) = if mode == "confidence" {
         (
-            confidence_scene(root, session_ids, &segments, draw, ramp, cutoff),
+            confidence_scene(
+                root,
+                session_ids,
+                &segments,
+                draw,
+                ramp,
+                cutoff,
+                z_key,
+                z_label,
+            ),
             0,
             false,
         )
@@ -109,6 +189,8 @@ pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value)
             bins,
             true,
             timeslice_clock,
+            z_key,
+            z_label,
         )
     };
     let mut controls = picked.controls;
@@ -130,6 +212,12 @@ pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value)
             "Plot Style",
         ));
     }
+    if (cloud || mode == "confidence") && draw == "scatter" {
+        controls.push(
+            labeled("z", "3D axis", z_choices(mode, z_grain(mode, grain)), z_id)
+                .grouped("Plot Style"),
+        );
+    }
     if cloud {
         controls.push(bins_control("hist_bins", &bin_button(hist_raw)).grouped("Histogram"));
     }
@@ -147,32 +235,42 @@ pub(super) fn distribution(root: &Path, session_ids: &[String], options: &Value)
     scene
 }
 
-fn masked_pairs(xs: &[f32], ys: &[f32], keep: &[bool]) -> (Vec<f32>, Vec<f32>) {
+fn masked_triples(
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    keep: &[bool],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut ox = Vec::new();
     let mut oy = Vec::new();
+    let mut oz = Vec::new();
     for (index, (x, y)) in xs.iter().zip(ys).enumerate() {
         if keep.get(index).copied().unwrap_or(true) && x.is_finite() && y.is_finite() {
             ox.push(*x);
             oy.push(*y);
+            oz.push(zs.get(index).copied().unwrap_or(f32::NAN));
         }
     }
-    (ox, oy)
+    (ox, oy, oz)
 }
 
 fn kept_pairs(
     table: &BTreeMap<String, Vec<f32>>,
     x_key: &str,
     y_key: &str,
+    z_key: Option<&str>,
     segments: &[Segment],
     live: bool,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let keep = row_mask(table, segments, &[x_key, y_key]);
     let xs = table.get(x_key).map(Vec::as_slice).unwrap_or(&[]);
     let ys = table.get(y_key).map(Vec::as_slice).unwrap_or(&[]);
     let clock = table.get("time_s").map(Vec::as_slice).unwrap_or(&[]);
     let timed = live && !clock.is_empty();
+    let zv = z_key.and_then(|key| table.get(key)).map(Vec::as_slice);
     let mut ox = Vec::new();
     let mut oy = Vec::new();
+    let mut oz = Vec::new();
     let mut ot = Vec::new();
     for (index, (x, y)) in xs.iter().zip(ys).enumerate() {
         if !keep.get(index).copied().unwrap_or(true) || !x.is_finite() || !y.is_finite() {
@@ -197,8 +295,15 @@ fn kept_pairs(
         }
         ox.push(*x);
         oy.push(*y);
+        if zv.is_some() {
+            oz.push(
+                zv.and_then(|values| values.get(index))
+                    .copied()
+                    .unwrap_or(f32::NAN),
+            );
+        }
     }
-    (ox, oy, ot)
+    (ox, oy, oz, ot)
 }
 
 /// Nearest-rank percentile without sorting the whole cloud.
@@ -381,7 +486,7 @@ fn padded_span(values: &[f32]) -> (f32, f32) {
 
 struct DrawnColumn {
     name: &'static str,
-    clouds: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    clouds: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)>,
     /// Marginal histograms of the playhead window. Empty uses `clouds`.
     windowed: Vec<(Vec<f32>, Vec<f32>)>,
 }
@@ -471,9 +576,20 @@ pub(super) fn scatter_panels(
     let show_ic1 = flag(options, "ic1", true);
     let show_ic2 = flag(options, "ic2", true);
     let show_plan = flag(options, "plan", true);
+    let (z_id, z_label) = z_selection(options, mode, grain, draw);
+    let z_key = (z_id != "off").then_some(z_id);
     let mut controls = Vec::new();
     let panels = if mode == "confidence" {
-        confidence_scene(root, session_ids, segments, draw, ramp, cutoff)
+        confidence_scene(
+            root,
+            session_ids,
+            segments,
+            draw,
+            ramp,
+            cutoff,
+            z_key,
+            z_label,
+        )
     } else if mode == "coverage" {
         coverage_scene(root, session_ids, segments)
     } else {
@@ -492,6 +608,8 @@ pub(super) fn scatter_panels(
             1,
             false,
             live,
+            z_key,
+            z_label,
         );
         if chambers {
             controls.extend(chamber_controls(
@@ -512,6 +630,12 @@ pub(super) fn scatter_panels(
             draw,
             "Distribution",
         ));
+    }
+    if mode != "coverage" && draw == "scatter" {
+        controls.push(
+            labeled("z", "3D axis", z_choices(mode, z_grain(mode, grain)), z_id)
+                .grouped("Distribution"),
+        );
     }
     (panels, controls)
 }
@@ -598,10 +722,22 @@ fn column_scene(
     bins: usize,
     histograms: bool,
     live: bool,
+    z_key: Option<&str>,
+    z_label: &str,
 ) -> (Vec<Panel>, u32, bool) {
-    let tables = crate::tables::map_sessions(session_ids, |session| {
+    let mut tables = crate::tables::map_sessions(session_ids, |session| {
         session_table(root, session, mode, grain)
     });
+    if let Some(key) = z_key {
+        let kind = if z_grain(mode, grain) == "timeslice" {
+            crate::tables::Grain::Sample
+        } else {
+            crate::tables::Grain::Spot
+        };
+        tables = crate::tables::map_sessions(session_ids, |session| {
+            crate::tables::session_columns(root, session, kind, &[key])
+        });
+    }
     // When a session's spot or timeslice table has no joined plan coordinates
     // (missing or all-sentinel spot_data, missing layer/spot join keys, or a
     // plan-only folder), read the plan directly from input_map.csv.
@@ -630,28 +766,28 @@ fn column_scene(
         let mut clouds = Vec::new();
         let mut windowed = Vec::new();
         for (index, table) in tables.iter().enumerate() {
-            let (xs, ys, times) = if name == "Plan" {
+            let (xs, ys, zs, times) = if name == "Plan" {
                 if let Some((px, py)) = map_plans.get(index).and_then(Option::as_ref) {
-                    (px.clone(), py.clone(), Vec::new())
+                    (px.clone(), py.clone(), Vec::new(), Vec::new())
                 } else if let Some(full) = stripped.as_deref() {
-                    let timed = kept_pairs(table, x_key, y_key, full, true);
-                    if timed.2.is_empty() {
-                        kept_pairs(table, x_key, y_key, segments, false)
+                    let timed = kept_pairs(table, x_key, y_key, z_key, full, true);
+                    if timed.3.is_empty() {
+                        kept_pairs(table, x_key, y_key, z_key, segments, false)
                     } else {
                         timed
                     }
                 } else {
-                    kept_pairs(table, x_key, y_key, segments, false)
+                    kept_pairs(table, x_key, y_key, z_key, segments, false)
                 }
             } else if let Some(full) = stripped.as_deref() {
-                let timed = kept_pairs(table, x_key, y_key, full, true);
-                if timed.2.is_empty() {
-                    kept_pairs(table, x_key, y_key, segments, false)
+                let timed = kept_pairs(table, x_key, y_key, z_key, full, true);
+                if timed.3.is_empty() {
+                    kept_pairs(table, x_key, y_key, z_key, segments, false)
                 } else {
                     timed
                 }
             } else {
-                kept_pairs(table, x_key, y_key, segments, false)
+                kept_pairs(table, x_key, y_key, z_key, segments, false)
             };
             if histograms {
                 // One entry per cloud — a session without timed pairs falls
@@ -659,15 +795,15 @@ fn column_scene(
                 let (hx, hy) = if times.is_empty() {
                     (xs.clone(), ys.clone())
                 } else {
-                    let (hx, hy, _) = kept_pairs(table, x_key, y_key, segments, false);
+                    let (hx, hy, _, _) = kept_pairs(table, x_key, y_key, z_key, segments, false);
                     (hx, hy)
                 };
                 windowed.push((hx, hy));
             }
             // An empty cloud still holds this session's palette slot.
-            clouds.push((xs, ys, times));
+            clouds.push((xs, ys, zs, times));
         }
-        if clouds.iter().any(|(xs, _, _)| !xs.is_empty()) {
+        if clouds.iter().any(|(xs, _, _, _)| !xs.is_empty()) {
             columns.push(DrawnColumn {
                 name,
                 clouds,
@@ -691,7 +827,7 @@ fn column_scene(
     }
     let mut samples = Vec::new();
     for column in &columns {
-        for (xs, ys, _) in &column.clouds {
+        for (xs, ys, _, _) in &column.clouds {
             samples.extend(xs.iter().copied());
             samples.extend(ys.iter().copied());
         }
@@ -721,28 +857,74 @@ fn column_scene(
             radius: 2.0,
         },
     };
+    let orbit = z_key.is_some()
+        && columns.iter().any(|column| {
+            column
+                .clouds
+                .iter()
+                .any(|(_, _, zs, _)| zs.iter().any(|value| value.is_finite()))
+        });
+    let mut zlo = f32::MAX;
+    let mut zhi = f32::MIN;
+    for column in &columns {
+        for (_, _, zs, _) in &column.clouds {
+            for value in zs {
+                if value.is_finite() {
+                    zlo = zlo.min(*value);
+                    zhi = zhi.max(*value);
+                }
+            }
+        }
+    }
+    let (zlo, zhi) = if orbit {
+        padded_span(&[zlo, zhi])
+    } else {
+        (0.0, 1.0)
+    };
     for column in &columns {
         let mut series = Vec::new();
-        if matches!(
-            mode,
-            "position"
-                | "position_error"
-                | "position_error_rel"
-                | "amplifier"
-                | "amplifier_voltage"
-                | "probe"
-        ) {
-            series.push(guide(vec![lo, hi], vec![0.0, 0.0]));
-            series.push(guide(vec![0.0, 0.0], vec![lo, hi]));
+        // Planar guides have no correct z plane in an orbit cloud; drawing
+        // them at z=0 makes them stray edges rather than references.
+        if !orbit {
+            if matches!(
+                mode,
+                "position"
+                    | "position_error"
+                    | "position_error_rel"
+                    | "amplifier"
+                    | "amplifier_voltage"
+                    | "probe"
+            ) {
+                series.push(guide(vec![lo, hi], vec![0.0, 0.0]));
+                series.push(guide(vec![0.0, 0.0], vec![lo, hi]));
+            }
+            if (mode == "position_error" || mode == "position_error_rel") && column.name != "Plan" {
+                series.push(reference_ring());
+            }
+            if mode == "sigma" {
+                series.push(guide(vec![lo, hi], vec![lo, hi]));
+            }
         }
-        if (mode == "position_error" || mode == "position_error_rel") && column.name != "Plan" {
-            series.push(reference_ring());
-        }
-        if mode == "sigma" {
-            series.push(guide(vec![lo, hi], vec![lo, hi]));
-        }
-        for (xs, ys, times) in &column.clouds {
-            let mut marks = cloud_series(xs, ys, times, kind);
+        for (xs, ys, zs, times) in &column.clouds {
+            let mut marks = if orbit {
+                // Plan overlays (and a session missing the chosen column) sit
+                // on the floor rather than truncating to zero points.
+                let depth = if zs.is_empty() {
+                    vec![zlo; xs.len()]
+                } else {
+                    zs.clone()
+                };
+                vec![scatter_cloud3(
+                    xs.clone(),
+                    ys.clone(),
+                    depth,
+                    times.clone(),
+                    MARK,
+                    2.0,
+                )]
+            } else {
+                cloud_series(xs, ys, times, kind)
+            };
             // A contour too sparse to draw (or drawing only alpha-0
             // isolines) still holds its palette slot — the placeholder
             // also keeps those marks linked to this session's color.
@@ -752,7 +934,11 @@ fn column_scene(
             series.extend(marks);
         }
         let mut top = panel(String::new(), lo, hi, lo, hi, series);
-        top.equal = true;
+        top.equal = !orbit;
+        top.orbit = orbit;
+        top.zmin = zlo;
+        top.zmax = zhi;
+        top.z_label = z_label.to_string();
         top.x_label = axis_name(column.name, "X", mode);
         top.y_label = axis_name(column.name, "Y", mode);
         tops.push(top);
@@ -760,7 +946,7 @@ fn column_scene(
             column
                 .clouds
                 .iter()
-                .map(|(xs, _, _)| xs.as_slice())
+                .map(|(xs, _, _, _)| xs.as_slice())
                 .collect()
         } else {
             column
@@ -773,7 +959,7 @@ fn column_scene(
             column
                 .clouds
                 .iter()
-                .map(|(_, ys, _)| ys.as_slice())
+                .map(|(_, ys, _, _)| ys.as_slice())
                 .collect()
         } else {
             column
@@ -816,6 +1002,8 @@ fn confidence_scene(
     draw: &str,
     ramp: &str,
     cutoff: f32,
+    z_key: Option<&str>,
+    z_label: &str,
 ) -> Vec<Panel> {
     let axes = [
         ("IC1 X", "ic1_x_peak", "ic1_x_confidence"),
@@ -839,24 +1027,29 @@ fn confidence_scene(
                 *slot = *slot && *pass;
             }
             // A shorter confidence table must not leave its tail
-            // peaks-only — masked_pairs reads a missing slot as pass.
+            // peaks-only — masked_triples reads a missing slot as pass.
             for slot in keep.iter_mut().skip(other.len()) {
                 *slot = false;
             }
-            let (xs, ys) = masked_pairs(
+            let zv = z_key
+                .and_then(|key| peaks.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (xs, ys, zs) = masked_triples(
                 peaks.get(peak_key).map(Vec::as_slice).unwrap_or(&[]),
                 confidence.get(conf_key).map(Vec::as_slice).unwrap_or(&[]),
+                zv,
                 &keep,
             );
-            clouds.push((xs, ys));
+            clouds.push((xs, ys, zs));
         }
-        if clouds.iter().all(|(xs, _)| xs.is_empty()) {
+        if clouds.iter().all(|(xs, _, _)| xs.is_empty()) {
             continue;
         }
         if draw == "density" || draw == "contour" {
             let mut all_x = Vec::new();
             let mut all_y = Vec::new();
-            for (xs, ys) in &clouds {
+            for (xs, ys, _) in &clouds {
                 all_x.extend(xs.iter().copied());
                 all_y.extend(ys.iter().copied());
             }
@@ -877,7 +1070,7 @@ fn confidence_scene(
             };
             let series = clouds
                 .iter()
-                .flat_map(|(xs, ys)| {
+                .flat_map(|(xs, ys, _)| {
                     let mut marks = cloud_series(xs, ys, &[], kind);
                     if !marks.iter().any(consumes_slot) && matches!(kind, CloudDraw::Contour { .. })
                     {
@@ -891,21 +1084,63 @@ fn confidence_scene(
             }
             continue;
         }
+        let orbit = z_key.is_some()
+            && clouds
+                .iter()
+                .any(|(_, _, zs)| zs.iter().any(|value| value.is_finite()));
+        let mut zlo = f32::MAX;
+        let mut zhi = f32::MIN;
+        for (_, _, zs) in &clouds {
+            for value in zs {
+                if value.is_finite() {
+                    zlo = zlo.min(*value);
+                    zhi = zhi.max(*value);
+                }
+            }
+        }
+        let (zlo, zhi) = if orbit {
+            padded_span(&[zlo, zhi])
+        } else {
+            (0.0, 1.0)
+        };
         let series = clouds
             .iter()
-            .flat_map(|(xs, ys)| {
-                cloud_series(
-                    xs,
-                    ys,
-                    &[],
-                    CloudDraw::Scatter {
-                        color: MARK,
-                        radius: 2.0,
-                    },
-                )
+            .flat_map(|(xs, ys, zs)| {
+                if orbit {
+                    // A session missing the chosen column sits on the floor
+                    // rather than truncating to zero points.
+                    let depth = if zs.is_empty() {
+                        vec![zlo; xs.len()]
+                    } else {
+                        zs.clone()
+                    };
+                    vec![scatter_cloud3(
+                        xs.clone(),
+                        ys.clone(),
+                        depth,
+                        Vec::new(),
+                        MARK,
+                        2.0,
+                    )]
+                } else {
+                    cloud_series(
+                        xs,
+                        ys,
+                        &[],
+                        CloudDraw::Scatter {
+                            color: MARK,
+                            radius: 2.0,
+                        },
+                    )
+                }
             })
             .collect();
-        panels.push(placed(title.to_owned(), series));
+        let mut view = placed(title.to_owned(), series);
+        view.orbit = orbit;
+        view.zmin = zlo;
+        view.zmax = zhi;
+        view.z_label = z_label.to_string();
+        panels.push(view);
     }
     panels
 }
@@ -1023,6 +1258,38 @@ mod tests {
     }
 
     #[test]
+    fn z_selection_is_scatter_only_and_mode_aware() {
+        let options = serde_json::json!({"z": "Energy (MeV)"});
+        assert_eq!(
+            z_selection(&options, "position", "spot", "scatter").0,
+            "energy"
+        );
+        assert_eq!(
+            z_selection(&options, "position", "spot", "density").0,
+            "off"
+        );
+        let sigma = serde_json::json!({"z": "ic1_sig_x"});
+        assert_eq!(
+            z_selection(&sigma, "confidence", "timeslice", "scatter").0,
+            "off"
+        );
+        assert_eq!(
+            z_selection(&sigma, "position", "timeslice", "scatter").0,
+            "ic1_sig_x"
+        );
+    }
+
+    #[test]
+    fn masked_triples_keep_z_on_the_filtered_row() {
+        let keep = [true, false, true];
+        let (xs, ys, zs) = masked_triples(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], &[7.0, 8.0], &keep);
+        assert_eq!(xs, [1.0, 3.0]);
+        assert_eq!(ys, [4.0, 6.0]);
+        assert_eq!(zs[0], 7.0);
+        assert!(zs[1].is_nan(), "a short z column stays an aligned hole");
+    }
+
+    #[test]
     fn a_short_clock_extrapolates_like_the_trace() {
         // trace_span continues a short clock at the sample rate — kept_pairs
         // must land those rows in the same window, not drop them.
@@ -1030,9 +1297,12 @@ mod tests {
         table.insert("x".to_string(), vec![1.0, 2.0, 3.0, 4.0]);
         table.insert("y".to_string(), vec![1.0, 2.0, 3.0, 4.0]);
         table.insert("time_s".to_string(), vec![0.0, 0.001]);
-        let (ox, _oy, ot) = kept_pairs(&table, "x", "y", &[], true);
+        table.insert("z".to_string(), vec![10.0, 11.0]);
+        let (ox, _oy, oz, ot) = kept_pairs(&table, "x", "y", Some("z"), &[], true);
         assert_eq!(ox.len(), 4);
+        assert_eq!(oz.len(), 4);
         assert_eq!(ot.len(), 4);
+        assert!(oz[3].is_nan(), "a missing z stays aligned as a hole");
         assert!((ot[3] - 0.003).abs() < 1e-6, "{}", ot[3]);
     }
 

@@ -174,6 +174,10 @@ pub(crate) fn histogram_panel(
         series: drawn,
         x_labels: Vec::new(),
         equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
     }
 }
 

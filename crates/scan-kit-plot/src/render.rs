@@ -1516,6 +1516,81 @@ fn opening_azimuth(gantry_deg: f32) -> f32 {
     }
 }
 
+fn orbit_basis(azimuth: f32, elevation: f32) -> ([f32; 3], [f32; 3]) {
+    let (sa, ca) = azimuth.sin_cos();
+    let (se, ce) = elevation.sin_cos();
+    let look = [-ce * sa, ce * ca, -se];
+    let right = [ca, sa, 0.0];
+    let up = [
+        right[1] * look[2],
+        right[2] * look[0] - right[0] * look[2],
+        right[0] * look[1] - right[1] * look[0],
+    ];
+    (right, up)
+}
+
+fn orbit_half(lo: f32, hi: f32) -> (f32, f32) {
+    let half = ((hi - lo) * 0.5).abs();
+    (
+        (lo + hi) * 0.5,
+        if half.is_finite() && half > 1e-12 {
+            half
+        } else {
+            0.5
+        },
+    )
+}
+
+/// Orthographic turntable for one orbit scatter, in the same matrix slot the
+/// 2D camera uses. X/Y/Z are normalized independently because the third axis
+/// usually carries a different unit.
+fn orbit_matrix(
+    panel: &Panel,
+    plot: &PlotRect,
+    width: f32,
+    height: f32,
+    azimuth: f32,
+    elevation: f32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> [f32; 16] {
+    let (xc, xh) = orbit_half(panel.xmin, panel.xmax);
+    let (yc, yh) = orbit_half(panel.ymin, panel.ymax);
+    let (zc, zh) = orbit_half(panel.zmin, panel.zmax);
+    let (right, up) = orbit_basis(azimuth, elevation);
+    let mut reach_x = 0.0f32;
+    let mut reach_y = 0.0f32;
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            for z in [-1.0, 1.0] {
+                reach_x = reach_x.max((right[0] * x + right[1] * y + right[2] * z).abs());
+                reach_y = reach_y.max((up[0] * x + up[1] * y + up[2] * z).abs());
+            }
+        }
+    }
+    let scale = (plot.w.max(1.0) / (2.0 * reach_x.max(1e-3)))
+        .min(plot.h.max(1.0) / (2.0 * reach_y.max(1e-3)))
+        * 0.84
+        * zoom.max(0.05);
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    let sx = scale * 2.0 / width;
+    let sy = scale * 2.0 / height;
+    let tx = 2.0 * (plot.x + plot.w * 0.5 + pan[0]) / width - 1.0;
+    let ty = 1.0 - 2.0 * (plot.y + plot.h * 0.5 + pan[1]) / height;
+    let mut out = [0.0f32; 16];
+    out[0] = sx * right[0] / xh;
+    out[4] = sx * right[1] / yh;
+    out[8] = sx * right[2] / zh;
+    out[12] = tx - sx * (right[0] * xc / xh + right[1] * yc / yh + right[2] * zc / zh);
+    out[1] = sy * up[0] / xh;
+    out[5] = sy * up[1] / yh;
+    out[9] = sy * up[2] / zh;
+    out[13] = ty - sy * (up[0] * xc / xh + up[1] * yc / yh + up[2] * zc / zh);
+    out[15] = 1.0;
+    out
+}
+
 fn opening_pose(plot: &Plot, gantry_deg: f32) -> bool {
     (plot.azimuth - opening_azimuth(gantry_deg)).abs() < 1.0e-4
         && (plot.elevation - HOME_ELEVATION).abs() < 1.0e-4
@@ -1553,6 +1628,12 @@ pub struct Plot {
     /// Gap under the pointer while a divider is dragged. Cleared when the button lifts.
     split_grab: Option<SplitGrab>,
     pan_panel: Option<usize>,
+    orbit_panel: Option<usize>,
+    scatter_azimuth: f32,
+    scatter_elevation: f32,
+    scatter_zoom: f32,
+    /// Screen-pixel translation of an orbit scatter.
+    scatter_pan: [f32; 2],
     /// Gap hit-test already ran for the current drag.
     split_probed: bool,
     /// Uploaded dose grid. Paging and orbit sample it; they do not replace it.
@@ -1679,6 +1760,11 @@ impl Plot {
             side,
             split_grab: None,
             pan_panel: None,
+            orbit_panel: None,
+            scatter_azimuth: HOME_AZIMUTH,
+            scatter_elevation: HOME_ELEVATION,
+            scatter_zoom: 1.0,
+            scatter_pan: [0.0; 2],
             split_probed: false,
             dose: None,
             dose_atlas: None,
@@ -2652,6 +2738,14 @@ impl Plot {
                 self.mark_profile_unit(index, true);
             }
         }
+        if self.panels.iter().any(|panel| panel.orbit)
+            && previous.panels.iter().any(|panel| panel.orbit)
+        {
+            self.scatter_azimuth = previous.scatter_azimuth;
+            self.scatter_elevation = previous.scatter_elevation;
+            self.scatter_zoom = previous.scatter_zoom;
+            self.scatter_pan = previous.scatter_pan;
+        }
         let count = self.cameras.len().min(previous.cameras.len());
         for index in 0..count {
             let panel = &self.panels[index];
@@ -2899,6 +2993,10 @@ impl Plot {
             self.azimuth = opening_azimuth(gantry);
             self.elevation = HOME_ELEVATION;
             self.orbit_zoom = 1.0;
+            self.scatter_azimuth = HOME_AZIMUTH;
+            self.scatter_elevation = HOME_ELEVATION;
+            self.scatter_zoom = 1.0;
+            self.scatter_pan = [0.0; 2];
             self.fov = scan_kit_core::FOV_Y;
             self.persp_fov = scan_kit_core::FOV_Y;
             self.pan = [0.0; 3];
@@ -2994,11 +3092,7 @@ impl Plot {
     // ponytail: linear scan over the panel's marks per hover. Past a few million
     // marks, bucket them into a per-panel screen grid on camera change.
     fn pick(&self, cell: &Cell, x: f32, y: f32, width: u32, height: u32) -> Option<u32> {
-        let matrix = self.view_camera(cell.panel, &cell.plot).clip_from_data(
-            cell.plot,
-            width as f32,
-            height as f32,
-        );
+        let matrix = self.view_matrix(cell.panel, &cell.plot, width as f32, height as f32);
         let (w, h) = (width as f32, height as f32);
         let clip = if self.is_time_panel(cell.panel) {
             self.time_window
@@ -3141,12 +3235,16 @@ impl Plot {
         if !input.drag {
             self.split_grab = None;
             self.pan_panel = None;
+            self.orbit_panel = None;
             self.split_probed = false;
         }
         if !input.drag && input.wheel == 0.0 {
             return;
         }
         if self.drag_split(width, height, input) {
+            return;
+        }
+        if self.scatter_pointer(width, height, input) {
             return;
         }
         if self.dose_pointer(width, height, input) {
@@ -3179,6 +3277,67 @@ impl Plot {
                 camera.zoom_at_pixel(input.x, input.y, plot, width as f32, height as f32, factor);
             }
         }
+    }
+
+    fn view_matrix(&self, panel: usize, plot: &PlotRect, width: f32, height: f32) -> [f32; 16] {
+        if self.panels.get(panel).is_some_and(|item| item.orbit) {
+            return orbit_matrix(
+                &self.panels[panel],
+                plot,
+                width,
+                height,
+                self.scatter_azimuth,
+                self.scatter_elevation,
+                self.scatter_zoom,
+                self.scatter_pan,
+            );
+        }
+        self.view_camera(panel, plot)
+            .clip_from_data(*plot, width, height)
+    }
+
+    /// Orbit one 3D scatter. Left drag turns it, shift-left drags the picture,
+    /// right drag or the wheel zooms. All orbit panels share one pose.
+    fn scatter_pointer(&mut self, width: u32, height: u32, input: &PlotInput) -> bool {
+        if !input.drag && input.wheel == 0.0 {
+            return false;
+        }
+        let layout = self.layout(width, height);
+        let hit = hit_cell(&layout, input.x, input.y).map(|index| layout[index].panel);
+        let panel = if input.drag {
+            self.orbit_panel.or(hit)
+        } else {
+            hit
+        };
+        let Some(panel) = panel else { return false };
+        if !self.panels.get(panel).is_some_and(|item| item.orbit) {
+            return false;
+        }
+        let Some(index) = layout.iter().position(|cell| cell.panel == panel) else {
+            return false;
+        };
+        if self.orbit_panel.is_none() && !inside(layout[index].plot, input.x, input.y) {
+            return true;
+        }
+        if input.drag {
+            self.orbit_panel = Some(panel);
+            let buttons = if input.buttons == 0 { 1 } else { input.buttons };
+            if (buttons & 1) != 0 && input.shift {
+                self.scatter_pan[0] += input.dx;
+                self.scatter_pan[1] += input.dy;
+            } else if (buttons & 2) != 0 {
+                self.scatter_zoom = (self.scatter_zoom * 1.007_f32.powf(input.dy)).clamp(0.2, 8.0);
+            } else if (buttons & 1) != 0 {
+                let step = 0.5_f32.to_radians();
+                self.scatter_azimuth -= input.dx * step;
+                self.scatter_elevation = (self.scatter_elevation + input.dy * step)
+                    .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            }
+        }
+        if input.wheel != 0.0 {
+            self.scatter_zoom = (self.scatter_zoom * (input.wheel * 0.0015).exp()).clamp(0.2, 8.0);
+        }
+        true
     }
 
     fn dose_pointer(&mut self, width: u32, height: u32, input: &PlotInput) -> bool {
@@ -3448,7 +3607,7 @@ impl Plot {
                         });
                     }
                 }
-                if panel.equal && plane.is_none() {
+                if panel.equal && !panel.orbit && plane.is_none() {
                     plot = snap_plot(equal_scale(plot, &camera));
                 }
                 Some(Cell {
@@ -3560,7 +3719,7 @@ impl Plot {
         }
         for cell in layout {
             let camera = self.view_camera(cell.panel, &cell.plot);
-            let matrix = camera.clip_from_data(cell.plot, width as f32, height as f32);
+            let matrix = self.view_matrix(cell.panel, &cell.plot, width as f32, height as f32);
             stamp_panel_dashes(&mut self.live, cell.panel, matrix, width, height);
             let batch = &self.marks.panels[cell.panel];
             let scale = self.integrate_scale(cell.panel, cell.plot.w / cell.plot.h.max(1.0));
@@ -3692,14 +3851,18 @@ impl Plot {
                         self.turns.get(cell.panel).copied().unwrap_or(0),
                     )
                 });
-                labels_for(
-                    panel,
-                    &camera,
-                    cell,
-                    self.foreground,
-                    self.names_the_panel(),
-                    slice,
-                )
+                if panel.orbit {
+                    orbit_labels(panel, cell, self.foreground, self.names_the_panel())
+                } else {
+                    labels_for(
+                        panel,
+                        &camera,
+                        cell,
+                        self.foreground,
+                        self.names_the_panel(),
+                        slice,
+                    )
+                }
             };
             glyphs.extend(dose_chrome(self, cell));
             glyphs.extend(color_axis_glyphs(self, cell, scale));
@@ -3837,14 +4000,18 @@ impl Plot {
                             self.turns.get(cell.panel).copied().unwrap_or(0),
                         )
                     });
-                    labels_for(
-                        panel,
-                        &self.view_camera(cell.panel, &cell.plot),
-                        cell,
-                        self.foreground,
-                        self.names_the_panel(),
-                        slice,
-                    )
+                    if panel.orbit {
+                        orbit_labels(panel, cell, self.foreground, self.names_the_panel())
+                    } else {
+                        labels_for(
+                            panel,
+                            &self.view_camera(cell.panel, &cell.plot),
+                            cell,
+                            self.foreground,
+                            self.names_the_panel(),
+                            slice,
+                        )
+                    }
                 };
                 glyphs.extend(dose_chrome(self, cell));
                 glyphs.extend(color_axis_glyphs(self, cell, scales[index]));
@@ -3882,11 +4049,7 @@ impl Plot {
             return Err(GpuError::Message("uniform buffer missing".into()));
         };
         for (index, cell) in layout.iter().enumerate() {
-            let matrix = self.view_camera(cell.panel, &cell.plot).clip_from_data(
-                cell.plot,
-                width as f32,
-                height as f32,
-            );
+            let matrix = self.view_matrix(cell.panel, &cell.plot, width as f32, height as f32);
             let spacing = self
                 .volume_draw
                 .as_ref()
@@ -4408,11 +4571,7 @@ impl Plot {
     ) -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<u64>) {
         let layout = self.layout(width, height);
         for cell in &layout {
-            let matrix = self.view_camera(cell.panel, &cell.plot).clip_from_data(
-                cell.plot,
-                width as f32,
-                height as f32,
-            );
+            let matrix = self.view_matrix(cell.panel, &cell.plot, width as f32, height as f32);
             stamp_panel_dashes(&mut self.live, cell.panel, matrix, width, height);
         }
         let panels = self.marks.panels.len();
@@ -4546,6 +4705,10 @@ pub(crate) fn header_panels(panels: &[Panel]) -> Vec<Panel> {
             series: Vec::new(),
             x_labels: panel.x_labels.clone(),
             equal: panel.equal,
+            orbit: panel.orbit,
+            zmin: finite(panel.zmin),
+            zmax: finite(panel.zmax),
+            z_label: panel.z_label.clone(),
         })
         .collect()
 }
@@ -4987,9 +5150,10 @@ fn build_marks_inner(panels: &[Panel], skip_polylines: bool) -> Marks {
                     color,
                     radius,
                     times,
+                    zs,
                 } => {
                     let before = points.len() as u32;
-                    push_points(&mut points, xs, ys, times, *color, *radius, id, panel);
+                    push_points(&mut points, xs, ys, zs, times, *color, *radius, id, panel);
                     let count = points.len() as u32 - before;
                     if count > 0 {
                         point_runs.push(PointRun {
@@ -5102,7 +5266,7 @@ fn build_marks_inner(panels: &[Panel], skip_polylines: bool) -> Marks {
                     cutoff,
                 } => {
                     let before = points.len() as u32;
-                    push_points(&mut points, xs, ys, times, [0.0; 4], 0.0, id, panel);
+                    push_points(&mut points, xs, ys, &[], times, [0.0; 4], 0.0, id, panel);
                     let count = points.len() as u32 - before;
                     if count == 0 {
                         continue;
@@ -5585,6 +5749,7 @@ fn push_points(
     points: &mut Vec<PointRec>,
     xs: &[f32],
     ys: &[f32],
+    zs: &[f32],
     times: &[f32],
     color: [f32; 4],
     radius: f32,
@@ -5593,12 +5758,17 @@ fn push_points(
 ) {
     if !times.is_empty() {
         let start = points.len();
-        for ((x, y), time) in xs.iter().zip(ys).zip(times) {
-            if !x.is_finite() || !y.is_finite() || !time.is_finite() {
+        for (index, ((x, y), time)) in xs.iter().zip(ys).zip(times).enumerate() {
+            let z = if zs.is_empty() {
+                0.0
+            } else {
+                zs.get(index).copied().unwrap_or(f32::NAN)
+            };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !time.is_finite() {
                 continue;
             }
             points.push(PointRec {
-                p: [*x, *y, 0.0],
+                p: [*x, *y, z],
                 radius,
                 color,
                 id,
@@ -5612,18 +5782,28 @@ fn push_points(
     let y0 = panel.ymin.min(panel.ymax);
     let x_span = (panel.xmax - panel.xmin).abs().max(1.0e-12);
     let y_span = (panel.ymax - panel.ymin).abs().max(1.0e-12);
+    let z0 = panel.zmin.min(panel.zmax);
+    let z_span = (panel.zmax - panel.zmin).abs().max(1.0e-12);
     let mut occupied = HashSet::with_capacity(xs.len().min(POINT_CELLS as usize));
-    for (x, y) in xs.iter().zip(ys) {
-        if !x.is_finite() || !y.is_finite() {
+    for (index, (x, y)) in xs.iter().zip(ys).enumerate() {
+        let z = if zs.is_empty() {
+            0.0
+        } else {
+            zs.get(index).copied().unwrap_or(f32::NAN)
+        };
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             continue;
         }
-        let cell =
-            (u64::from(point_cell(*x, x0, x_span)) << 32) | u64::from(point_cell(*y, y0, y_span));
+        let cell = (
+            point_cell(*x, x0, x_span),
+            point_cell(*y, y0, y_span),
+            point_cell(z, z0, z_span),
+        );
         if !occupied.insert(cell) {
             continue;
         }
         points.push(PointRec {
-            p: [*x, *y, 0.0],
+            p: [*x, *y, z],
             radius,
             color,
             id,
@@ -6083,8 +6263,76 @@ fn cell_plane(plot: &Plot, cell: &Cell) -> Option<u8> {
         .and_then(|panel| dose_plane(&panel.title))
 }
 
+fn orbit_frame(panel: &Panel, foreground: [f32; 4]) -> (Vec<LineRec>, Vec<LineRec>) {
+    let (x0, x1) = (panel.xmin, panel.xmax);
+    let (y0, y1) = (panel.ymin, panel.ymax);
+    let (z0, z1) = (panel.zmin, panel.zmax);
+    let frame = frame_color(foreground);
+    let tick_ink = grid_color(foreground);
+    let corner = |x, y, z| [x, y, z];
+    let c = [
+        corner(x0, y0, z0),
+        corner(x1, y0, z0),
+        corner(x1, y1, z0),
+        corner(x0, y1, z0),
+        corner(x0, y0, z1),
+        corner(x1, y0, z1),
+        corner(x1, y1, z1),
+        corner(x0, y1, z1),
+    ];
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let border = edges
+        .iter()
+        .map(|(a, b)| axis_line(c[*a], c[*b], frame, 1.0))
+        .collect();
+    let mut ticks_out = Vec::new();
+    let xstub = (x1 - x0) * 0.025;
+    let ystub = (y1 - y0) * 0.025;
+    for tick in ticks(x0, x1) {
+        ticks_out.push(axis_line(
+            [tick, y0, z0],
+            [tick, y0 + ystub, z0],
+            tick_ink,
+            1.0,
+        ));
+    }
+    for tick in ticks(y0, y1) {
+        ticks_out.push(axis_line(
+            [x0, tick, z0],
+            [x0 + xstub, tick, z0],
+            tick_ink,
+            1.0,
+        ));
+    }
+    for tick in ticks(z0, z1) {
+        ticks_out.push(axis_line(
+            [x0, y0, tick],
+            [x0 + xstub, y0, tick],
+            tick_ink,
+            1.0,
+        ));
+    }
+    (ticks_out, border)
+}
+
 fn panel_frame(plot: &Plot, cell: &Cell) -> (Vec<LineRec>, Vec<LineRec>) {
     let camera = plot.view_camera(cell.panel, &cell.plot);
+    if plot.panels.get(cell.panel).is_some_and(|panel| panel.orbit) {
+        return orbit_frame(&plot.panels[cell.panel], plot.foreground);
+    }
     match cell_plane(plot, cell) {
         Some(_) => (
             Vec::new(),
@@ -6973,6 +7221,97 @@ fn volume_labels(plot: &Plot, cell: &Cell) -> Vec<VolumeLabel> {
         });
     }
     labels
+}
+
+fn orbit_labels(panel: &Panel, cell: &Cell, color: [f32; 4], title: bool) -> Vec<GlyphRec> {
+    let mut out = Vec::new();
+    let font = atlas();
+    if title && shows_title(panel) {
+        push_text(
+            &mut out,
+            &panel.title,
+            [cell.plot.x, cell.cell.y + font.ascent, 0.0],
+            0.0,
+            0.0,
+            [0.0, 0.0],
+            color,
+        );
+    }
+    let mut faint = color;
+    faint[3] *= 0.68;
+    let (x0, x1) = (panel.xmin, panel.xmax);
+    let (y0, y1) = (panel.ymin, panel.ymax);
+    let (z0, z1) = (panel.zmin, panel.zmax);
+    for tick in ticks(x0, x1) {
+        push_text(
+            &mut out,
+            &format_tick(tick),
+            [tick, y0, z0],
+            1.0,
+            0.5,
+            [0.0, 10.0],
+            faint,
+        );
+    }
+    for tick in ticks(y0, y1) {
+        push_text(
+            &mut out,
+            &format_tick(tick),
+            [x0, tick, z0],
+            1.0,
+            0.5,
+            [0.0, 10.0],
+            faint,
+        );
+    }
+    for tick in ticks(z0, z1) {
+        push_text(
+            &mut out,
+            &format_tick(tick),
+            [x0, y0, tick],
+            1.0,
+            1.0,
+            [-7.0, 0.0],
+            faint,
+        );
+    }
+    let xm = (x0 + x1) * 0.5;
+    let ym = (y0 + y1) * 0.5;
+    let zm = (z0 + z1) * 0.5;
+    if !panel.x_label.is_empty() {
+        push_text(
+            &mut out,
+            &panel.x_label,
+            [xm, y0, z0],
+            1.0,
+            0.5,
+            [0.0, 28.0],
+            color,
+        );
+    }
+    if !panel.y_label.is_empty() {
+        push_text(
+            &mut out,
+            &panel.y_label,
+            [x0, ym, z0],
+            1.0,
+            0.5,
+            [0.0, 28.0],
+            color,
+        );
+    }
+    if !panel.z_label.is_empty() {
+        push_text(
+            &mut out,
+            &panel.z_label,
+            [x0, y0, zm],
+            1.0,
+            1.0,
+            [-12.0, 0.0],
+            color,
+        );
+    }
+    out
 }
 
 fn labels_for(
@@ -9859,6 +10198,10 @@ mod tests {
                 }],
                 x_labels: Vec::new(),
                 equal: false,
+                orbit: false,
+                zmin: 0.0,
+                zmax: 1.0,
+                z_label: String::new(),
             }],
             controls: Vec::new(),
             table: None,
@@ -11303,6 +11646,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         let camera = Camera::new(0.0, 1.0, 0.0, 1.0);
         let cell = Cell {
@@ -12226,6 +12573,10 @@ mod tests {
                 }],
                 x_labels: Vec::new(),
                 equal: false,
+                orbit: false,
+                zmin: 0.0,
+                zmax: 1.0,
+                z_label: String::new(),
             }],
             controls: Vec::new(),
             table: None,
@@ -12276,6 +12627,10 @@ mod tests {
             }],
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         }
     }
 
@@ -12357,6 +12712,7 @@ mod tests {
                             color: [0.1, 0.4, 0.9, 1.0],
                             radius: 4.0,
                             times: vec![0.0, 2.0],
+                            zs: Vec::new(),
                         },
                         Series::Points {
                             xs: vec![1.0],
@@ -12364,10 +12720,15 @@ mod tests {
                             color: [0.9, 0.2, 0.1, 1.0],
                             radius: 4.0,
                             times: Vec::new(),
+                            zs: Vec::new(),
                         },
                     ],
                     x_labels: Vec::new(),
                     equal: false,
+                    orbit: false,
+                    zmin: 0.0,
+                    zmax: 1.0,
+                    z_label: String::new(),
                 },
             ],
             controls: Vec::new(),
@@ -12468,6 +12829,7 @@ mod tests {
                         color: [0.1, 0.4, 0.9, 1.0],
                         radius: 4.0,
                         times: Vec::new(),
+                        zs: Vec::new(),
                     },
                     Series::Cloud {
                         xs,
@@ -12483,6 +12845,10 @@ mod tests {
                 ],
                 x_labels: Vec::new(),
                 equal: false,
+                orbit: false,
+                zmin: 0.0,
+                zmax: 1.0,
+                z_label: String::new(),
             }],
             controls: Vec::new(),
             table: None,
@@ -12558,6 +12924,10 @@ mod tests {
                 ],
                 x_labels: Vec::new(),
                 equal: false,
+                orbit: false,
+                zmin: 0.0,
+                zmax: 1.0,
+                z_label: String::new(),
             }],
             controls: Vec::new(),
             table: None,
@@ -12609,6 +12979,10 @@ mod tests {
                     ],
                     x_labels: Vec::new(),
                     equal: false,
+                    orbit: false,
+                    zmin: 0.0,
+                    zmax: 1.0,
+                    z_label: String::new(),
                 },
                 time_panel("Hz", 1.0, 500.0, vec![10.0, 20.0], vec![0.0, 1.0]),
             ],
@@ -12655,6 +13029,7 @@ mod tests {
                 color: [0.0, 0.0, 1.0, 1.0],
                 radius: 5.0,
                 times: Vec::new(),
+                zs: Vec::new(),
             },
             Series::Bars {
                 edges: vec![1.0, 3.0, 5.0],
@@ -12673,6 +13048,10 @@ mod tests {
             series: vec![Series::heatmap((0..64).map(|v| v as f32).collect(), 8, 8)],
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         });
         let (width, height) = (320, 160);
         let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
@@ -12750,6 +13129,7 @@ mod tests {
             color: [0.0, 0.0, 1.0, 1.0],
             radius: 6.0,
             times: Vec::new(),
+            zs: Vec::new(),
         });
         let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
         plot.apply(200, 160, &PlotInput::default());
@@ -12796,9 +13176,14 @@ mod tests {
                 color: [0.1, 0.2, 0.8, 1.0],
                 radius: 2.0,
                 times: Vec::new(),
+                zs: Vec::new(),
             }],
             x_labels: Vec::new(),
             equal: true,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         }]);
         assert_eq!(marks.points.len(), 2);
         assert!((marks.points[0].p[0] - 1.0).abs() < 1.0e-4);
@@ -12836,6 +13221,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         });
         scene.columns = 2;
         scene.column_weights = vec![8.0, 1.65];
@@ -12893,6 +13282,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         let camera = Camera::new(0.0, 10.0, -10.0, 10.0);
         let cell = Cell {
@@ -12952,6 +13345,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         let camera = Camera::new(0.0, 10.0, 0.0, 10.0);
         let cell = Cell {
@@ -13191,6 +13588,7 @@ mod tests {
             color: [1.0, 0.0, 0.0, 1.0],
             radius: 4.0,
             times: vec![7.0],
+            zs: Vec::new(),
         }];
         let (width, height) = (180, 140);
         let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
@@ -13778,6 +14176,10 @@ mod tests {
             series: Vec::new(),
             x_labels: Vec::new(),
             equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
         };
         let camera = Camera::new(0.0, 10.0, 0.0, 20.0);
         let cell = Cell {
@@ -13847,5 +14249,100 @@ mod tests {
             bytes[12..16].copy_from_slice(&crafted.to_le_bytes());
             assert_eq!(decode_lines(&bytes)[0].pattern, want, "{crafted}");
         }
+    }
+
+    #[test]
+    fn orbit_points_separate_cells_by_z() {
+        let panel = Panel {
+            title: String::new(),
+            y_label: "Y".into(),
+            x_label: "X".into(),
+            xmin: 0.0,
+            xmax: 10.0,
+            ymin: 0.0,
+            ymax: 10.0,
+            series: vec![Series::Points {
+                xs: vec![5.0, 5.0],
+                ys: vec![5.0, 5.0],
+                color: [1.0; 4],
+                radius: 2.0,
+                times: Vec::new(),
+                zs: vec![1.0, 9.0],
+            }],
+            x_labels: Vec::new(),
+            equal: false,
+            orbit: true,
+            zmin: 0.0,
+            zmax: 10.0,
+            z_label: "Energy".into(),
+        };
+        let marks = build_marks(&[panel]);
+        assert_eq!(marks.points.len(), 2);
+        assert!(marks.points.iter().any(|point| point.p[2] == 1.0));
+        assert!(marks.points.iter().any(|point| point.p[2] == 9.0));
+    }
+
+    #[test]
+    fn orbit_matrix_turns_the_depth_axis() {
+        let panel = Panel {
+            title: String::new(),
+            y_label: String::new(),
+            x_label: String::new(),
+            xmin: -1.0,
+            xmax: 1.0,
+            ymin: -1.0,
+            ymax: 1.0,
+            series: Vec::new(),
+            x_labels: Vec::new(),
+            equal: false,
+            orbit: true,
+            zmin: -1.0,
+            zmax: 1.0,
+            z_label: String::new(),
+        };
+        let rect = PlotRect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        let matrix = orbit_matrix(
+            &panel,
+            &rect,
+            100.0,
+            100.0,
+            HOME_AZIMUTH,
+            HOME_ELEVATION,
+            1.0,
+            [0.0; 2],
+        );
+        let center = project(matrix, [0.0, 0.0, 0.0], 100.0, 100.0);
+        assert!((center[0] - 50.0).abs() < 1e-3, "{center:?}");
+        assert!((center[1] - 50.0).abs() < 1e-3, "{center:?}");
+        let low = project(matrix, [0.0, 0.0, -1.0], 100.0, 100.0);
+        let high = project(matrix, [0.0, 0.0, 1.0], 100.0, 100.0);
+        let separation = (low[0] - high[0]).hypot(low[1] - high[1]);
+        assert!(separation > 5.0, "{low:?} {high:?}");
+    }
+
+    #[test]
+    fn a_reload_keeps_the_scatter_orbit() {
+        let mut scene = line_scene();
+        for panel in &mut scene.panels {
+            panel.orbit = true;
+            panel.zmin = 0.0;
+            panel.zmax = 1.0;
+        }
+        let mut first = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        first.scatter_azimuth = 0.7;
+        first.scatter_elevation = -0.2;
+        first.scatter_zoom = 1.8;
+        first.scatter_pan = [4.0, -3.0];
+        let mut second = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        second.adopt_view(&first);
+        assert_eq!(second.scatter_azimuth, 0.7);
+        assert_eq!(second.scatter_elevation, -0.2);
+        assert_eq!(second.scatter_zoom, 1.8);
+        assert_eq!(second.scatter_pan, [4.0, -3.0]);
     }
 }

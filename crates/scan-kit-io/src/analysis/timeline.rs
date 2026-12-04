@@ -276,6 +276,8 @@ fn scatter_toggle(on: bool) -> scan_kit_core::Control {
 fn scatter_control(mut control: scan_kit_core::Control) -> scan_kit_core::Control {
     if control.id == "xy" {
         control.id = "scatter_xy".to_string();
+    } else if control.id == "z" {
+        control.id = "scatter_z".to_string();
     }
     control.group = "Distribution".to_string();
     control
@@ -285,6 +287,9 @@ fn scatter_query(options: &Value) -> Value {
     let mut query = serde_json::Map::new();
     if let Some(value) = options.get("scatter_xy") {
         query.insert("xy".into(), value.clone());
+    }
+    if let Some(value) = options.get("scatter_z") {
+        query.insert("z".into(), value.clone());
     }
     Value::Object(query)
 }
