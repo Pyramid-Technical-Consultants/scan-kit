@@ -16,6 +16,37 @@ fn wave(len: usize, seed: f32, scale: f32) -> Vec<f32> {
         .collect()
 }
 
+// A small cube with a hot core and a ct-ish gradient: big enough to stage a
+// real 3D texture and raymarch, small enough that software GL stays fast.
+fn dose_cube() -> VolumeMark {
+    let side = 32usize;
+    let center = (side as f32 - 1.0) / 2.0;
+    let mut values = Vec::with_capacity(side * side * side);
+    let mut ct = Vec::with_capacity(side * side * side);
+    let mut labels = Vec::with_capacity(side * side * side);
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dz = z as f32 - center;
+                let r2 = dx * dx + dy * dy + dz * dz;
+                values.push((-r2 / 90.0).exp() * 100.0);
+                ct.push((x as f32 * 0.4 + z as f32 * 0.1) - 8.0);
+                labels.push(u8::from(r2 < 64.0));
+            }
+        }
+    }
+    VolumeMark {
+        values,
+        ct,
+        labels,
+        shape: [side as u32; 3],
+        voxel: 2.0,
+        ..VolumeMark::default()
+    }
+}
+
 fn main() {
     let out = std::env::args()
         .nth(1)
@@ -99,7 +130,7 @@ fn main() {
         row_weights: Vec::new(),
         side: 0,
         row_splits: Vec::new(),
-        volume: VolumeMark::default(),
+        volume: dose_cube(),
     };
     let bytes = scan_kit_plot::encode_plot(&scene, [0.1, 0.1, 0.1, 1.0], [0.9, 0.9, 0.9, 1.0])
         .expect("fixture scene encodes");

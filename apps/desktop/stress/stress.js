@@ -50,8 +50,18 @@ async function main() {
       canvas.width = w;
       canvas.height = h;
       plot.resize(w, h);
-    } else if (roll < 0.95) {
+    } else if (roll < 0.93) {
       plot.reset();
+    } else if (roll < 0.96) {
+      // Volumetric paths: slice rotation, integrals, cursor hops — the
+      // production crash surface. Panel ids beyond the scene are harmless.
+      const action = Math.random() < 0.5 ? "rotate" : "integral";
+      plot.dose_action(Math.random() < 0.5 ? 0 : 1, action);
+      plot.set_dose_cursor(
+        Math.round(rand(0, 31)),
+        Math.round(rand(0, 31)),
+        Math.round(rand(0, 31)),
+      );
     } else if (roll < 0.98) {
       plot.load_shared(payload);
     } else {
