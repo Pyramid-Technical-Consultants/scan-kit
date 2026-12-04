@@ -155,6 +155,27 @@ async fn scan_kit_cancel(task: u64, generation: u64) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn scan_kit_plan_preview(
+    csv: String,
+    background: Vec<f32>,
+    foreground: Vec<f32>,
+    palette: Vec<Vec<f32>>,
+) -> Result<tauri::ipc::Response, String> {
+    let background = color4(&background, [0.11, 0.11, 0.12, 1.0]);
+    let foreground = color4(&foreground, [0.92, 0.92, 0.93, 1.0]);
+    let palette: Vec<[f32; 4]> = palette
+        .iter()
+        .map(|row| color4(row, [0.9, 0.9, 0.9, 1.0]))
+        .collect();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        scan_kit_compute::plan_preview(&csv, background, foreground, &palette)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 async fn scan_kit_open_study(path: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         scan_kit_dicom::invoke("scan_kit_open_study", &json!({ "path": path }))
@@ -451,6 +472,7 @@ pub fn run() {
             scan_kit_open_study,
             scan_kit_plan_catalog,
             scan_kit_synthesize_plan,
+            scan_kit_plan_preview,
             scan_kit_config_catalog,
             scan_kit_config_open,
             scan_kit_config_form,

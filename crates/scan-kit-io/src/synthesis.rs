@@ -1,11 +1,13 @@
 //! Plan Synthesis: catalog, generation, and the CSV the user saves.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 
 use scan_kit_core::{
-    build_plan, dicom_beam_size, plan_catalog, ImportSpot, PlanDocument, PlanSource,
+    build_plan, dicom_beam_size, plan_catalog, scatter_cloud, scatter_cloud3, ImportSpot, Panel,
+    PlanDocument, PlanSource, PlotScene, Series,
 };
 use scan_kit_dicom::read_ion_plan;
 use serde_json::{json, Value};
@@ -148,6 +150,206 @@ fn document_json(document: &PlanDocument, written: Option<String>) -> Value {
     "csv": document.csv,
     "written": written,
     })
+}
+
+const MARK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+// ponytail: a stratified point cap keeps million-row generated maps responsive;
+// raise it with a real level-of-detail path rather than a larger raw upload.
+const PREVIEW_SCATTER_CAP: usize = 50_000;
+
+/// Static visual preview of one generated input map. Multi-energy maps use
+/// energy as the depth axis; one-layer maps stay planar and histogram spot MU.
+pub fn plan_preview_scene(csv_text: &str) -> Result<PlotScene, String> {
+    let mut rows = 0usize;
+    let (mut xlo, mut xhi) = (f32::MAX, f32::MIN);
+    let (mut ylo, mut yhi) = (f32::MAX, f32::MIN);
+    let (mut zlo, mut zhi) = (f32::MAX, f32::MIN);
+    let mut energies: BTreeMap<u32, (f32, f64)> = BTreeMap::new();
+    read_plan_rows(csv_text, |_, x, y, energy, charge| {
+        rows += 1;
+        if x.is_finite() {
+            xlo = xlo.min(x);
+            xhi = xhi.max(x);
+        }
+        if y.is_finite() {
+            ylo = ylo.min(y);
+            yhi = yhi.max(y);
+        }
+        if energy.is_finite() {
+            zlo = zlo.min(energy);
+            zhi = zhi.max(energy);
+            let entry = energies.entry(energy.to_bits()).or_insert((energy, 0.0));
+            if charge.is_finite() {
+                entry.1 += f64::from(charge);
+            }
+        }
+    })?;
+    if rows == 0 {
+        return Err("the plan CSV has no spot rows".into());
+    }
+
+    let multiple = energies.len() > 1;
+    let sample_rows = rows.min(PREVIEW_SCATTER_CAP);
+    let mut kept = 0usize;
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut zs = Vec::new();
+    let mut charges = Vec::new();
+    read_plan_rows(csv_text, |index, x, y, energy, charge| {
+        if kept < sample_rows && index == kept * rows / sample_rows {
+            kept += 1;
+            if x.is_finite() && y.is_finite() {
+                xs.push(x);
+                ys.push(y);
+                if multiple {
+                    zs.push(energy);
+                }
+            }
+        }
+        if !multiple && charge.is_finite() {
+            charges.push(charge);
+        }
+    })?;
+
+    let xylo = xlo.min(ylo);
+    let xyhi = xhi.max(yhi);
+    let (x0, x1) = padded_extent(xylo, xyhi);
+    let series = if multiple {
+        vec![scatter_cloud3(xs, ys, zs, Vec::new(), MARK, 2.0)]
+    } else {
+        vec![scatter_cloud(xs, ys, Vec::new(), MARK, 2.0)]
+    };
+    let mut cloud = preview_panel(x0, x1, x0, x1, series);
+    cloud.x_label = "X (mm)".into();
+    cloud.y_label = "Y (mm)".into();
+    cloud.equal = !multiple;
+    cloud.orbit = multiple;
+    if multiple {
+        let (lo, hi) = padded_extent(zlo, zhi);
+        cloud.zmin = hi;
+        cloud.zmax = lo;
+        cloud.z_label = "Energy (MeV)".into();
+    }
+
+    let dose = if multiple {
+        energy_dose_panel(&energies)
+    } else {
+        crate::histogram::histogram_panel("Dose (MU)", &[charges.as_slice()], 32, false, None, &[])
+    };
+    Ok(PlotScene {
+        title: "Plan Preview".into(),
+        panels: vec![cloud, dose],
+        controls: Vec::new(),
+        table: None,
+        columns: 1,
+        column_weights: vec![1.0],
+        row_weights: vec![2.0, 1.0],
+        side: 0,
+        row_splits: Vec::new(),
+        volume: scan_kit_core::VolumeMark::default(),
+    })
+}
+
+fn read_plan_rows(
+    csv_text: &str,
+    mut row: impl FnMut(usize, f32, f32, f32, f32),
+) -> Result<(), String> {
+    let mut reader = csv::Reader::from_reader(csv_text.as_bytes());
+    let headers = reader
+        .headers()
+        .map_err(|err| format!("the plan CSV header is unreadable: {err}"))?;
+    let at = |want: &str| {
+        headers
+            .iter()
+            .position(|name| scan_kit_core::normalize_column_name(name) == want)
+            .ok_or_else(|| format!("the plan CSV is missing {want}"))
+    };
+    let x_at = at("x_position")?;
+    let y_at = at("y_position")?;
+    let energy_at = at("energy")?;
+    let charge_at = at("charge_req")?;
+    for (index, record) in reader.records().enumerate() {
+        let record = record.map_err(|err| format!("the plan CSV row is unreadable: {err}"))?;
+        let number = |at: usize| {
+            record
+                .get(at)
+                .and_then(|text| text.trim().parse::<f32>().ok())
+                .unwrap_or(f32::NAN)
+        };
+        row(
+            index,
+            number(x_at),
+            number(y_at),
+            number(energy_at),
+            number(charge_at),
+        );
+    }
+    Ok(())
+}
+
+fn padded_extent(lo: f32, hi: f32) -> (f32, f32) {
+    if !lo.is_finite() || !hi.is_finite() || hi < lo {
+        return (0.0, 1.0);
+    }
+    let mid = lo.midpoint(hi);
+    let half = (mid - lo).max(hi - mid).max(0.5) * 1.06;
+    ((mid - half).max(-f32::MAX), (mid + half).min(f32::MAX))
+}
+
+fn preview_panel(xmin: f32, xmax: f32, ymin: f32, ymax: f32, series: Vec<Series>) -> Panel {
+    Panel {
+        title: String::new(),
+        y_label: String::new(),
+        x_label: String::new(),
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        series,
+        x_labels: Vec::new(),
+        equal: false,
+        orbit: false,
+        zmin: 0.0,
+        zmax: 1.0,
+        z_label: String::new(),
+    }
+}
+
+fn energy_dose_panel(energies: &BTreeMap<u32, (f32, f64)>) -> Panel {
+    let mut layers: Vec<(f32, f64)> = energies.values().copied().collect();
+    layers.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let clamp = |value: f64| value.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32;
+    let mut edges = Vec::with_capacity(layers.len() + 1);
+    if let (Some(first), Some(second)) = (layers.first(), layers.get(1)) {
+        edges.push(clamp(
+            f64::from(first.0) - (f64::from(second.0) - f64::from(first.0)) * 0.5,
+        ));
+    }
+    for pair in layers.windows(2) {
+        edges.push(clamp((f64::from(pair[0].0) + f64::from(pair[1].0)) * 0.5));
+    }
+    if let Some(last) = layers.last() {
+        let previous = layers.get(layers.len().saturating_sub(2)).unwrap_or(last);
+        edges.push(clamp(
+            f64::from(last.0) + (f64::from(last.0) - f64::from(previous.0)) * 0.5,
+        ));
+    }
+    let counts: Vec<f32> = layers.iter().map(|(_, dose)| clamp(*dose)).collect();
+    let peak = counts.iter().copied().fold(0.0f32, f32::max).max(1.0);
+    let mut panel = preview_panel(
+        edges.first().copied().unwrap_or(0.0),
+        edges.last().copied().unwrap_or(1.0),
+        0.0,
+        peak * 1.1,
+        vec![Series::Bars {
+            edges,
+            counts,
+            color: MARK,
+        }],
+    );
+    panel.x_label = "Energy (MeV)".into();
+    panel.y_label = "Dose (MU)".into();
+    panel
 }
 
 fn validate_csv_path(path: &Path) -> Result<(), String> {
@@ -327,6 +529,71 @@ mod tests {
             assert!(!target.exists(), "{bad} should not have been written");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn preview_csv(energies: &[(f32, f32)]) -> String {
+        let mut out = "#NO,ENERGY(MeV),CURRENT(A),BEAM_SIZE(mm),X_POSITION(mm),Y_POSITION(mm),CHARGE_REQ(MU),VELOCITY(mm/s)\n".to_string();
+        for (index, (energy, charge)) in energies.iter().enumerate() {
+            out.push_str(&format!(
+                "{},{energy},1e-9,3.61,{},{},{charge},10\n",
+                index + 1,
+                index as f32 - 1.0,
+                index as f32
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn a_multi_energy_preview_orbits_energy_depth_and_sums_dose() {
+        let scene =
+            plan_preview_scene(&preview_csv(&[(70.0, 0.1), (70.0, 0.2), (150.0, 0.4)])).unwrap();
+        assert_eq!(scene.columns, 1);
+        assert_eq!(scene.row_weights, vec![2.0, 1.0]);
+        let cloud = &scene.panels[0];
+        assert!(cloud.orbit);
+        assert!(!cloud.equal);
+        assert!(cloud.zmin > cloud.zmax);
+        assert_eq!(cloud.z_label, "Energy (MeV)");
+        assert!(cloud.series.iter().any(|series| matches!(
+            series,
+            Series::Points { zs, .. } if zs.contains(&150.0)
+        )));
+        let dose = &scene.panels[1];
+        assert_eq!(dose.x_label, "Energy (MeV)");
+        assert_eq!(dose.y_label, "Dose (MU)");
+        let bars = dose
+            .series
+            .iter()
+            .find_map(|series| match series {
+                Series::Bars { counts, .. } => Some(counts),
+                _ => None,
+            })
+            .expect("dose bars");
+        assert_eq!(bars.len(), 2);
+        assert!((bars[0] - 0.3).abs() < 1e-5, "{bars:?}");
+        assert!((bars[1] - 0.4).abs() < 1e-5, "{bars:?}");
+    }
+
+    #[test]
+    fn a_single_energy_preview_stays_planar_and_histograms_spot_dose() {
+        let scene = plan_preview_scene(&preview_csv(&[(70.0, 0.1), (70.0, 0.2)])).unwrap();
+        let cloud = &scene.panels[0];
+        assert!(!cloud.orbit);
+        assert!(cloud.equal);
+        assert!(cloud.series.iter().any(|series| matches!(
+            series,
+            Series::Points { zs, .. } if zs.is_empty()
+        )));
+        let dose = &scene.panels[1];
+        assert_eq!(dose.x_label, "Dose (MU)");
+        assert_eq!(dose.y_label, "Probability (%)");
+    }
+
+    #[test]
+    fn a_preview_requires_the_plan_columns() {
+        let err = plan_preview_scene("energy,x_position\n70,1\n").unwrap_err();
+        assert!(err.contains("missing"), "{err}");
     }
 
     #[test]

@@ -10,6 +10,23 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   save: vi.fn(),
 }));
 
+vi.mock("@/wasm/scan_kit_plot.js", () => ({
+  default: async () => undefined,
+  WebPlot: {
+    create: async () => ({
+      backend: () => "test",
+      load: () => undefined,
+      render: () => undefined,
+      resize: () => undefined,
+      pan: () => undefined,
+      zoom: () => undefined,
+      reset: () => undefined,
+      dose_key: () => false,
+      free: () => undefined,
+    }),
+  },
+}));
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string) => {
     if (command === "scan_kit_plan_catalog") {
@@ -74,6 +91,9 @@ vi.mock("@tauri-apps/api/core", () => ({
         ],
       };
     }
+    if (command === "scan_kit_plan_preview") {
+      return new Uint8Array([1, 2, 3]);
+    }
     if (command === "scan_kit_synthesize_plan") {
       return {
         summary: "1 layer · 2 spots · 0.04 MU total · est. 0.1 s delivery",
@@ -83,7 +103,7 @@ vi.mock("@tauri-apps/api/core", () => ({
           ["1", "250"],
           ["2", "250"],
         ],
-        csv: "#NO,ENERGY(MeV)\n1,250\n2,250\n",
+        csv: "#NO,ENERGY(MeV),CURRENT(A),BEAM_SIZE(mm),X_POSITION(mm),Y_POSITION(mm),CHARGE_REQ(MU),VELOCITY(mm/s)\n1,250,1e-9,3.61,0,0,0.02,10\n2,250,1e-9,3.61,0,0,0.02,10\n",
         written: null,
       };
     }
@@ -138,7 +158,13 @@ it("generates a plan from the catalog", async () => {
     expect.objectContaining({ template: "zero_field" }),
   );
   expect(document.body.textContent).toContain("2 spots");
+  expect(invoke).toHaveBeenCalledWith(
+    "scan_kit_plan_preview",
+    expect.objectContaining({ csv: expect.stringContaining("CHARGE_REQ") }),
+  );
   const handle = document.querySelector("[aria-label='Resize configuration']");
   const generate = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("Generate"));
   expect(handle?.nextElementSibling?.contains(generate ?? null)).toBe(true);
+  expect(document.querySelector("[aria-label='Resize plan preview']")).toBeTruthy();
+  expect(document.querySelector("canvas")).toBeTruthy();
 });
