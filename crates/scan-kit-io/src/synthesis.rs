@@ -226,8 +226,9 @@ pub fn plan_preview_scene(csv_text: &str) -> Result<PlotScene, String> {
     cloud.orbit = multiple;
     if multiple {
         let (lo, hi) = padded_extent(zlo, zhi);
-        cloud.zmin = hi;
-        cloud.zmax = lo;
+        let (zmin, zmax, _) = crate::analysis::z_orientation(lo, hi, Some("energy"));
+        cloud.zmin = zmin;
+        cloud.zmax = zmax;
         cloud.z_label = "Energy (MeV)".into();
     }
 
@@ -291,9 +292,14 @@ fn padded_extent(lo: f32, hi: f32) -> (f32, f32) {
     if !lo.is_finite() || !hi.is_finite() || hi < lo {
         return (0.0, 1.0);
     }
-    let mid = lo.midpoint(hi);
-    let half = (mid - lo).max(hi - mid).max(0.5) * 1.06;
-    ((mid - half).max(-f32::MAX), (mid + half).min(f32::MAX))
+    if lo == hi {
+        let pad = (lo.abs() * f32::EPSILON).max(0.5);
+        return ((lo - pad).max(-f32::MAX), (hi + pad).min(f32::MAX));
+    }
+    let span = f64::from(hi) - f64::from(lo);
+    let pad = (span * 0.03).max(1e-4);
+    let edge = |value: f64| value.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32;
+    (edge(f64::from(lo) - pad), edge(f64::from(hi) + pad))
 }
 
 fn preview_panel(xmin: f32, xmax: f32, ymin: f32, ymax: f32, series: Vec<Series>) -> Panel {
@@ -588,6 +594,14 @@ mod tests {
         let dose = &scene.panels[1];
         assert_eq!(dose.x_label, "Dose (MU)");
         assert_eq!(dose.y_label, "Probability (%)");
+    }
+
+    #[test]
+    fn preview_extents_stay_open_at_constant_and_extreme_positions() {
+        let (lo, hi) = padded_extent(1e30, 1e30);
+        assert!(lo < hi, "{lo}..{hi}");
+        let (lo, hi) = padded_extent(-f32::MAX, f32::MAX);
+        assert!(lo.is_finite() && hi.is_finite() && lo < hi, "{lo}..{hi}");
     }
 
     #[test]

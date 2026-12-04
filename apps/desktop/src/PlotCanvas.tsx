@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isPlotFatal, PLOT_FATAL_NOTICE } from "@/plot-fatal";
 import { backingSize, watchDpr } from "@/plot-header";
 import { notifyError } from "@/notify";
-import { plotterFor, releasePlotter, type Plotter } from "@/plot-host";
+import { plotDragButton, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
 
 function messageOf(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
@@ -59,7 +59,20 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
       node.width = next.width;
       node.height = next.height;
     }
-    plotter.current?.resize(next.width, next.height);
+    if (plotter.current != null) {
+      try {
+        plotter.current.resize(next.width, next.height);
+      } catch (reason) {
+        if (isPlotFatal(reason)) {
+          plotter.current = null;
+          releasePlotter(node);
+          notifyError(PLOT_FATAL_NOTICE, "plot-fatal");
+        } else {
+          notifyError(reason, "plan-preview-resize");
+        }
+        return;
+      }
+    }
     requestDraw();
   }, [requestDraw]);
 
@@ -115,7 +128,16 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
       plot.load(bytes);
       fitCanvas();
     } catch (reason) {
-      notifyError(reason, "plan-preview-load");
+      if (isPlotFatal(reason)) {
+        plotter.current = null;
+        const node = canvas.current;
+        if (node != null) {
+          releasePlotter(node);
+        }
+        notifyError(PLOT_FATAL_NOTICE, "plot-fatal");
+      } else {
+        notifyError(reason, "plan-preview-load");
+      }
     }
   }, [bytes, epoch, fitCanvas]);
 
@@ -160,7 +182,7 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
       requestDraw();
     };
     const onDown = (event: PointerEvent) => {
-      if (event.button !== 0 || dragId !== null) {
+      if (!plotDragButton(event.button) || dragId !== null) {
         return;
       }
       dragId = event.pointerId;
@@ -226,7 +248,7 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
 
   return (
     <div className="relative min-h-0 min-w-0 flex-1">
-      <canvas ref={canvas} tabIndex={0} aria-label="Plan preview plot" className="h-full w-full touch-none outline-none" />
+      <canvas ref={canvas} tabIndex={0} aria-label="Plan preview plot" className="h-full w-full touch-none" />
       {runtimeError == null ? null : (
         <div className="bg-background/90 text-muted-foreground absolute inset-0 flex items-center justify-center p-4 text-center text-sm">
           {runtimeError}

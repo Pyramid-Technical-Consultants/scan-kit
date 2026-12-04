@@ -1286,7 +1286,7 @@ pub struct PlotInput {
     pub wheel: f32,
     pub drag: bool,
     pub reset: bool,
-    /// DOM `buttons`: bit 0 left, bit 1 right. Zero means left, so older callers still orbit.
+    /// DOM `buttons`: bit 0 left, bit 1 right. Zero means left for compatibility.
     pub buttons: u8,
     pub shift: bool,
 }
@@ -3291,7 +3291,8 @@ impl Plot {
         }
         let layout = self.layout(width, height);
         let hit = hit_cell(&layout, input.x, input.y);
-        if input.drag {
+        let buttons = if input.buttons == 0 { 1 } else { input.buttons };
+        if input.drag && (buttons & 1) != 0 {
             // The panel a drag pans is captured where the drag starts —
             // re-hit-testing per motion drops deltas in the gutter and
             // hijacks the neighbor once the pointer crosses into it.
@@ -10997,6 +10998,28 @@ mod tests {
         scene.volume.origin = [0.0, 0.0, -16.0];
         scene.volume.gantry = gantry;
         scene
+    }
+
+    #[test]
+    fn a_right_drag_does_not_pan_a_planar_panel() {
+        let scene = line_scene();
+        let mut plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(600, 480);
+        let cell = layout[0].plot;
+        let home = plot.cameras[layout[0].panel];
+        plot.apply(
+            600,
+            480,
+            &PlotInput {
+                x: cell.x + cell.w * 0.5,
+                y: cell.y + cell.h * 0.5,
+                dx: 10.0,
+                drag: true,
+                buttons: 2,
+                ..PlotInput::default()
+            },
+        );
+        assert_eq!(plot.cameras[layout[0].panel], home);
     }
 
     #[test]

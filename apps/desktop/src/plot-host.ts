@@ -51,6 +51,10 @@ export function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
   return pending;
 }
 
+export function plotDragButton(button: number): boolean {
+  return button === 0 || button === 2;
+}
+
 export function releasePlotter(node: HTMLCanvasElement): void {
   const pending = plotters.get(node);
   if (pending != null) {

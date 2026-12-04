@@ -63,7 +63,7 @@ fn z_choices(mode: &str, grain: &str) -> &'static [(&'static str, &'static str)]
 
 /// Panel z endpoints and the plane for clouds without a z value. Energy is a
 /// depth axis: higher energy penetrates farther, so it draws lower.
-fn z_orientation(zlo: f32, zhi: f32, z_key: Option<&str>) -> (f32, f32, f32) {
+pub(crate) fn z_orientation(zlo: f32, zhi: f32, z_key: Option<&str>) -> (f32, f32, f32) {
     if z_key == Some("energy") {
         (zhi, zlo, zhi)
     } else {

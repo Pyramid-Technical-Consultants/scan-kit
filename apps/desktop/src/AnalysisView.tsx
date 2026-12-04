@@ -35,7 +35,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { SessionList } from "@/session-list";
 import { optionIcon } from "@/option-icons";
-import { loadedPlotModule, parseColor, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
+import { loadedPlotModule, parseColor, plotDragButton, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
 import {
   applyLevelPaint,
   backingSize,
@@ -1213,7 +1213,7 @@ export function AnalysisView({
       requestDraw();
     };
     const onDown = (event: PointerEvent) => {
-      if (event.button !== 0 || dragId !== null) {
+      if (!plotDragButton(event.button) || dragId !== null) {
         return;
       }
       dragId = event.pointerId;
