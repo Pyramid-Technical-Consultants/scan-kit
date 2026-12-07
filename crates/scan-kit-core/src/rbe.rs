@@ -108,9 +108,7 @@ pub fn rbe(model: RbeModel, dose: f64, letd: f64, alpha_beta: f64) -> f64 {
                 (2.0 * hi + 2.0 * u * lo * lo)
                     / ((1.0 + 4.0 * u * hi + 4.0 * u * u * lo * lo).sqrt() + 1.0)
             } else {
-                ((alpha_beta * alpha_beta
-                    + 4.0 * d * alpha_beta * hi
-                    + 4.0 * d * d * lo * lo)
+                ((alpha_beta * alpha_beta + 4.0 * d * alpha_beta * hi + 4.0 * d * d * lo * lo)
                     .sqrt()
                     - alpha_beta)
                     / (2.0 * d)
