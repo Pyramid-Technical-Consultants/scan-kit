@@ -259,6 +259,11 @@ fn cell_text(value: &Value) -> String {
 }
 
 fn write_field(root: &mut Elem, id: &str, value: &str) -> Result<(), String> {
+    if !legal_xml_text(value) {
+        return Err(format!(
+            "value for {id} carries a control character XML cannot represent"
+        ));
+    }
     let (path, which) = split_id(id)?;
     let elem = root
         .at_mut(&path)
@@ -276,6 +281,15 @@ fn write_field(root: &mut Elem, id: &str, value: &str) -> Result<(), String> {
         return Err(format!("bad field id {id}"));
     }
     Ok(())
+}
+
+/// XML 1.0 forbids every C0 control but tab/newline/return anywhere in the
+/// document — not even as a character reference — so a value carrying one
+/// could never be written without corrupting the file for conformant readers.
+fn legal_xml_text(value: &str) -> bool {
+    value
+        .chars()
+        .all(|ch| ch as u32 >= 0x20 || matches!(ch, '\t' | '\n' | '\r'))
 }
 
 /// XML names admit letters, digits, and `_:.-` — anything else would be
@@ -351,7 +365,13 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
             if cell.is_null() {
                 continue;
             }
-            child.set_attr(column, &cell_text(cell));
+            let text = cell_text(cell);
+            if !legal_xml_text(&text) {
+                return Err(format!(
+                    "table cell {column} carries a control character XML cannot represent"
+                ));
+            }
+            child.set_attr(column, &text);
         }
     }
     Ok(())
@@ -810,6 +830,41 @@ mod tests {
             ]}]})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_form_value_cannot_write_xml_illegal_control_characters() {
+        // XML 1.0 forbids C0 controls anywhere in the document, so scan-kit
+        // writing one would mint a file conformant readers (the dose engine)
+        // reject outright while scan-kit itself keeps opening it.
+        let xml = "<r><a x=\"1\"/></r>";
+        assert!(apply_form(
+            xml,
+            &json!({"nodes":[{"kind":"fields","fields":[
+                {"id": "0@x", "value": "0.5\u{1}"}
+            ]}]})
+        )
+        .is_err());
+        // \t \n \r are legal and now travel as references — they pass.
+        assert!(apply_form(
+            xml,
+            &json!({"nodes":[{"kind":"fields","fields":[
+                {"id": "0@x", "value": "0.5\t"}
+            ]}]})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_table_cell_cannot_write_xml_illegal_control_characters() {
+        let xml = "<t><row a=\"1\"/></t>";
+        let node = json!({
+            "id": "#", "indices": [0],
+            "columns": [{"name": "a"}],
+            "rows": [["x\u{b}"]],
+        });
+        let mut root = crate::xml_dom::parse_xml(xml).unwrap();
+        assert!(write_table(&mut root, &node).is_err());
     }
 
     #[test]

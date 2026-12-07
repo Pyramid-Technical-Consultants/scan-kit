@@ -108,6 +108,9 @@ fn escape_text(value: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            // A literal CR is normalized to LF by conformant readers (XML
+            // 2.11) — only the reference form survives the trip.
+            '\r' => out.push_str("&#13;"),
             _ => out.push(ch),
         }
     }
@@ -121,6 +124,13 @@ fn escape_attr(value: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '"' => out.push_str("&quot;"),
+            // Conformant readers normalize each literal whitespace byte in
+            // an attribute value to a space (XML 3.3.3) — the reference
+            // forms are exempt, so a tab or newline survives as itself for
+            // every reader, not just this one.
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             _ => out.push(ch),
         }
     }
@@ -462,6 +472,27 @@ mod tests {
         let again = parse_xml(&write_xml(&root)).unwrap();
         assert_eq!(again.attr("name"), Some("café"));
         assert_eq!(again.text.trim(), "µSv");
+    }
+
+    #[test]
+    fn attribute_whitespace_round_trips_as_references() {
+        let mut root = parse_xml("<root/>").unwrap();
+        root.set_attr("note", "a\tb\nc\rd");
+        let written = write_xml(&root);
+        // Literal whitespace in an attribute is normalized away by
+        // conformant readers — the output must carry references instead.
+        assert!(written.contains("a&#9;b&#10;c&#13;d"), "{written}");
+        let again = parse_xml(&written).unwrap();
+        assert_eq!(again.attr("note"), Some("a\tb\nc\rd"));
+    }
+
+    #[test]
+    fn a_literal_cr_in_text_writes_as_a_reference() {
+        let mut root = parse_xml("<root/>").unwrap();
+        root.text = "x\ry".into();
+        let written = write_xml(&root);
+        assert!(written.contains("x&#13;y"), "{written}");
+        assert_eq!(parse_xml(&written).unwrap().text.trim(), "x\ry");
     }
 
     #[test]
