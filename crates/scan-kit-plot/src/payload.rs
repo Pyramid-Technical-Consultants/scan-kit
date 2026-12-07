@@ -141,6 +141,24 @@ pub fn encode_plot_reusing(
     let reuse = stamp.reusable && held == Some(stamp.token);
     // Traces are counted here and written once into the finished picture.
     let marks = build_marks_without_polylines(&scene.panels);
+    // The decoder refuses panels past 1024, heatmaps past 1024, and per-batch
+    // runs past 4096 — a scene beyond them would encode a payload its own
+    // decoder rejects, failing the whole wasm view. Fail at encode instead;
+    // these counts are absurd for a real scene either way.
+    if scene.panels.len() > 1024 {
+        return Err("plot scene panel count out of range".into());
+    }
+    if marks.heatmap_size.len() > 1024 {
+        return Err("plot scene heatmap count out of range".into());
+    }
+    if marks.panels.iter().any(|batch| {
+        batch.heats.len() > 4096
+            || batch.line_runs.len() > 4096
+            || batch.point_runs.len() > 4096
+            || batch.clouds.len() > 4096
+    }) {
+        return Err("plot scene run count out of range".into());
+    }
     let line_count: u32 = if reuse {
         marks.lines.len() as u32
     } else {
@@ -679,11 +697,16 @@ pub(crate) fn decode_plot(
             || !fits(batch.point_start, batch.point_count, marks.points.len())
             || !fits(batch.quad_start, batch.quad_count, marks.quads.len())
             || batch.heats.iter().any(|(quad, texture)| {
-                // Heats are appended past the batch's solid quads — an index
-                // inside the solid range would draw the quad twice.
+                // Heats are appended one-per-entry immediately past the
+                // batch's solid quads, so the valid range is exact: an index
+                // inside the solids — this batch's OR a later panel's —
+                // draws the quad twice, and the GPU white-texture solid pass
+                // and the CPU own-heatmap sampler disagree on its color.
                 let solid_end = batch.quad_start as usize + batch.quad_count as usize;
+                let heat_end = solid_end + batch.heats.len();
                 (*quad as usize) < solid_end
-                    || *quad as usize >= marks.quads.len()
+                    || (*quad as usize) >= heat_end
+                    || (*quad as usize) >= marks.quads.len()
                     || *texture >= marks.heatmaps.len()
                     // The GPU draws the pair's texture; the CPU sampler
                     // reads the quad's own heatmap — they must agree.
@@ -791,6 +814,17 @@ pub(crate) fn decode_plot(
     volume.sessions = read_sessions(&mut reader, header.volume_sessions, &mut voxel_budget)?;
     volume.plans = read_sessions(&mut reader, header.volume_plans, &mut voxel_budget)?;
     volume.companions = read_sessions(&mut reader, header.volume_companions, &mut voxel_budget)?;
+    // The format is a concrete linear layout with no version/extension
+    // contract — trailing bytes mean the header counts lied about what the
+    // frame carries (a flipped volume_sessions digit strands every session
+    // cube), and a QA view must not render a silently incomplete payload as
+    // if it were whole.
+    if reader.at != bytes.len() {
+        return Err(format!(
+            "plot payload has {} trailing bytes",
+            bytes.len() - reader.at
+        ));
+    }
     Ok((
         header,
         marks,
@@ -891,6 +925,53 @@ mod tests {
     use crate::render::build_marks;
 
     // [req:SK-SFTW-043]
+    #[test]
+    fn a_payload_with_trailing_bytes_is_rejected() {
+        // The format has no extension contract — extra bytes mean the header
+        // counts lied, and a QA view must not render a silently incomplete
+        // payload. Count corruption is the same shape: a flipped sessions
+        // digit strands the cube bytes as "trailing".
+        let scene = PlotScene {
+            title: "t".into(),
+            panels: vec![Panel {
+                title: "a".into(),
+                y_label: String::new(),
+                x_label: String::new(),
+                xmin: 0.0,
+                xmax: 1.0,
+                ymin: 0.0,
+                ymax: 1.0,
+                series: vec![Series::Polyline {
+                    xs: vec![0.0, 1.0],
+                    ys: vec![0.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    thickness: 1.0,
+                }],
+                x_labels: Vec::new(),
+                equal: false,
+                orbit: false,
+                zmin: 0.0,
+                zmax: 0.0,
+                z_label: String::new(),
+            }],
+            controls: Vec::new(),
+            table: None,
+            columns: 0,
+            column_weights: Vec::new(),
+            row_weights: Vec::new(),
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        let mut bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        assert!(decode_plot(&bytes).is_ok(), "baseline must decode");
+        bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert!(
+            decode_plot(&bytes).is_err(),
+            "trailing garbage must not decode"
+        );
+    }
+
     #[test]
     fn payload_round_trips_marks_and_panel_frames() {
         let scene = PlotScene {
