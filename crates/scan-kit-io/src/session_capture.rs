@@ -2014,7 +2014,11 @@ mod tests {
         // declared-unit timestamps by 1000 regardless misreads them 1000x.
         // The beam-on fixture integrates one clock interval in any unit;
         // the delivery span covers two. Both must scale by the declared unit.
-        for (header, expect) in [("timestamp(s)", 1.0), ("timestamp(ms)", 1.0), ("timestamp(us)", 1.0)] {
+        for (header, expect) in [
+            ("timestamp(s)", 1.0),
+            ("timestamp(ms)", 1.0),
+            ("timestamp(us)", 1.0),
+        ] {
             let dir = std::env::temp_dir().join(format!(
                 "sk_clock_unit_{}_{}",
                 header.replace(['(', ')'], ""),
@@ -2069,13 +2073,19 @@ mod tests {
         // factor-of-20 overdose.
         let dir = std::env::temp_dir().join(format!("sk_mu_target_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("input_map.csv"), "energy,charge_req
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "energy,charge_req
 70,0.35
-").unwrap();
+",
+        )
+        .unwrap();
         let dev = device("IC");
-        let sheet = sheet("point_dose,total_dose
+        let sheet = sheet(
+            "point_dose,total_dose
 1.0,7.0e8
-");
+",
+        );
         let spots = vec![(&dev, sheet)];
         let status = Map::new();
         write_termination(&dir, "sess", &status, &spots, &[]).unwrap();
