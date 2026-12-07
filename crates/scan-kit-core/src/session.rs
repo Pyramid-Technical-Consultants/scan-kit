@@ -28,9 +28,13 @@ pub struct SummaryDate {
 /// archives, so `.`, `..`, and separators are not ids — they are traversals.
 /// Ids minted from zip member names or device tables are checked with this too.
 pub fn valid_session_id(id: &str) -> bool {
+    // Windows forbids control characters in filenames and Rust refuses NUL
+    // in paths everywhere — an id carrying one would catalog fine and then
+    // trap the row: every filesystem operation on it fails.
     if id.is_empty()
         || id != id.trim_end_matches(['.', ' '])
         || id.contains(['/', '\\', ':', '?', '*', '"', '<', '>', '|'])
+        || id.contains(char::is_control)
     {
         return false;
     }
@@ -551,6 +555,11 @@ Configuration name: working_no_hvttt_new_cal
             "a?b", "x*y", "a<b", "p|q", "foo ", "foo.", "nul", "NUL.txt", "con", "COM1", "lpt9",
             "aux",
         ] {
+            assert!(!valid_session_id(bad), "{bad:?} must not be a session id");
+        }
+        // Control characters pass none of the separator checks but no
+        // filesystem accepts them — they must not catalog.
+        for bad in ["a\u{7}", "a\nb", "a\u{0}b", "x\u{7f}"] {
             assert!(!valid_session_id(bad), "{bad:?} must not be a session id");
         }
         assert!(valid_session_id("annulus_run"));
