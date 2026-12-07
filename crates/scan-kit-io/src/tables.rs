@@ -1574,13 +1574,13 @@ fn spot_time_ms(spot: &Sheet, n: usize) -> Option<Vec<f64>> {
 
 /// Parenthesized unit a header carried before normalization dropped it:
 /// `timestamp(s)`. None means the header had no unit suffix.
-fn header_unit(key: &str) -> Option<&str> {
+pub(crate) fn header_unit(key: &str) -> Option<&str> {
     let inner = key.trim_end().strip_suffix(')')?;
     inner.rfind('(').map(|index| &inner[index + 1..])
 }
 
 /// Seconds per unit for the clock units sheets write.
-fn unit_seconds(unit: &str) -> Option<f64> {
+pub(crate) fn unit_seconds(unit: &str) -> Option<f64> {
     Some(match unit.to_ascii_lowercase().as_str() {
         "ns" => 1e-9,
         "us" | "µs" => 1e-6,
