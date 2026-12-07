@@ -1021,9 +1021,16 @@ fn join_timeslices(
                     }
                     _ => key,
                 };
-                if !part.rows.contains_key(&key) {
-                    part.order.push(key.clone());
+                // The remap can land on a key another row already occupies —
+                // the occurrence number was assigned against the pre-inference
+                // base, so an inferred (L,S,ts,0) can collide with an explicit
+                // (L,S,ts,0). Bump past any collision instead of overwriting a
+                // delivery; the numbering is only a uniqueness device.
+                let mut key = key;
+                while part.rows.contains_key(&key) {
+                    key.3 += 1;
                 }
+                part.order.push(key.clone());
                 part.rows.insert(key, row);
             }
         }
@@ -2221,6 +2228,31 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], "1,1,10,3.5,64.5,0,7,1,1,10,1,0");
         assert_eq!(rows[1], "1,2,20,4.0,62,0,8,1,2,20,0,0");
+    }
+
+    #[test]
+    fn an_inferred_row_never_overwrites_an_explicit_row_at_the_same_key() {
+        // One sheet mixing explicit and missing metadata at the same
+        // (layer, spot, timeslice): the explicit row keys (1,0,1,0), the
+        // missing one keys ("","",1,0) and inference rewrites it onto the
+        // explicit row's key — occurrence must bump, not overwrite.
+        let ic = sheet(
+            "spot_no,layer_id,timesliceNumber,timestamp(ms),ic1_total_dose_spot(nC)
+1,0,1,10,3.5
+,,1,20,4.1
+",
+        );
+        let parts = vec![(device("IX256_1"), ic)];
+        let text = join_timeslices(&refs(&parts), &mut Vec::new()).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert!(
+            rows.iter().any(|row| row.contains("3.5")),
+            "explicit delivery lost: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("4.1")),
+            "inferred delivery lost: {rows:?}"
+        );
     }
 
     #[test]

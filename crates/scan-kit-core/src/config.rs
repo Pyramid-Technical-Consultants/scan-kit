@@ -342,11 +342,25 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
     if rows.len() != indices.len() {
         return Err("table row count does not match the XML".into());
     }
-    let row_tag = indices
+    // The row tag comes from the table id — the read side emits `path#tag`
+    // precisely so a drifted or crafted indices array cannot redefine what a
+    // row IS. Deriving it from the first indexed element made that element
+    // its own oracle: a single wrong index (or several wrong indices of the
+    // same type) passed validation and stamped row attributes onto non-row
+    // XML.
+    let row_tag = id
+        .split_once('#')
+        .map(|(_, frag)| frag)
+        .filter(|frag| !frag.is_empty() && *frag != "text")
+        .map(str::to_owned)
+        .ok_or_else(|| format!("table id {id} does not name its row tag"))?;
+    if indices
         .first()
         .and_then(|index| parent.children.get(*index))
-        .map(|elem| elem.name.clone())
-        .ok_or_else(|| format!("missing table row in {id}"))?;
+        .is_none()
+    {
+        return Err(format!("missing table row in {id}"));
+    }
     for (index, row) in indices.iter().zip(rows) {
         let cells = row
             .as_array()
@@ -859,7 +873,7 @@ mod tests {
     fn a_table_cell_cannot_write_xml_illegal_control_characters() {
         let xml = "<t><row a=\"1\"/></t>";
         let node = json!({
-            "id": "#", "indices": [0],
+            "id": "#row", "indices": [0],
             "columns": [{"name": "a"}],
             "rows": [["x\u{b}"]],
         });
@@ -872,14 +886,35 @@ mod tests {
         // A drifted index would stamp row attributes onto a header element.
         let xml = "<t><hdr/><row a=\"1\"/><row a=\"2\"/></t>";
         let node = json!({
-            "id": "#", "indices": [0, 1],
+            "id": "#row", "indices": [0, 1],
             "columns": [{"name": "a"}],
             "rows": [["9"], ["8"]],
         });
         let mut root = crate::xml_dom::parse_xml(xml).unwrap();
         assert!(write_table(&mut root, &node).is_err());
+        // A single wrong index — or repeated wrong indices of the same wrong
+        // type — must fail too: the first-index oracle accepted both because
+        // the first element defined the expected tag itself.
+        let single = json!({
+            "id": "#row", "indices": [0],
+            "columns": [{"name": "a"}],
+            "rows": [["9"]],
+        });
+        assert!(write_table(&mut root, &single).is_err());
+        let homogeneous = json!({
+            "id": "#row", "indices": [0, 0],
+            "columns": [{"name": "a"}],
+            "rows": [["9"], ["8"]],
+        });
+        assert!(write_table(&mut root, &homogeneous).is_err());
+        let tagless = json!({
+            "id": "#", "indices": [1],
+            "columns": [{"name": "a"}],
+            "rows": [["9"]],
+        });
+        assert!(write_table(&mut root, &tagless).is_err());
         let ok = json!({
-            "id": "#", "indices": [1, 2],
+            "id": "#row", "indices": [1, 2],
             "columns": [{"name": "a"}],
             "rows": [["9"], ["8"]],
         });
