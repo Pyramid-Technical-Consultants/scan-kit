@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { isPlotFatal } from "@/plot-fatal";
+import { freePlotter } from "@/plot-host";
 import { backingSize, watchDpr, type ViewControl } from "@/plot-header";
 import { Splitter } from "@/splitter";
 
@@ -132,11 +133,7 @@ function DoseCell({
       } catch (reason) {
         if (isPlotFatal(reason)) {
           plots.current[panel] = null;
-          try {
-            plot.free();
-          } catch {
-            // A bricked instance can throw even while being freed.
-          }
+          freePlotter(plot);
         }
         errorRef.current(reason);
         return false;

@@ -887,6 +887,17 @@ async fn prepare(launch: Launch) -> Result<Live, ComputeError> {
             "voxel grid {nx}x{ny}x{nz} is too large for this GPU"
         )));
     }
+    // The shader's voxel_index multiply-add is i32, and the LET tally
+    // addressing multiplies it by 4 in u32 — both wrap silently (WGSL integer
+    // wrap is defined behavior), depositing into wrong voxels with no
+    // validation error. 2^30 keeps every addressing mode in range; today's
+    // binding caps already bind far below that, but the arithmetic ceiling
+    // is the real invariant — enforce it, don't inherit it from hardware.
+    if nvox > 1 << 30 {
+        return Err(ComputeError::Message(format!(
+            "voxel grid {nx}x{ny}x{nz} exceeds the shader index range"
+        )));
+    }
     // spots/beams bind whole — oversized ones hit create_bind_group
     // validation as a panic, same class as the nvox guard above.
     if launch.spots.len().saturating_mul(4) > buffer_cap

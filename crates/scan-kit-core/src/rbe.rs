@@ -95,10 +95,14 @@ pub fn rbe(model: RbeModel, dose: f64, letd: f64, alpha_beta: f64) -> f64 {
                 return RBE_CONSTANT;
             };
             let d = dose.max(1e-6);
-            let r = ((alpha_beta * alpha_beta + 4.0 * d * alpha_beta * hi + 4.0 * d * d * lo * lo)
-                .sqrt()
-                - alpha_beta)
-                / (2.0 * d);
+            // Solve the LQ quadratic in the scaled form: dividing through by
+            // alpha_beta keeps ab^2 out of the discriminant, which overflowed
+            // to inf for large-but-accepted (a/b)x while the true RBE stayed
+            // order unity. Same root as the textbook form, exact in exact
+            // arithmetic: (sqrt(X)-1)/(2u) rationalized to 2(hi+u·lo²)/(sqrt(X)+1).
+            let u = d / alpha_beta;
+            let r = (2.0 * hi + 2.0 * u * lo * lo)
+                / ((1.0 + 4.0 * u * hi + 4.0 * u * u * lo * lo).sqrt() + 1.0);
             if dose > 1e-6 {
                 r
             } else {
@@ -140,6 +144,29 @@ mod tests {
     }
 
     // [req:SK-SFTW-024]
+    #[test]
+    fn a_huge_alpha_beta_keeps_rbe_finite() {
+        // 1e155 squared overflows f64 — the unscaled quadratic returned an
+        // infinite RBE for an input the trust boundary accepts, turning a
+        // finite physical dose into infinite effective dose.
+        let r = rbe(RbeModel::McNamara, 2.0, 2.0, 1e155);
+        assert!(r.is_finite(), "r={r}");
+        assert!((r - 0.991).abs() < 0.01, "r={r}");
+    }
+
+    #[test]
+    fn ordinary_inputs_match_the_textbook_quadratic() {
+        // The scaled form must agree with the direct discriminant where both
+        // are representable.
+        let r = rbe(RbeModel::McNamara, 2.0, 2.0, 3.0);
+        let (hi, lo) = rbe_limits(RbeModel::McNamara, 2.0, 3.0).unwrap();
+        let d = 2.0f64;
+        let ab = 3.0f64;
+        let textbook =
+            ((ab * ab + 4.0 * d * ab * hi + 4.0 * d * d * lo * lo).sqrt() - ab) / (2.0 * d);
+        assert!((r - textbook).abs() < 1e-12, "r={r} textbook={textbook}");
+    }
+
     #[test]
     fn rbe_limits_and_trends() {
         for model in LQ {

@@ -179,6 +179,13 @@ export function ConfigTuning({
   usePageLoad(waiting || busy || previewing || opening);
   const openSeq = useRef(0);
   const previewGen = useRef(0);
+  // Superseded previews are uninterruptible spawn_blocking work — starting
+  // one per debounce piles them up. At most one runs; a newer request sets
+  // the dirty flag and re-enters through the effect when the current
+  // backend job settles.
+  const previewInFlight = useRef(false);
+  const previewDirty = useRef(false);
+  const [previewRedo, setPreviewRedo] = useState(0);
   const autoMu = useRef<number | null>(null);
   const dirtyRef = useRef(false);
   const editSeq = useRef(0);
@@ -352,6 +359,14 @@ export function ConfigTuning({
       if (cancel || previewGen.current !== mine) {
         return;
       }
+      if (previewInFlight.current) {
+        // The generation machinery cannot help here: the superseded backend
+        // job runs to completion either way. Queue the re-entry instead of
+        // piling another blocking job onto the pool.
+        previewDirty.current = true;
+        return;
+      }
+      previewInFlight.current = true;
       setError(null);
       setPreviewing(true);
       void invoke<TuneResult>(request.diff ? "scan_kit_config_diff" : "scan_kit_config_tune", {
@@ -391,7 +406,13 @@ export function ConfigTuning({
           }
         })
         .finally(() => {
-          if (previewGen.current === mine) {
+          previewInFlight.current = false;
+          if (previewDirty.current) {
+            previewDirty.current = false;
+            // Re-running the effect picks up the LATEST previewRequest, not
+            // this generation's — exactly what coalescing means.
+            setPreviewRedo((redo) => redo + 1);
+          } else if (previewGen.current === mine) {
             setPreviewing(false);
           }
         });
@@ -400,7 +421,7 @@ export function ConfigTuning({
       cancel = true;
       window.clearTimeout(timer);
     };
-  }, [previewRequest]);
+  }, [previewRequest, previewRedo]);
 
   function clearEditor() {
     setXml("");

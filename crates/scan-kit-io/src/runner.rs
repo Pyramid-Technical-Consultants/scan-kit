@@ -42,6 +42,11 @@ struct Live {
     session_directory: String,
     session_id: String,
     plan_path: Option<PathBuf>,
+    /// The exact bytes PUT to the device at upload — the only honest record
+    /// of what was planned. The user can edit the CSV in place afterwards;
+    /// re-reading it at capture time would write the wrong plan into the
+    /// session artifact's input_map.csv.
+    plan_csv: Option<Vec<u8>>,
     /// Consecutive status-refresh failures — one transient socket error
     /// must not evict a live connection.
     poll_errors: u8,
@@ -170,6 +175,7 @@ pub fn connect(db: &Path, host: &str) -> Result<Value, String> {
             session_directory: session_directory.clone(),
             session_id: session_id.clone(),
             plan_path,
+            plan_csv: None,
             poll_errors: 0,
         });
         // The close frame can block on a half-dead peer — send it after the
@@ -296,16 +302,32 @@ pub fn upload(db: &Path, csv_path: &Path) -> Result<Value, String> {
                 return Err(gone);
             }
         };
+        let host = live.host.clone();
+        drop(guard);
         // Poll until the field echoes the value just sent — a stale
         // readback would PUT to one path while the device later loads
-        // whatever file the late-landing set points at.
+        // whatever file the late-landing set points at. Re-lock per pass
+        // like the load-state poll below: holding LIVE across the reads
+        // and sleeps froze status reads, control actions, and disconnect
+        // for the whole settle window.
         let settle = Instant::now() + Duration::from_secs(4);
         loop {
-            let read = read_one(
-                &mut live.socket,
-                POINTS_UPLOAD_TARGET,
-                Duration::from_secs(2),
-            )?;
+            let read = {
+                let mut guard = lock();
+                let live = match guard.as_mut().filter(|live| live.epoch == epoch) {
+                    Some(live) => live,
+                    None => {
+                        let gone = connection_gone(guard.is_some());
+                        drop(guard);
+                        return Err(gone);
+                    }
+                };
+                read_one(
+                    &mut live.socket,
+                    POINTS_UPLOAD_TARGET,
+                    Duration::from_secs(2),
+                )?
+            };
             if read.as_str().map(str::trim) == Some(DEFAULT_CONTROL_POINTS) {
                 break;
             }
@@ -314,11 +336,7 @@ pub fn upload(db: &Path, csv_path: &Path) -> Result<Value, String> {
             }
             thread::sleep(Duration::from_millis(200));
         }
-        (
-            live.host.clone(),
-            live.epoch,
-            DEFAULT_CONTROL_POINTS.to_owned(),
-        )
+        (host, epoch, DEFAULT_CONTROL_POINTS.to_owned())
     };
     http_put(&host, &target, &bytes)?;
     // A disconnect+connect between windows swaps the Live — commanding the
@@ -390,6 +408,7 @@ pub fn upload(db: &Path, csv_path: &Path) -> Result<Value, String> {
         }
         live.status.insert(POINTS_VALID.to_owned(), valid);
         live.plan_path = Some(csv_path.to_owned());
+        live.plan_csv = Some(bytes.clone());
     }
     if let Some(parent) = csv_path.parent() {
         let _ = with_store(db, |conn| {
@@ -453,7 +472,7 @@ pub fn download_with(
     // Two concurrent downloads to the same dest can each publish a zip —
     // the loser's post-cancel remove would delete the winner's artifact.
     let _download = acquire(&DOWNLOAD_BUSY, DOWNLOAD_BUSY_ERR)?;
-    let (host, status, plan_path) = {
+    let (host, status, plan_path, plan_csv) = {
         let guard = lock();
         let live = guard
             .as_ref()
@@ -462,6 +481,7 @@ pub fn download_with(
             live.host.clone(),
             live.status.clone(),
             live.plan_path.clone(),
+            live.plan_csv.clone(),
         )
     };
     let zip_path = session_zip_dest(dest).ok_or("Choose a local .zip path for the session.")?;
@@ -480,8 +500,14 @@ pub fn download_with(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&session_dir).map_err(|err| err.to_string())?;
     let result = (|| {
-        let report =
-            session_capture::capture(&host, &status, plan_path.as_deref(), &session_dir, keep)?;
+        let report = session_capture::capture(
+            &host,
+            &status,
+            plan_path.as_deref(),
+            plan_csv.as_deref(),
+            &session_dir,
+            keep,
+        )?;
         if !keep(report.files as u64, report.files as u64) {
             return Err("cancelled".into());
         }
@@ -2071,6 +2097,7 @@ mod tests {
             session_directory: String::new(),
             session_id: String::new(),
             plan_path: None,
+            plan_csv: None,
             poll_errors: 0,
         });
         // Two consecutive socket failures evict; a parallel test's
@@ -2125,6 +2152,7 @@ mod tests {
             session_directory: String::new(),
             session_id: String::new(),
             plan_path: None,
+            plan_csv: None,
             poll_errors: 0,
         });
         let db = std::env::temp_dir().join(format!("sk-cat-{}.sqlite", std::process::id()));

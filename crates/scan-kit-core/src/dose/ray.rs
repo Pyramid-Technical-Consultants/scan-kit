@@ -699,6 +699,11 @@ fn march(
     if dist < 1e-3 {
         return (0.0, [0.0; 4]);
     }
+    // A chord longer than MAX_STEPS voxels still crosses the whole volume —
+    // coarsen the step rather than truncating the march short of the back
+    // face. Positions, integration, fog and brick hops are all per-step, so
+    // one coarsened length keeps them physically consistent.
+    let step = step.max(dist / MAX_STEPS as f32);
     let nstep = ((dist / step).ceil() as usize).clamp(1, MAX_STEPS);
     let entry = add(eye, scale(dir, t0));
     let step_v = scale(dir, step);
@@ -1407,6 +1412,21 @@ mod tests {
             0.5,
         );
         assert!(shown > 8.0 && shown < 8.0 * 1.75, "{shown}");
+    }
+
+    #[test]
+    fn a_chord_longer_than_the_step_cap_still_crosses_the_volume() {
+        // 1200 mm of z at 1 mm minimum spacing needs ~1200+ samples — beyond
+        // the 1024 cap. The march must coarsen its step and integrate the
+        // full chord rather than stopping 176+ mm short of the back face.
+        let volume = Volume {
+            origin: [0.0, 0.0, 0.0],
+            shape: [8, 8, 600],
+            spacing: [1.0, 1.0, 2.0],
+            values: vec![1.0; 8 * 8 * 600],
+        };
+        let shown = ray_value(&volume, 0.0, 90.0_f32.to_radians(), 0, 0, 0.5, 0.5);
+        assert!(shown > 1100.0, "truncated chord integrated {shown}");
     }
 
     #[test]

@@ -551,7 +551,10 @@ pub fn splat_gaussians(
         let cx = ((x - origin[0]) / spacing[0]).round() as i32;
         let cy = ((y - origin[1]) / spacing[1]).round() as i32;
         let cz = ((z - origin[2]) / spacing[2]).round() as i32;
-        let inv = 1.0 / (2.0 * sigma * sigma);
+        // f64 inverse: sigma is only required finite-positive, and at
+        // subnormal-millimetre widths 2σ² underflows f32 — the infinite
+        // reciprocal turned the exact center's 0×inf into a NaN grid voxel.
+        let inv = 1.0f64 / (2.0 * f64::from(sigma) * f64::from(sigma));
         for dz in -rz..=rz {
             for dy in -ry..=ry {
                 for dx in -rx..=rx {
@@ -571,7 +574,7 @@ pub fn splat_gaussians(
                     let py = origin[1] + iy as f32 * spacing[1];
                     let pz = origin[2] + iz as f32 * spacing[2];
                     let r2 = (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2);
-                    let value = weight * (-r2 * inv).exp();
+                    let value = weight * (-(f64::from(r2)) * inv).exp() as f32;
                     let index = ix as usize + nx * (iy as usize + ny * iz as usize);
                     grid[index] += value;
                 }
@@ -1503,6 +1506,23 @@ mod tests {
         // A grid shorter than shape promises reads as misses, like
         // accumulate_z's length check.
         assert_eq!(mip_xy(&[1.0, 2.0, 3.0], [2, 2, 2]), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn a_subnormal_sigma_splats_a_finite_center() {
+        // sigma=1e-21 underflows 2σ² in f32 — the infinite reciprocal turned
+        // the exact center into NaN (0×inf). The kernel is delta-like there:
+        // center takes the weight, neighbors nothing.
+        let grid = splat_gaussians(
+            &[[0.0, 0.0, 0.0, 2.0, 1e-21]],
+            [0.0; 3],
+            [1.0; 3],
+            [3, 3, 1],
+        );
+        let center = grid[0];
+        assert!(center.is_finite(), "center={center}");
+        assert_eq!(center, 2.0, "center={center}");
+        assert!(grid.iter().all(|v| v.is_finite()), "{grid:?}");
     }
 
     #[test]

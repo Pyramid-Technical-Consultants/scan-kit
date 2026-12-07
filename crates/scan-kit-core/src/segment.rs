@@ -543,16 +543,19 @@ fn modified_z(values: &[f32]) -> Vec<f32> {
     let med = median(&finite);
     let devs: Vec<f32> = finite.iter().map(|value| (value - med).abs()).collect();
     let mad = median(&devs);
-    let mean = (finite.iter().map(|v| f64::from(*v)).sum::<f64>() / finite.len() as f64) as f32;
     let mean_ad = (devs.iter().map(|v| f64::from(*v)).sum::<f64>() / devs.len() as f64) as f32;
     for (slot, value) in out.iter_mut().zip(values) {
         if !value.is_finite() {
             continue;
         }
+        // The MAD=0 fallback must stay median-centered: `mean_ad` measures
+        // deviation about the median, and centering at the mean would let the
+        // outliers themselves pull the middle toward them — the exact failure
+        // a robust z-score exists to avoid.
         *slot = if mad > 0.0 {
             0.6745 * (value - med) / mad
         } else if mean_ad > 0.0 {
-            (value - mean) / (1.253314 * mean_ad)
+            (value - med) / (1.253314 * mean_ad)
         } else {
             0.0
         };
@@ -573,6 +576,18 @@ mod tests {
         column.push(5e-12);
         let z = modified_z(&column);
         assert!(z[10] > 3.5, "z={:?}", z[10]);
+    }
+
+    #[test]
+    fn a_zero_mad_fallback_scores_the_outlier_not_the_median() {
+        // Eight identical rows collapse the MAD to zero. The fallback must
+        // still flag the outliers — and the exact-median rows must score 0,
+        // which only happens when center and deviation agree.
+        let mut column = vec![0.0f32; 8];
+        column.extend([100.0, 100.0]);
+        let z = modified_z(&column);
+        assert!(z[8] > 3.5 && z[9] > 3.5, "z={z:?}");
+        assert!(z[..8].iter().all(|score| *score == 0.0), "z={z:?}");
     }
 
     #[test]

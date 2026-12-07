@@ -55,11 +55,30 @@ export function plotDragButton(button: number): boolean {
   return button === 0 || button === 2;
 }
 
+// free() consumes the Rust object — the generated glue nulls the pointer,
+// so a second free passes 0 into the wasm shim. Retire-on-fatal frees the
+// plot while its canvas promise is still cached here, and teardown would
+// free it again. Every free goes through this set so ownership is
+// single-ended no matter which path gets there first.
+const freedPlots = new WeakSet<Plotter>();
+
+export function freePlotter(plot: Plotter): void {
+  if (freedPlots.has(plot)) {
+    return;
+  }
+  freedPlots.add(plot);
+  try {
+    plot.free();
+  } catch {
+    // A bricked instance can throw even while being freed.
+  }
+}
+
 export function releasePlotter(node: HTMLCanvasElement): void {
   const pending = plotters.get(node);
   if (pending != null) {
     plotters.delete(node);
-    pending.then((plot) => plot.free()).catch(() => {});
+    pending.then((plot) => freePlotter(plot)).catch(() => {});
   }
 }
 

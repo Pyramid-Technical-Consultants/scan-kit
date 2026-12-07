@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { GripHorizontal, GripVertical } from "lucide-react";
 import { cn } from "cn";
 
@@ -19,6 +19,11 @@ export function Splitter({
   onMove: (delta: number) => void;
 }) {
   const origin = useRef(0);
+  // A mid-drag unmount leaves the armed listeners on the detached node —
+  // they close over the parent's onMove and keep firing into the dead view
+  // for the rest of the gesture.
+  const endDrag = useRef<(() => void) | null>(null);
+  useEffect(() => () => endDrag.current?.(), []);
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     // Only a primary left-button press starts a drag — a right-click would
     // resize (and capture), and a second pointer would clobber origin.
@@ -40,7 +45,10 @@ export function Splitter({
       handle.removeEventListener("pointerup", onUp);
       handle.removeEventListener("pointercancel", onUp);
       handle.removeEventListener("lostpointercapture", onUp);
+      endDrag.current = null;
     };
+    endDrag.current?.();
+    endDrag.current = onUp;
     handle.addEventListener("pointermove", onPointerMove);
     handle.addEventListener("pointerup", onUp);
     handle.addEventListener("pointercancel", onUp);
