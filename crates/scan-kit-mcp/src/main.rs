@@ -375,6 +375,12 @@ impl ServerHandler for ScanKit {
                                     .is_none_or(|props| !props.contains_key(*key))
                         })
                     }) {
+                        // `extra` is client-controlled and this protocol error
+                        // bypasses the tool-result 4096-char cap — an unbounded
+                        // reflection can cross the transport frame cap and turn
+                        // a deliverable error into a silently dropped one,
+                        // hanging the caller. Same truncation as `name` above.
+                        let extra: String = extra.chars().take(256).collect();
                         return Err(McpError::invalid_params(
                             format!("{name} does not take {extra}"),
                             None,

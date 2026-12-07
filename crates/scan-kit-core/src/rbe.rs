@@ -162,7 +162,8 @@ mod tests {
         let (hi, lo) = rbe_limits(RbeModel::McNamara, 2.0, 3.0).unwrap();
         let d = 2.0f64;
         let ab = 3.0f64;
-        let textbook = ((ab * ab + 4.0 * d * ab * hi + 4.0 * d * d * lo * lo).sqrt() - ab) / (2.0 * d);
+        let textbook =
+            ((ab * ab + 4.0 * d * ab * hi + 4.0 * d * d * lo * lo).sqrt() - ab) / (2.0 * d);
         assert!((r - textbook).abs() < 1e-12, "r={r} textbook={textbook}");
     }
 
