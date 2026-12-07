@@ -1657,6 +1657,15 @@ fn read_zip(path: &Path, want: &dyn Fn(&str) -> bool, strict: bool) -> Result<Me
 }
 
 fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool, strict: bool) -> Result<Members, String> {
+    read_tar_capped(path, want, strict, MAX_MEMBER_BYTES)
+}
+
+fn read_tar_capped(
+    path: &Path,
+    want: &dyn Fn(&str) -> bool,
+    strict: bool,
+    cap: u64,
+) -> Result<Members, String> {
     let file = BufReader::new(File::open(path).map_err(|err| err.to_string())?);
     let name = file_name(path).unwrap_or_default().to_ascii_lowercase();
     let decoder: Box<dyn Read> = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
@@ -1708,14 +1717,25 @@ fn read_tar(path: &Path, want: &dyn Fn(&str) -> bool, strict: bool) -> Result<Me
                 .map(|t| normalize_member(&t.to_string_lossy()))
                 .unwrap_or_default();
             if let Some((_, bytes)) = out.iter().find(|(n, _)| *n == target) {
+                // The clone is real memory — a thousand hardlinks to one large
+                // member are a thousand copies, so they count against the same
+                // aggregate budget as regular members.
+                let len = bytes.len() as u64;
+                if len > cap.saturating_sub(total) {
+                    if strict {
+                        return Err(format!("{name} expands the archive past {cap} bytes"));
+                    }
+                    break;
+                }
                 let bytes = bytes.clone();
+                total = total.saturating_add(len);
                 out.push((name, bytes));
             }
             continue;
         }
         // A mid-entry read failure can leave the tar stream desynced —
         // keep what was read and stop rather than drop the whole archive.
-        let bytes = match read_capped(&mut entry, &name, MAX_MEMBER_BYTES.saturating_sub(total)) {
+        let bytes = match read_capped(&mut entry, &name, cap.saturating_sub(total)) {
             Ok(bytes) => bytes,
             Err(err) if strict => return Err(err),
             Err(_) => break,
@@ -2090,6 +2110,53 @@ mod tests {
         };
         let hydrated = with_local_session_files(&entry, |read| read("spot_data.csv"));
         assert!(hydrated.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_hardlinks_count_against_the_archive_budget() {
+        // Ten hardlinks to one 100-byte member are ten real 100-byte copies —
+        // a small injected cap of 300 bytes must stop the fourth clone.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-tarlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bytes);
+            let data = vec![b'x'; 100];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "sess/input_map.csv", data.as_slice())
+                .unwrap();
+            for index in 0..10 {
+                let mut link = tar::Header::new_gnu();
+                link.set_entry_type(tar::EntryType::Link);
+                link.set_size(0);
+                link.set_cksum();
+                builder
+                    .append_link(
+                        &mut link,
+                        format!("sess/link{index}.csv"),
+                        "sess/input_map.csv",
+                    )
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let tar = root.join("sess.tar");
+        fs::write(&tar, bytes).unwrap();
+        let error = read_tar_capped(&tar, &|_| true, true, 300).unwrap_err();
+        assert!(error.contains("past 300 bytes"), "{error}");
         let _ = fs::remove_dir_all(&root);
     }
 
