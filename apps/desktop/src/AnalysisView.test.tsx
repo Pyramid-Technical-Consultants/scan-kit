@@ -1869,7 +1869,7 @@ it("bars a second export across a remount while one is in flight", async () => {
     });
     expect(writeStarts()).toHaveLength(1);
     await act(async () => {
-      root.unmount();
+      root?.unmount();
     });
     await act(() => {
       root = createRoot(host);

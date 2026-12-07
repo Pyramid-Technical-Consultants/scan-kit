@@ -35,7 +35,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { SessionList } from "@/session-list";
 import { optionIcon } from "@/option-icons";
-import { loadedPlotModule, parseColor, plotDragButton, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
+import { freePlotter, loadedPlotModule, parseColor, plotDragButton, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
 import {
   applyLevelPaint,
   backingSize,
@@ -250,11 +250,7 @@ function retirePlot(
     return;
   }
   logError(reason);
-  try {
-    plot.free();
-  } catch {
-    // A bricked instance can throw even while being freed.
-  }
+  freePlotter(plot);
   notifyError(PLOT_FATAL_NOTICE, "plot-fatal");
 }
 
