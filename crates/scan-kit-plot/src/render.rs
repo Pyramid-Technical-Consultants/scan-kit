@@ -1174,7 +1174,12 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
     if (clip.z < 0.5 || dist < 0.001) {
         return over_guides(vec4<f32>(0.0), cam, origin, extent, wide.y);
     }
-    let nstep = i32(clamp(ceil(dist / voxel), 1.0, 1024.0));
+    // A chord longer than 1024 voxels still crosses the whole volume —
+    // coarsen the step rather than truncating the march short of the back
+    // face, matching the CPU march. Positions, fog, integration and brick
+    // hops are all per-step, so the one coarsened length stays consistent.
+    let mstep = max(voxel, dist / 1024.0);
+    let nstep = i32(clamp(ceil(dist / mstep), 1.0, 1024.0));
     let entry = eye + dir * t0;
     let mode = u32(u.dose3.x + 0.5);
     let typical = max(u.dose5.z, 0.000001);
@@ -1192,7 +1197,7 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
     loop {
         if (i >= nstep || guard >= 1024) { break; }
         guard = guard + 1;
-        let p = entry + dir * voxel * (f32(i) + 0.5);
+        let p = entry + dir * mstep * (f32(i) + 0.5);
         var q = p;
         var step_dir = dir;
         if (abs(gantry) > 0.001) {
@@ -1205,16 +1210,16 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
         // march refuses the peak shortcut for it, so must the GPU.
         if (occupancy <= 0.0
             || (mode == 1u && u32(u.dose3.y + 0.5) != 2u && occupancy <= peak)) {
-            i = i + steps_to_leave(cell, step_dir, spacing, voxel);
+            i = i + steps_to_leave(cell, step_dir, spacing, mstep);
         } else {
             let dose = vol_sample(q);
-            let t_here = t0 + voxel * (f32(i) + 0.5);
+            let t_here = t0 + mstep * (f32(i) + 0.5);
             if (mode == 1u) {
                 if (dose >= peak) { peak_t = t_here; }
                 peak = max(peak, dose);
             } else if (mode == 2u) {
                 let before = trans;
-                let fog = fog_sample(dose, voxel, typical);
+                let fog = fog_sample(dose, mstep, typical);
                 col = col + trans * fog.rgb * fog.a;
                 trans = trans * (1.0 - fog.a);
                 if (!fog_marked && before >= 0.5 && trans < 0.5) {
@@ -1223,7 +1228,7 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
                 }
                 if (trans < 0.02) { break; }
             } else {
-                integ = integ + dose * voxel;
+                integ = integ + dose * mstep;
                 if (abs(dose) >= 0.1 * typical) {
                     wsum = wsum + abs(dose);
                     wpos = wpos + abs(dose) * t_here;
