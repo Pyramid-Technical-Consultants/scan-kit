@@ -35,6 +35,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { SessionList } from "@/session-list";
 import { optionIcon } from "@/option-icons";
+import { loadedPlotModule, parseColor, plotDragButton, plotterFor, releasePlotter, type Plotter } from "@/plot-host";
 import {
   applyLevelPaint,
   backingSize,
@@ -60,8 +61,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-
-type Plotter = import("@/wasm/scan_kit_plot.js").WebPlot;
 
 function paintPlot(plot: Plotter, spec: string): string {
   const raw = plot.paint(spec);
@@ -215,76 +214,6 @@ function NumberField({
       ))}
     </Field>
   );
-}
-
-// A canvas keeps the first context it is given, and StrictMode mounts twice,
-// so each canvas gets one WebPlot for its lifetime.
-const plotters = new WeakMap<HTMLCanvasElement, Promise<Plotter>>();
-
-// The generated glue has one set of exports. Calling its init once per canvas,
-// in parallel, builds six modules and the last one replaces the others, so
-// every plot draws into a heap that is already gone.
-let plotModule: Promise<typeof import("@/wasm/scan_kit_plot.js")> | null = null;
-let plotWasm: typeof import("@/wasm/scan_kit_plot.js") | null = null;
-
-function loadPlotModule(): Promise<typeof import("@/wasm/scan_kit_plot.js")> {
-  if (plotModule == null) {
-    plotModule = import("@/wasm/scan_kit_plot.js")
-      .then(async (wasm) => {
-        await wasm.default();
-        plotWasm = wasm;
-        return wasm;
-      })
-      .catch((error: unknown) => {
-        plotModule = null;
-        throw error;
-      });
-  }
-  return plotModule;
-}
-
-function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
-  let pending = plotters.get(node);
-  if (pending == null) {
-    pending = loadPlotModule().then(async (wasm) => {
-      const plot = await wasm.WebPlot.create(node);
-      console.info(`scan-kit plot backend: ${plot.backend()}`);
-      return plot;
-    });
-    plotters.set(node, pending);
-    // A rejected create (lost GL context, init failure) must not stay cached —
-    // every later caller would get the same rejection and never recover.
-    pending.catch(() => {
-      if (plotters.get(node) === pending) {
-        plotters.delete(node);
-      }
-    });
-  }
-  return pending;
-}
-
-function releasePlotter(node: HTMLCanvasElement): void {
-  const pending = plotters.get(node);
-  if (pending != null) {
-    plotters.delete(node);
-    pending.then((plot) => plot.free()).catch(() => {});
-  }
-}
-
-function parseColor(value: string): [number, number, number, number] {
-  const canvas = document.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (context == null) {
-    return [0.145, 0.145, 0.145, 1];
-  }
-  // Stock shadcn tokens are oklch(). getComputedStyle keeps that form, and a
-  // regex for rgb() was sending the fallback gray for every channel.
-  context.fillStyle = value;
-  context.fillRect(0, 0, 1, 1);
-  const pixel = context.getImageData(0, 0, 1, 1).data;
-  return [pixel[0] / 255, pixel[1] / 255, pixel[2] / 255, pixel[3] / 255];
 }
 
 function palette(order: readonly string[], shown: readonly string[]): number[][] {
@@ -749,14 +678,15 @@ export function AnalysisView({
       return { painted: "", stop: true };
     }
     try {
-      if (index == null || plotWasm == null) {
+      const wasm = loadedPlotModule();
+      if (index == null || wasm == null) {
         plot.load(bytes);
       } else {
         // The dose cells read one decode, so the cubes sit in wasm once.
         if (decoded.current?.bytes !== bytes) {
           decoded.current?.payload.free();
           decoded.current = null;
-          decoded.current = { bytes, payload: new plotWasm.PlotPayload(bytes) };
+          decoded.current = { bytes, payload: new wasm.PlotPayload(bytes) };
         }
         plot.load_shared(decoded.current.payload);
       }
@@ -1283,7 +1213,7 @@ export function AnalysisView({
       requestDraw();
     };
     const onDown = (event: PointerEvent) => {
-      if (event.button !== 0 || dragId !== null) {
+      if (!plotDragButton(event.button) || dragId !== null) {
         return;
       }
       dragId = event.pointerId;

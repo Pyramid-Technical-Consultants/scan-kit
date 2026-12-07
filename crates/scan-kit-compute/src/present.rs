@@ -252,6 +252,18 @@ pub fn open_plot(
     )
 }
 
+/// Pack the static Plan Synthesis preview for the desktop wasm plot.
+pub fn plan_preview(
+    csv: &str,
+    background: [f32; 4],
+    foreground: [f32; 4],
+    palette: &[[f32; 4]],
+) -> Result<Vec<u8>, String> {
+    let mut scene = scan_kit_io::plan_preview_scene(csv)?;
+    apply_palette(&mut scene, palette);
+    scan_kit_plot::encode_plot(&scene, background, foreground)
+}
+
 pub(crate) fn apply_palette(scene: &mut scan_kit_core::PlotScene, palette: &[[f32; 4]]) {
     if palette.is_empty() {
         for panel in &mut scene.panels {
@@ -785,6 +797,19 @@ mod tests {
             "no red series pixel — the frame painted nothing"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_plan_preview_packs_a_finite_scene() {
+        let csv = "#NO,ENERGY(MeV),CURRENT(A),BEAM_SIZE(mm),X_POSITION(mm),Y_POSITION(mm),CHARGE_REQ(MU),VELOCITY(mm/s)\n1,70,1e-9,3.61,0,0,0.1,10\n2,150,1e-9,3.61,1,1,0.2,10\n";
+        let bytes = plan_preview(
+            csv,
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            &[[0.2, 0.5, 0.9, 1.0]],
+        )
+        .unwrap();
+        assert!(bytes.len() > 4);
     }
 
     #[test]

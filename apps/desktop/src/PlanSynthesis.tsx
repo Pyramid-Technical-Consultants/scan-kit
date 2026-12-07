@@ -33,7 +33,7 @@ import {
   type GridColumn,
   type Item,
 } from "@glideapps/glide-data-grid";
-import { gridTheme, useResizableColumns } from "@/grid-theme";
+import { gridTheme, tokenColor, useResizableColumns } from "@/grid-theme";
 import "@glideapps/glide-data-grid/dist/index.css";
 
 import { Button } from "@/components/ui/button";
@@ -60,6 +60,11 @@ import { ButtonSegmentGroup } from "@/components/button-segment-group";
 import { notifyError, notifySaved } from "@/notify";
 import { usePageLoad } from "@/page-load";
 import { SidePane } from "@/SidePane";
+import { Splitter } from "@/splitter";
+import { PlotCanvas } from "@/PlotCanvas";
+import { parseColor } from "@/plot-host";
+import { sessionColor } from "@/session-colors";
+import { bytesOf } from "@/task-client";
 
 type Choice = { value: string; label: string };
 type QuickSet = { label: string; values: Record<string, number> };
@@ -99,6 +104,14 @@ const FIELD_SETS: Array<[string, string]> = [
 ];
 
 const LABEL_CLASS = "w-28 shrink-0 flex-none! leading-snug";
+const PREVIEW_MIN = 280;
+const PREVIEW_DEFAULT = 420;
+const TABLE_MIN = 320;
+
+function clampPreview(parentWidth: number, next: number): number {
+  const max = Math.max(PREVIEW_MIN, parentWidth - TABLE_MIN);
+  return Math.round(Math.min(max, Math.max(PREVIEW_MIN, next)));
+}
 
 const CHOICE_ICONS: Record<string, LucideIcon> = {
   X: MoveHorizontal,
@@ -209,6 +222,11 @@ export function PlanSynthesis() {
   const [saveDir, setSaveDir] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
   const host = useRef<HTMLDivElement>(null);
+  const shell = useRef<HTMLDivElement>(null);
+  const previewDrag = useRef(PREVIEW_DEFAULT);
+  const [previewWidth, setPreviewWidth] = useState(PREVIEW_DEFAULT);
+  const [preview, setPreview] = useState<Uint8Array | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const generateSeq = useRef(0);
   const template = catalog?.templates.find((item) => item.id === templateId) ?? catalog?.templates[0];
 
@@ -252,6 +270,32 @@ export function PlanSynthesis() {
     return () => observer.disconnect();
   }, [plan]);
 
+  useEffect(() => {
+    if (plan == null) {
+      return;
+    }
+    let live = true;
+    void invoke<ArrayBuffer | Uint8Array>("scan_kit_plan_preview", {
+      csv: plan.csv,
+      background: parseColor(tokenColor("--background")),
+      foreground: parseColor(tokenColor("--foreground")),
+      palette: [parseColor(sessionColor(0))],
+    })
+      .then((raw) => {
+        if (live) {
+          setPreview(bytesOf(raw));
+        }
+      })
+      .catch((reason: unknown) => {
+        if (live) {
+          setPreviewError(reason instanceof Error ? reason.message : String(reason));
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [plan]);
+
   const baseColumns = useMemo<GridColumn[]>(
     () => (plan?.columns ?? []).map((title, index) => ({ title, id: `${title}#${index}`, width: 130 })),
     [plan],
@@ -264,6 +308,8 @@ export function PlanSynthesis() {
     // The generated CSV is stale the moment a param moves — saving must not
     // write the old artifact beside the newer visible values.
     setPlan(null);
+    setPreview(null);
+    setPreviewError(null);
     setValues((current) => ({ ...current, [key]: value }));
   }
 
@@ -276,6 +322,8 @@ export function PlanSynthesis() {
     setTemplateId(found.id);
     setValues(defaultsOf(found));
     setPlan(null);
+    setPreview(null);
+    setPreviewError(null);
     setError(null);
   }
 
@@ -295,11 +343,15 @@ export function PlanSynthesis() {
         params: values,
       });
       if (seq === generateSeq.current) {
+        setPreview(null);
+        setPreviewError(null);
         setPlan(result);
       }
     } catch (caught) {
       if (seq === generateSeq.current) {
         setPlan(null);
+        setPreview(null);
+        setPreviewError(null);
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     } finally {
@@ -403,6 +455,8 @@ export function PlanSynthesis() {
     // Same invariant as setValue — the generated CSV is stale the moment a
     // param moves, quick-set or not.
     setPlan(null);
+    setPreview(null);
+    setPreviewError(null);
     setValues((current) => ({ ...current, ...next }));
   };
   return (
@@ -502,20 +556,44 @@ export function PlanSynthesis() {
           ) : (
             <>
               <p className="border-b px-3 py-2 text-sm tabular-nums">{plan.summary}</p>
-              <div ref={host} className="min-h-0 flex-1">
-                {theme != null && size.width > 0 && size.height > 0 ? (
-                  <DataEditor
-                    width={size.width}
-                    height={size.height}
-                    columns={columns}
-                    rows={plan.rows.length}
-                    rowHeight={28}
-                    headerHeight={32}
-                    getCellContent={getCellContent}
-                    theme={theme}
-                    onColumnResize={onColumnResize}
-                  />
-                ) : null}
+              <div ref={shell} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <div ref={host} className="min-h-0 min-w-0 flex-1">
+                  {theme != null && size.width > 0 && size.height > 0 ? (
+                    <DataEditor
+                      width={size.width}
+                      height={size.height}
+                      columns={columns}
+                      rows={plan.rows.length}
+                      rowHeight={28}
+                      headerHeight={32}
+                      getCellContent={getCellContent}
+                      theme={theme}
+                      onColumnResize={onColumnResize}
+                    />
+                  ) : null}
+                </div>
+                <Splitter
+                  orientation="vertical"
+                  label="Resize plan preview"
+                  now={previewWidth}
+                  min={PREVIEW_MIN}
+                  onStart={() => {
+                    previewDrag.current = previewWidth;
+                  }}
+                  onMove={(delta) => {
+                    const parent = shell.current?.getBoundingClientRect().width ?? window.innerWidth;
+                    setPreviewWidth(clampPreview(parent, previewDrag.current - delta));
+                  }}
+                />
+                <aside style={{ width: previewWidth }} className="flex min-h-0 shrink-0 flex-col border-l">
+                  {preview != null ? (
+                    <PlotCanvas bytes={preview} />
+                  ) : (
+                    <div className="text-muted-foreground flex flex-1 items-center justify-center px-4 text-center text-sm">
+                      {previewError ?? "Preparing plan preview…"}
+                    </div>
+                  )}
+                </aside>
               </div>
             </>
           )}
