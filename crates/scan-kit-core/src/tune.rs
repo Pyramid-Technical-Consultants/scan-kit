@@ -488,7 +488,15 @@ fn tune_offset(
         }
         let before = format_k0(old);
         let after = format_k0(new_offset);
-        let differs = after != before;
+        // Subtracting a finite correction from a finite offset can still
+        // overflow at the f64 extremes; never write the "NaN" text that
+        // format_k0 produces for it.
+        if !new_offset.is_finite() {
+            warnings.push(format!(
+                "{device}: corrected offset is not finite, left unchanged."
+            ));
+        }
+        let differs = after != before && new_offset.is_finite();
         processed += 1;
         if differs {
             chamber.children[offset_index].text = after.clone();
@@ -639,6 +647,12 @@ fn tune_distance(
             warnings.push(format!(
                 "{device}: unreadable source_to_device_distance_mm, left unchanged."
             ));
+        } else if !(new_sdd.is_finite() && new_sdd > 0.0) {
+            // A finite old length times an accepted fit gain can still overflow;
+            // format_distance would write the literal text "NaN".
+            warnings.push(format!(
+                "{device}: scaled source_to_device_distance_mm is not a finite positive length, left unchanged."
+            ));
         } else if sdd_after != sdd_before {
             chamber.children[sdd_index].text = sdd_after.clone();
             wrote = true;
@@ -646,6 +660,10 @@ fn tune_distance(
         if !old_offset.is_finite() {
             warnings.push(format!(
                 "{device}: unreadable zero_offset_at_iso_mm, left unchanged."
+            ));
+        } else if !new_offset.is_finite() {
+            warnings.push(format!(
+                "{device}: scaled zero_offset_at_iso_mm is not finite, left unchanged."
             ));
         } else if off_after != off_before {
             chamber.children[offset_index].text = off_after.clone();
@@ -882,9 +900,19 @@ fn tune_kmu(
         } else {
             (old * scale, scale)
         };
+        // The scale gate alone is not enough: a finite scale can still
+        // overflow or underflow the product, and format_k0 then writes the
+        // literal text "NaN" or a zero the reader itself rejects.
+        let scalable = new_kmu.is_finite() && new_kmu > 0.0;
+        if write[family] && !scalable {
+            warnings.push(format!(
+                "{}: scaled K_MU is not a finite positive gain, left unchanged.",
+                ["IC1", "IC2", "IC3"][family]
+            ));
+        }
         let before = format_k0(old);
         let after = format_k0(new_kmu);
-        let written = write[family] && after != before;
+        let written = write[family] && scalable && after != before;
         if written {
             let delta = (applied - 1.0).abs() * 100.0;
             if delta > max_delta {
@@ -1609,6 +1637,67 @@ mod tests {
     fn an_extreme_pair_still_has_a_finite_median() {
         // low * 0.5 + high * 0.5 survives where (low + high) / 2.0 overflows.
         assert_eq!(median(&[1e308, 1e308]), 1e308);
+    }
+
+    fn empty_spots() -> TuneSpots {
+        TuneSpots {
+            energy: vec![],
+            weight: vec![],
+            plan_x: vec![],
+            plan_y: vec![],
+            measured: [vec![], vec![], vec![], vec![]],
+            error: [vec![], vec![], vec![], vec![]],
+            sigma: [vec![], vec![], vec![], vec![]],
+            mu: [vec![], vec![], vec![]],
+            charge: vec![],
+        }
+    }
+
+    #[test]
+    fn an_overflowing_kmu_product_is_not_written() {
+        // scale = 8 / 8e-308 ~= 1e308 is finite and passes the ratio gate, but
+        // 2 * 1e308 overflows — the write must be skipped, not serialized as
+        // the literal text K_MU="NaN".
+        let xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_X"/>
+              <gain_conversion in_units="MU" K_MU="2"/>
+            </ion_chamber></devices>
+        "#;
+        let mut spots = empty_spots();
+        spots.mu[0] = vec![1.0; 8];
+        let result = run_tune(
+            "kmu_tuning",
+            xml,
+            &spots,
+            &json!({"primary_ic": "ic1", "primary_mode": "known_mu", "known_mu": 8e-308}),
+            "one session",
+        )
+        .unwrap();
+        let xml = result["xml"].as_str().unwrap();
+        assert!(!xml.contains("NaN"), "{xml}");
+        assert!(xml.contains("K_MU=\"2\""), "{xml}");
+    }
+
+    #[test]
+    fn an_overflowing_distance_scale_is_not_written() {
+        // A perfect 1.25x fit is accepted by the gain guard; multiplied into a
+        // huge-but-finite stored distance the product overflows to infinity.
+        let xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_X"/>
+              <source_to_device_distance_mm>1.5e308</source_to_device_distance_mm>
+              <zero_offset_at_iso_mm>0</zero_offset_at_iso_mm>
+            </ion_chamber></devices>
+        "#;
+        let plan: Vec<f64> = [-70.0, -50.0, -30.0, -10.0, 10.0, 30.0, 50.0, 70.0].into();
+        let mut spots = empty_spots();
+        spots.plan_x = plan.clone();
+        spots.measured[0] = plan.iter().map(|x| 1.25 * x).collect();
+        let result = run_tune("ic_distance_tuning", xml, &spots, &json!({}), "s").unwrap();
+        let xml = result["xml"].as_str().unwrap();
+        assert!(!xml.contains("NaN"), "{xml}");
+        assert!(xml.contains("1.5e308"), "{xml}");
     }
 
     #[test]

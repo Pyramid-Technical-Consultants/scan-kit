@@ -1912,7 +1912,29 @@ fn tag(group: u16, element: u16) -> u32 {
 
 fn parse_file(bytes: &[u8]) -> Result<Vec<Elem>, String> {
     let (offset, implicit) = crate::dataset_offset(bytes);
-    parse_dataset_mode(&bytes[offset..], implicit?, 0)
+    let elems = parse_dataset_mode(&bytes[offset..], implicit?, 0)?;
+    check_charset(&elems)?;
+    Ok(elems)
+}
+
+fn check_charset(elems: &[Elem]) -> Result<(), String> {
+    // Every text read in this crate decodes as UTF-8. That is exact for UTF-8
+    // datasets and for the ASCII-only default repertoire, and wrong for every
+    // other Specific Character Set: Latin-1 bytes above 0x7F become U+FFFD,
+    // and ISO 2022 escape bytes are stripped as control characters, shredding
+    // the multi-byte text they introduce. Patient identity corrupted this way
+    // would be baked into exported RTDOSE files, so refuse the dataset loudly
+    // — the same policy applied to unsupported transfer syntaxes and bit
+    // placements. Multi-value charsets (code extensions) contain '' and are
+    // rejected by the same comparison.
+    let charset = text_tag(elems, tag(0x0008, 0x0005));
+    if charset.is_empty() || charset == "ISO_IR 6" || charset == "ISO_IR 192" {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported Specific Character Set {charset:?} — only the default repertoire and UTF-8 (ISO_IR 192) are read"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -3257,6 +3279,29 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.modality == "CT"));
         assert!(entries.iter().any(|entry| entry.modality == "RTPLAN"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unsupported_character_set_is_rejected() {
+        // Text is decoded as UTF-8 everywhere; Latin-1 and ISO 2022 datasets
+        // would corrupt patient identity silently, so they are loud errors.
+        for charset in ["ISO_IR 100", "ISO_IR 87"] {
+            let mut bytes = preamble();
+            cs(&mut bytes, 0x0008, 0x0005, charset).unwrap();
+            let error = parse_file(&bytes).err().unwrap_or_default();
+            assert!(error.contains("Character Set"), "{error}");
+        }
+    }
+
+    #[test]
+    fn utf8_and_default_character_sets_are_accepted() {
+        let bytes = preamble();
+        parse_file(&bytes).unwrap();
+        for charset in ["ISO_IR 6", "ISO_IR 192"] {
+            let mut bytes = preamble();
+            cs(&mut bytes, 0x0008, 0x0005, charset).unwrap();
+            parse_file(&bytes).unwrap();
+        }
     }
 
     #[test]

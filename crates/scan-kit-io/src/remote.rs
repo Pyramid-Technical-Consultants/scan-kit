@@ -561,21 +561,42 @@ mod net {
         }
     }
 
+    fn name_is_dot(path: &Path) -> bool {
+        path.as_os_str()
+            .to_str()
+            .is_some_and(|name| name == "." || name == "..")
+    }
+
     impl Fs for SftpFs {
         fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
             let sftp = self.sftp()?;
-            // ponytail: ssh2 has no streaming readdir — the cap below trips
-            // only after the full listing is allocated. A hostile server can
-            // still force the allocation the cap was meant to prevent.
-            let entries = sftp.readdir(Path::new(path)).map_err(map_sftp)?;
-            if entries.len() > MAX_LIST_ENTRIES {
-                return Err(format!(
-                    "{path} lists {} entries - more than {MAX_LIST_ENTRIES}",
-                    entries.len()
-                ));
-            }
+            // Stream the listing one entry at a time. The convenience readdir
+            // collects the whole vector before returning, so the cap would
+            // trip only after the allocation it exists to prevent — and a
+            // server that never ends its listing would never trip it at all.
             let mut items = Vec::new();
-            for (entry, stat) in entries {
+            let mut listed = 0usize;
+            let mut dir = sftp.opendir(Path::new(path)).map_err(map_sftp)?;
+            // libssh2 error codes — the ssh2 crate keeps its raw module
+            // private, so these literals mirror its own convenience readdir.
+            const END_OF_LISTING: i32 = -16; // LIBSSH2_ERROR_FILE
+            const EAGAIN: i32 = -37; // LIBSSH2_ERROR_EAGAIN
+            loop {
+                let (entry, stat) = match dir.readdir() {
+                    Ok(pair) => pair,
+                    Err(err) if err.code() == ssh2::ErrorCode::Session(END_OF_LISTING) => break,
+                    Err(err) if err.code() == ssh2::ErrorCode::Session(EAGAIN) => continue,
+                    Err(err) => return Err(map_sftp(err)),
+                };
+                if name_is_dot(&entry) {
+                    continue;
+                }
+                // Same count the cap always measured: every non-dot entry the
+                // wire reports, before symlink or encoding filtering.
+                listed += 1;
+                if listed > MAX_LIST_ENTRIES {
+                    return Err(format!("{path} lists more than {MAX_LIST_ENTRIES} entries"));
+                }
                 if stat.file_type().is_symlink() {
                     continue;
                 }
@@ -585,9 +606,6 @@ mod net {
                 let Some(name) = entry.as_os_str().to_str() else {
                     continue;
                 };
-                if name == "." || name == ".." {
-                    continue;
-                }
                 items.push(Item {
                     name: name.to_owned(),
                     dir: stat.is_dir(),

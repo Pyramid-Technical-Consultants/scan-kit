@@ -1801,8 +1801,22 @@ fn prefs_set(conn: &Connection, key: &str, value: &Value) -> Result<(), String> 
     Ok(())
 }
 
+// Legacy import files are hand-edited user config — a handful of MiB is far
+// past legitimate use. Without a cap a huge or sparse file is fully
+// allocated before the parser can reject it, on every scan. Over the cap is
+// read failure here, which the callers already treat as corrupt-but-retryable.
+const MAX_LEGACY_JSON_BYTES: usize = 8 << 20;
+
 fn read_json(path: PathBuf) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_LEGACY_JSON_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > MAX_LEGACY_JSON_BYTES {
+        return None;
+    }
     serde_json::from_str(&text).ok()
 }
 
@@ -1909,6 +1923,24 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_legacy_file_is_corrupt_not_allocated() {
+        let base = std::env::temp_dir().join(format!("sk_bigjson_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("settings.json");
+        // Just over the cap: the read must give up instead of buffering the
+        // whole file, and the result is the same corrupt-file None the import
+        // already retries.
+        let big = format!("{{\"k\":\"{}\"}}", "x".repeat(MAX_LEGACY_JSON_BYTES));
+        std::fs::write(&path, big).unwrap();
+        assert!(read_json(path.clone()).is_none());
+        // Just under the cap still parses.
+        let small = format!("{{\"k\":\"{}\"}}", "x".repeat(1024));
+        std::fs::write(&path, small).unwrap();
+        assert!(read_json(path.clone()).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_replayed_legacy_import_keeps_a_live_note() {
