@@ -216,6 +216,86 @@ it("previews a tune, then applies it after confirmation", async () => {
   vi.useRealTimers();
 });
 
+it("coalesces superseded previews instead of piling up backend jobs", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // The first tune invoke stays pending — while it does, a superseding
+  // request must queue, not start a second uninterruptible backend job.
+  const original = vi.mocked(invoke).getMockImplementation();
+  let tuneCalls = 0;
+  let releaseFirst: (() => void) | null = null;
+  const tuneResult = {
+    xml: "<devices/>",
+    form: { root: "devices", nodes: [] },
+    summary: "",
+    warnings: [],
+    columns: [],
+    rows: [],
+    changed: false,
+  };
+  vi.mocked(invoke).mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_config_tune") {
+      tuneCalls += 1;
+      if (tuneCalls === 1) {
+        return await new Promise((resolve) => {
+          releaseFirst = () => resolve(tuneResult);
+        });
+      }
+      return tuneResult;
+    }
+    return await original?.(command, args);
+  });
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  let local: Root | null = null;
+  await act(async () => {
+    local = createRoot(host);
+    local.render(
+      <ConfigTuning folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+    );
+  });
+  const chamber = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("IC 1 X"));
+  await act(async () => {
+    chamber?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(250);
+  });
+  expect(tuneCalls).toBe(1);
+  // Supersede: a different selection is a new preview request while the
+  // first backend job is still running.
+  await act(async () => {
+    local?.render(
+      <ConfigTuning
+        folder="C:/data"
+        sessions={[
+          { id: "sess", note: "" },
+          { id: "other", note: "" },
+        ]}
+        selectedIds={["sess", "other"]}
+      />,
+    );
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(400);
+  });
+  // Still one: the superseding request queued instead of piling on.
+  expect(tuneCalls).toBe(1);
+  // Once the first job settles, the latest request runs — not the
+  // superseded intermediate state, just one more job.
+  await act(async () => {
+    releaseFirst?.();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(400);
+  });
+  expect(tuneCalls).toBe(2);
+  await act(async () => {
+    local?.unmount();
+  });
+});
+
 it("diffs the loaded config against each selected session", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = document.createElement("div");
