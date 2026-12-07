@@ -207,6 +207,30 @@ pub fn run_view(
         // stateless.
         return Err("payload needs the previous plot's line buffer".into());
     }
+    // The frame dims always equal the validated inputs (dim() admits only the
+    // range Plot::apply clamps to), so the exact transported size is known
+    // before the expensive render: the envelope with an empty rgba string,
+    // plus the frame's deterministic base64 length. The pixel-count gate in
+    // invoke() is a necessary-but-not-sufficient prefilter — controls and
+    // table rows share the same budget, and a volumetric control block does
+    // not fit in the slack the prefilter leaves.
+    let rgba_bytes = u64::from(width) * u64::from(height) * 4;
+    let base64_len = rgba_bytes.div_ceil(3) * 4;
+    let envelope_len = serde_json::to_vec(&json!({
+        "title": header.title,
+        "width": width,
+        "height": height,
+        "rgba_base64": "",
+        "controls": header.controls,
+        "table": header.table,
+    }))
+    .map_err(|err| err.to_string())?
+    .len() as u64;
+    if envelope_len + base64_len > crate::MAX_RESULT_BYTES as u64 {
+        return Err(format!(
+            "{width} x {height} with these controls exceeds the transport budget — reduce the frame size"
+        ));
+    }
     let mut plot = Plot::from_payload(&bytes)?;
     let frame = plot.draw(width, height, &PlotInput::default())?;
     Ok(json!({
@@ -667,6 +691,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("transportable frame budget"), "{err}");
+    }
+
+    #[test]
+    fn the_exact_transport_check_trips_before_rendering() {
+        // The regression: the pixel prefilter admits frames whose base64
+        // leaves too little slack for the controls and table — the render
+        // ran, then the transport refused the result. run_view must measure
+        // the real serialized size and refuse before rendering.
+        let root = std::env::temp_dir().join(format!("scan-kit-budget-{}", std::process::id()));
+        let session = root.join("sess");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req,position_x,position_y
+70,1,0,0
+90,2,4,1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose,ic2_total_dose,position_x,position_y
+1,1,0,0
+2,2,4,1
+",
+        )
+        .unwrap();
+        let args = |width, height| {
+            (
+                "bins",
+                root.as_path(),
+                vec!["sess".to_string()],
+                width,
+                height,
+            )
+        };
+        // Measure this fixture's real envelope from a small render, then pick
+        // dims whose frame fits the budget alone but not with the envelope —
+        // exactly the gap the pixel prefilter cannot see.
+        let (view, path, ids, ..) = args(320, 180);
+        let small = run_view(
+            view,
+            path,
+            &ids,
+            &json!({}),
+            320,
+            180,
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            &[[0.8, 0.1, 0.1, 1.0]],
+            &Cancel::new(),
+        )
+        .unwrap();
+        let serialized = serde_json::to_vec(&small).unwrap().len() as u64;
+        let rgba_len = small["rgba_base64"].as_str().unwrap().len() as u64;
+        let envelope = serialized - rgba_len + 16; // dim digits differ; stay clear of the edge
+        let budget = crate::MAX_RESULT_BYTES as u64;
+        assert!(envelope < budget / 2, "fixture envelope must be small");
+        // Smallest rgba byte count whose base64 length crosses budget - envelope.
+        let target_b64 = (budget - envelope + 1).div_ceil(4) * 4;
+        let rgba_needed = (target_b64 / 4 - 1) * 3 + 1;
+        let pixels = rgba_needed.div_ceil(4);
+        let height = 16u32;
+        let width = u32::try_from(pixels.div_ceil(u64::from(height))).unwrap();
+        // Sanity: this frame on its own would fit — only the envelope tips it over.
+        let rgba_bytes = u64::from(width) * u64::from(height) * 4;
+        assert!(rgba_bytes.div_ceil(3) * 4 <= budget);
+        let err = run_view(
+            "bins",
+            &root,
+            &["sess".into()],
+            &json!({}),
+            width,
+            height,
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            &[[0.8, 0.1, 0.1, 1.0]],
+            &Cancel::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("transport budget"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

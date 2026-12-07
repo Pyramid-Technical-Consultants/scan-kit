@@ -438,15 +438,8 @@ impl ServerHandler for ScanKit {
                 } else {
                     serde_json::json!({ "result": value })
                 };
-                // rmcp silently discards response lines over 16 MiB — a
-                // full-dim run_view frame would hang the client, not fail it.
-                // CallToolResult::structured duplicates the payload — once
-                // as structuredContent, once escaped inside content[].text
-                // — so the wire line runs up to ~3x the measured size
-                // against the 16 MiB transport cap.
-                const MAX_RESULT: usize = 5 << 20;
                 let oversized = serde_json::to_vec(&value)
-                    .map(|bytes| bytes.len() > MAX_RESULT)
+                    .map(|bytes| bytes.len() > scan_kit_compute::MAX_RESULT_BYTES)
                     .unwrap_or(true);
                 if oversized {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(

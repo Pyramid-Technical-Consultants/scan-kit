@@ -8,6 +8,15 @@ mod present;
 mod stats_time;
 mod task;
 
+/// The largest serialized tool result the MCP transport carries. rmcp
+/// silently discards response lines over 16 MiB — an oversized result would
+/// hang the client, not fail it — and `CallToolResult::structured` duplicates
+/// the payload (once as structuredContent, once escaped inside content[].text),
+/// so the wire line runs up to ~3x the measured size against that cap.
+/// scan-kit-mcp enforces this on every result; the view builder checks it
+/// exactly before rendering a frame that could never be delivered.
+pub const MAX_RESULT_BYTES: usize = 5 << 20;
+
 pub use mc::run_mc;
 pub use task::{cancel_task, poll_task, start_task};
 
