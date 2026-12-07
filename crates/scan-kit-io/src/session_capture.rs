@@ -549,6 +549,7 @@ pub fn capture(
     rci_host: &str,
     status: &Map<String, Value>,
     plan_path: Option<&Path>,
+    plan_csv: Option<&[u8]>,
     dir: &Path,
     keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<CaptureResult, String> {
@@ -681,7 +682,7 @@ pub fn capture(
     // The first fetched sheet is only the RCI's when its fetch succeeded —
     // a failed RCI table must not substitute another device's columns.
     let rci_spots = spots.iter().find(|(d, _)| d.name == "RCI").map(|(_, s)| s);
-    count += write_input_map(rci_host, plan_path, rci_spots, dir, &mut warnings)?;
+    count += write_input_map(rci_host, plan_path, plan_csv, rci_spots, dir, &mut warnings)?;
     tick(count, keep)?;
 
     let last = hits.keys().last().copied().unwrap_or((0, 0));
@@ -815,8 +816,8 @@ fn join_timeslices(
 ) -> Option<String> {
     struct Part {
         header: Vec<String>,
-        rows: HashMap<(String, String, String), Vec<String>>,
-        order: Vec<(String, String, String)>,
+        rows: HashMap<(String, String, String, usize), Vec<String>>,
+        order: Vec<(String, String, String, usize)>,
     }
     let mut parts_out: Vec<(String, Part)> = Vec::new();
     for (device, sheet) in parts {
@@ -847,6 +848,7 @@ fn join_timeslices(
             rows: HashMap::new(),
             order: Vec::new(),
         };
+        let mut occurrences: HashMap<(String, String, String), usize> = HashMap::new();
         // Two source headers can emit the same name (a stripped "(unit)"
         // suffix or the r_ rewrite) — name readers bind the first, so
         // suffix the collision like spot_columns does.
@@ -911,10 +913,15 @@ fn join_timeslices(
             if !raw_spot.is_empty() && !raw_spot.eq_ignore_ascii_case("spot_no") {
                 eff_spot = raw_spot.to_owned();
             }
-            let key = (join_key(&eff_layer), join_key(&eff_spot), join_key(key));
-            if !part.rows.contains_key(&key) {
-                part.order.push(key.clone());
-            }
+            // A re-delivered spot repeats (layer, spot, timeslice) in the
+            // same sheet; occurrence keeps the deliveries distinct instead
+            // of the last row silently overwriting the first — the same
+            // guard join_spot_data carries for its pairs.
+            let base = (join_key(&eff_layer), join_key(&eff_spot), join_key(key));
+            let occurrence = occurrences.entry(base.clone()).or_insert(0);
+            let key = (base.0, base.1, base.2, *occurrence);
+            *occurrence += 1;
+            part.order.push(key.clone());
             part.rows.insert(
                 key.clone(),
                 meta_cols
@@ -1010,7 +1017,7 @@ fn join_timeslices(
                         } else {
                             key.1.clone()
                         };
-                        (l, s, key.2.clone())
+                        (l, s, key.2.clone(), key.3)
                     }
                     _ => key,
                 };
@@ -1023,8 +1030,8 @@ fn join_timeslices(
     }
     // Timeslice keys joined on numeric value; a row missing in one device
     // leaves that block empty.
-    let mut keys: Vec<(String, String, String)> = Vec::new();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut keys: Vec<(String, String, String, usize)> = Vec::new();
+    let mut seen: HashSet<(String, String, String, usize)> = HashSet::new();
     for part in &parts {
         for key in &part.order {
             if seen.insert(key.clone()) {
@@ -1045,6 +1052,7 @@ fn join_timeslices(
         cell_cmp(&a.0, &b.0)
             .then_with(|| cell_cmp(&a.1, &b.1))
             .then_with(|| cell_cmp(&a.2, &b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
     let mut header = Vec::new();
@@ -1332,84 +1340,98 @@ fn spot_columns(device: &CaptureDevice, sheet: &Sheet) -> (Vec<String>, Vec<Opti
 fn write_input_map(
     rci_host: &str,
     plan_path: Option<&Path>,
+    plan_csv: Option<&[u8]>,
     rci_spot: Option<&Sheet>,
     dir: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<usize, String> {
     let dest = dir.join("input_map.csv");
-    if let Some(path) = plan_path.filter(|path| path.is_file()) {
-        let bytes = std::fs::File::open(path)
-            .map_err(|err| err.to_string())
-            .and_then(|mut file| {
-                crate::discover::read_capped(
-                    &mut file,
-                    "plan file",
-                    crate::discover::MAX_MEMBER_BYTES,
-                )
+    // The upload-time snapshot is the plan the device actually received —
+    // the user can edit the CSV in place between upload and download, so
+    // re-reading the file here would record the wrong plan in the artifact.
+    // The path re-read only serves a download after a reconnect, where no
+    // snapshot exists.
+    let snapshot = plan_csv.map(<[u8]>::to_vec);
+    let bytes = snapshot
+        .or_else(|| {
+            plan_path.filter(|path| path.is_file()).map(|path| {
+                std::fs::File::open(path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|mut file| {
+                        crate::discover::read_capped(
+                            &mut file,
+                            "plan file",
+                            crate::discover::MAX_MEMBER_BYTES,
+                        )
+                    })
+                    .unwrap_or_else(|err| {
+                        warnings.push(format!("{}: {err}", path.display()));
+                        Vec::new()
+                    })
             })
-            .unwrap_or_else(|err| {
-                warnings.push(format!("{}: {err}", path.display()));
-                Vec::new()
-            });
-        if let Some(mut sheet) = parse_sheet(&bytes).filter(|_| !bytes.is_empty()) {
-            // "Truncated" also fires when an authored plan lacks a trailing
-            // newline - warn on real truncation but still prefer it over
-            // the device fallbacks.
-            if sheet.truncated {
-                warnings.push(format!("{}: plan table truncated mid-file", path.display()));
-            }
-            sheet.header = sheet
-                .header
-                .iter()
-                .map(|name| name.split('(').next().unwrap_or(name).trim().to_owned())
-                .collect();
-            let extra: Vec<usize> = rci_spot
-                .map(|spot| {
-                    ["spot_no", "layer_id", "beam_off"]
-                        .iter()
-                        .filter_map(|name| spot.column(name))
-                        .collect()
-                })
-                .unwrap_or_default();
-            // The join is positional — a shorter RCI table means the device
-            // filtered rows, so every pair from the divergence on is a wrong
-            // label. Emit without the extra columns rather than mislabel.
-            // A longer RCI table still joins the first N rows: re-delivered
-            // spots land at the tail, but a mid-table insert would misalign
-            // the same way — there is no key to compare against, so `>=` is
-            // the reachable middle ground.
-            if let Some(spot) =
-                rci_spot.filter(|spot| !extra.is_empty() && spot.rows.len() >= sheet.rows.len())
-            {
-                // Same normalization the other export paths apply — a suffixed
-                // header would write `spot_no(x)` for a column readers look up
-                // as `spot_no`.
-                let names: Vec<String> = extra
+        })
+        .unwrap_or_default();
+    let label = plan_path
+        .map(|path| format!("{}", path.display()))
+        .unwrap_or_else(|| "uploaded plan".into());
+    if let Some(mut sheet) = parse_sheet(&bytes).filter(|_| !bytes.is_empty()) {
+        // "Truncated" also fires when an authored plan lacks a trailing
+        // newline - warn on real truncation but still prefer it over
+        // the device fallbacks.
+        if sheet.truncated {
+            warnings.push(format!("{label}: plan table truncated mid-file"));
+        }
+        sheet.header = sheet
+            .header
+            .iter()
+            .map(|name| name.split('(').next().unwrap_or(name).trim().to_owned())
+            .collect();
+        let extra: Vec<usize> = rci_spot
+            .map(|spot| {
+                ["spot_no", "layer_id", "beam_off"]
                     .iter()
-                    .map(|i| base_name(&spot.header[*i]).to_owned())
-                    .collect();
-                // Pad short rows first — flexible parsing leaves them under the
-                // header length, and pushing the new cells there would land them
-                // in the wrong columns. Truncate over-long rows the same way.
-                let columns = sheet.header.len();
-                sheet.header.extend(names);
-                for (index, row) in sheet.rows.iter_mut().enumerate() {
-                    row.truncate(columns);
-                    row.resize(columns, String::new());
-                    for col in &extra {
-                        row.push(
-                            spot.rows
-                                .get(index)
-                                .and_then(|cells| cells.get(*col))
-                                .map(|cell| clean(cell).to_owned())
-                                .unwrap_or_default(),
-                        );
-                    }
+                    .filter_map(|name| spot.column(name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The join is positional — a shorter RCI table means the device
+        // filtered rows, so every pair from the divergence on is a wrong
+        // label. Emit without the extra columns rather than mislabel.
+        // A longer RCI table still joins the first N rows: re-delivered
+        // spots land at the tail, but a mid-table insert would misalign
+        // the same way — there is no key to compare against, so `>=` is
+        // the reachable middle ground.
+        if let Some(spot) =
+            rci_spot.filter(|spot| !extra.is_empty() && spot.rows.len() >= sheet.rows.len())
+        {
+            // Same normalization the other export paths apply — a suffixed
+            // header would write `spot_no(x)` for a column readers look up
+            // as `spot_no`.
+            let names: Vec<String> = extra
+                .iter()
+                .map(|i| base_name(&spot.header[*i]).to_owned())
+                .collect();
+            // Pad short rows first — flexible parsing leaves them under the
+            // header length, and pushing the new cells there would land them
+            // in the wrong columns. Truncate over-long rows the same way.
+            let columns = sheet.header.len();
+            sheet.header.extend(names);
+            for (index, row) in sheet.rows.iter_mut().enumerate() {
+                row.truncate(columns);
+                row.resize(columns, String::new());
+                for col in &extra {
+                    row.push(
+                        spot.rows
+                            .get(index)
+                            .and_then(|cells| cells.get(*col))
+                            .map(|cell| clean(cell).to_owned())
+                            .unwrap_or_default(),
+                    );
                 }
             }
-            write_text(&dest, &csv_text(&sheet))?;
-            return Ok(1);
         }
+        write_text(&dest, &csv_text(&sheet))?;
+        return Ok(1);
     }
     if let Ok(url) = device_file_url(rci_host, "/root/config/control/control_points.csv") {
         if let Ok(bytes) = runner::http(&url, "GET", None) {
@@ -2100,6 +2122,68 @@ mod tests {
     }
 
     #[test]
+    fn the_input_map_records_the_uploaded_bytes_not_the_edited_file() {
+        // The user edits plan.csv after uploading; the artifact must still
+        // carry the plan the device actually received.
+        let tmp = std::env::temp_dir().join(format!(
+            "scan-kit-inputmap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("plan.csv");
+        std::fs::write(
+            &path,
+            b"energy,x
+100,1
+",
+        )
+        .unwrap();
+        let uploaded = b"energy,x
+70,2
+";
+        let dir = tmp.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_input_map(
+            "127.0.0.1:1",
+            Some(&path),
+            Some(uploaded),
+            None,
+            &dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        assert!(written.contains('7'), "snapshot row missing: {written}");
+        assert!(!written.contains("100"), "edited file leaked in: {written}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_redelivered_spot_keeps_both_deliveries_timeslices() {
+        // An interrupted spot re-delivered inside one contiguous layer block
+        // repeats (layer, spot, timeslice) — the second delivery must not
+        // silently overwrite the first.
+        let ic = sheet(
+            "spot_no,layer_id,timesliceNumber,timestamp(ms),ic1_total_dose_spot(nC)
+1,0,1,10,3.5
+1,0,2,20,3.6
+1,0,1,30,4.1
+1,0,2,40,4.2
+",
+        );
+        let parts = vec![(device("IX256_1"), ic)];
+        let text = join_timeslices(&refs(&parts), &mut Vec::new()).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("3.5")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("4.1")), "{rows:?}");
+    }
+
+    #[test]
     fn timeslices_join_when_only_one_device_records_layer_and_spot() {
         // The IX256 has no layer/spot columns but measures the same delivery —
         // its rows belong to the layer/spot the RCI recorded at that
@@ -2266,7 +2350,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let status = Map::new();
-        let report = capture(&host, &status, None, &dir, &mut |_, _| true).unwrap();
+        let report = capture(&host, &status, None, None, &dir, &mut |_, _| true).unwrap();
         assert_eq!(report.session_id, "4242");
         let run = dir.join("layer-0").join("run-0");
         assert!(run.join("RCI_spot_data.csv").is_file());
@@ -2322,7 +2406,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("scan-kit-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let report = capture(&host, &Map::new(), None, &dir, &mut |done, _| {
+        let report = capture(&host, &Map::new(), None, None, &dir, &mut |done, _| {
             eprintln!("captured {done} files");
             true
         })
@@ -2343,7 +2427,7 @@ mod tests {
         let host = serve(HashMap::new());
         let dir =
             std::env::temp_dir().join(format!("scan-kit-capture-empty-{}", std::process::id()));
-        let err = capture(&host, &Map::new(), None, &dir, &mut |_, _| true).unwrap_err();
+        let err = capture(&host, &Map::new(), None, None, &dir, &mut |_, _| true).unwrap_err();
         assert!(err.contains("no session"));
         let _ = std::fs::remove_dir_all(&dir);
     }

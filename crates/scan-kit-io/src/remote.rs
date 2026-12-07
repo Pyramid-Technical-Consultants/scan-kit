@@ -606,7 +606,9 @@ mod net {
                     return Err(format!("{path} lists more than {MAX_LIST_ENTRIES} entries"));
                 }
                 if listed_bytes > MAX_LIST_BYTES {
-                    return Err(format!("{path} lists more than {MAX_LIST_BYTES} bytes of names"));
+                    return Err(format!(
+                        "{path} lists more than {MAX_LIST_BYTES} bytes of names"
+                    ));
                 }
                 if name_is_dot(&entry) {
                     continue;
