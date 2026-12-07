@@ -705,7 +705,13 @@ pub fn capture(
         .unwrap_or_default()
         .as_str()
     {
-        "" => "FnStateMapComplete".into(),
+        // Absence of evidence is not evidence of completion: the state key
+        // is missing when the websocket was evicted, the connect window
+        // didn't include it, or the device doesn't publish it — exactly the
+        // messed-up situations a user still needs their data out of. An
+        // unknown state must not read as a completed map; the UI warns at
+        // download time, and this artifact stays honest about what is known.
+        "" => "FnStateMapUnknown".into(),
         text => format!("FnStateMap{}", title_case(text)),
     };
     write_text(
@@ -1751,7 +1757,9 @@ fn write_termination(
     let mut text = format!(
         "Termination status: {}\nDate: {}\nSession ID: {session_id}\nError code: 0\n",
         if state.is_empty() {
-            "eNORMAL".into()
+            // Same inversion as the DCSState label above: a missing status
+            // snapshot must not read as a normal termination.
+            "eUNKNOWN".into()
         } else {
             state
         },
@@ -1980,6 +1988,24 @@ mod tests {
         let (dest, _src) = spot_columns(&dev, &sheet);
         assert!(!dest.iter().any(|d| d == "timestamp" || d == "point_time"));
         assert!(dest.iter().any(|d| d == "spot_no"));
+    }
+
+    #[test]
+    fn a_missing_status_snapshot_does_not_read_as_normal_termination() {
+        // The status map arrives empty exactly in the messed-up situations
+        // a user still needs their data out of — the artifact must stay
+        // honest about what is unknown rather than claim a clean end.
+        let dir = std::env::temp_dir().join(format!("sk_eunknown_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &[], &[]).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Termination status"))
+            .unwrap_or("");
+        assert!(line.contains("eUNKNOWN"), "fabricated clean status: {line}");
+        assert!(!line.contains("eNORMAL"), "fabricated clean status: {line}");
     }
 
     #[test]
