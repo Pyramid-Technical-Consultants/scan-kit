@@ -180,9 +180,14 @@ pub(super) fn dose_grid(
     ];
     let mut hi_i = [(hi[0] / v).ceil(), (hi[1] / v).ceil(), (hi[2] / v).ceil()];
     if let Some(floor) = z_floor {
-        // floor() like the x/y extents — ceil() can shave the last voxel
-        // off an explicitly requested slab depth.
-        lo_i[2] = lo_i[2].max((floor / v).floor());
+        // A requested phantom thickness is EXACT — the user either has that
+        // physical phantom (shoot-through depth is information nothing else
+        // can supply) or picks Auto instead. The MC engine transports the
+        // full depth either way; cropping a shorter-range beam's lattice
+        // here made the engines disagree on identical settings. floor()
+        // like the x/y extents — ceil() can shave the last voxel off an
+        // explicitly requested slab depth.
+        lo_i[2] = (floor / v).floor();
         hi_i[2] = hi_i[2].max(lo_i[2] + 1.0);
     }
     // A finite-but-extreme coordinate still floors/ceils to +/-inf - bail
@@ -1552,6 +1557,40 @@ mod tests {
             (frame.focus[2] as i32 - iz as i32).abs() <= 4,
             "focus z {} peak {iz}",
             frame.focus[2]
+        );
+    }
+
+    #[test]
+    fn a_requested_phantom_thickness_is_the_exact_grid_depth() {
+        // A 100 MeV beam stops in ~100 mm of water — but a user who specifies
+        // a 300 mm phantom means exactly that (shoot-through depth is
+        // information nothing else can supply, and the MC engine transports
+        // the full depth). The lattice must span the phantom, not crop to
+        // the beam's natural stopping depth.
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 100.0,
+            amount: 0.1,
+        };
+        let volume = analytic_volume(
+            WATER,
+            &[pencil],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            300.0,
+            1.0,
+            2.0e-8,
+            10.0,
+        );
+        let depth = volume.shape[2] as f32 * volume.axis(2);
+        assert!(
+            depth >= 299.0,
+            "300 mm phantom produced {depth} mm of depth (shape {:?})",
+            volume.shape
         );
     }
 
