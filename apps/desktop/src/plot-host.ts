@@ -2,8 +2,13 @@ export type Plotter = import("@/wasm/scan_kit_plot.js").WebPlot;
 type PlotModule = typeof import("@/wasm/scan_kit_plot.js");
 
 // A canvas keeps the first context it is given, and StrictMode mounts twice,
-// so each canvas gets one WebPlot for its lifetime.
-const plotters = new WeakMap<HTMLCanvasElement, Promise<Plotter>>();
+// so each canvas gets one WebPlot for its lifetime. The entry carries the
+// resolved plot so a free behind the cache's back (fatal retirement) can be
+// evicted exactly — a promise alone can't be inspected synchronously, and
+// evicting the wrong entry would orphan a live plot.
+type PlotEntry = { promise: Promise<Plotter>; plot: Plotter | null };
+const plotters = new WeakMap<HTMLCanvasElement, PlotEntry>();
+const plotNodes = new WeakMap<Plotter, HTMLCanvasElement>();
 
 // The generated glue has one set of exports. Calling its init once per canvas,
 // in parallel, builds six modules and the last one replaces the others, so
@@ -32,23 +37,30 @@ function loadPlotModule(): Promise<PlotModule> {
 }
 
 export function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
-  let pending = plotters.get(node);
-  if (pending == null) {
-    pending = loadPlotModule().then(async (wasm) => {
+  let entry = plotters.get(node);
+  if (entry == null) {
+    entry = { promise: null as unknown as Promise<Plotter>, plot: null };
+    const held = entry;
+    const promise = loadPlotModule().then(async (wasm) => {
       const plot = await wasm.WebPlot.create(node);
       console.info(`scan-kit plot backend: ${plot.backend()}`);
+      // Both associations are set inside the create chain, so no consumer
+      // can observe the plot before they exist.
+      plotNodes.set(plot, node);
+      held.plot = plot;
       return plot;
     });
-    plotters.set(node, pending);
+    held.promise = promise;
+    plotters.set(node, held);
     // A rejected create (lost GL context, init failure) must not stay cached —
     // every later caller would get the same rejection and never recover.
-    pending.catch(() => {
-      if (plotters.get(node) === pending) {
+    promise.catch(() => {
+      if (plotters.get(node) === held) {
         plotters.delete(node);
       }
     });
   }
-  return pending;
+  return entry.promise;
 }
 
 export function plotDragButton(button: number): boolean {
@@ -67,6 +79,18 @@ export function freePlotter(plot: Plotter): void {
     return;
   }
   freedPlots.add(plot);
+  // Fatal retirement frees the plot while its canvas entry is still cached —
+  // a later resize would reacquire the cached promise and call methods on
+  // the freed zombie. Evict exactly this plot's entry so a reacquire creates
+  // a fresh plot; an entry pointing at a newer plot is left alone.
+  const node = plotNodes.get(plot);
+  if (node != null) {
+    plotNodes.delete(plot);
+    const entry = plotters.get(node);
+    if (entry != null && entry.plot === plot) {
+      plotters.delete(node);
+    }
+  }
   try {
     plot.free();
   } catch {
@@ -75,10 +99,10 @@ export function freePlotter(plot: Plotter): void {
 }
 
 export function releasePlotter(node: HTMLCanvasElement): void {
-  const pending = plotters.get(node);
-  if (pending != null) {
+  const entry = plotters.get(node);
+  if (entry != null) {
     plotters.delete(node);
-    pending.then((plot) => freePlotter(plot)).catch(() => {});
+    entry.promise.then((plot) => freePlotter(plot)).catch(() => {});
   }
 }
 
