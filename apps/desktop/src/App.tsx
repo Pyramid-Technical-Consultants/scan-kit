@@ -324,6 +324,11 @@ export default function App() {
   // written inside effects.
   const selectionPending = useRef<string[] | null>(null);
   const selectionSeq = useRef(0);
+  // Every backend selection write goes through this chain — the store lock
+  // reorders concurrent invokes, so an unchained stale write could land after
+  // the newer one and win the whole-array replace. Enqueue order is commit
+  // order, so the last write to land per root is always the newest.
+  const selectionChain = useRef<Promise<unknown>>(Promise.resolve());
   const trashRequestSeq = useRef(0);
   const loadDepth = useRef(0);
   const noteBusy = useRef(false);
@@ -743,12 +748,18 @@ export default function App() {
     };
   }, []);
 
+  // Fire-and-forget invokes reorder under the backend store lock — a stale
+  // tab could persist after the newer one. Chained, enqueue order is click
+  // order and the last write to land is always the latest tab.
+  const tabChain = useRef<Promise<unknown>>(Promise.resolve());
   const selectTab = useCallback((next: string) => {
     if (!isLauncherView(next)) {
       return;
     }
     setTab(next);
-    void invoke("scan_kit_set_last_main_tab", { tab: next }).catch((error: unknown) => {
+    const run = tabChain.current.then(() => invoke("scan_kit_set_last_main_tab", { tab: next }));
+    tabChain.current = run.catch(() => undefined);
+    void run.catch((error: unknown) => {
       notifyError(error);
     });
   }, []);
@@ -975,7 +986,11 @@ export default function App() {
             }
             return [row.folder_id ?? row.session_id];
           });
-          await invoke("scan_kit_select_sessions", { path: root, sessionIds });
+          const run = selectionChain.current.then(() =>
+            invoke("scan_kit_select_sessions", { path: root, sessionIds }),
+          );
+          selectionChain.current = run.catch(() => undefined);
+          await run;
         }
         if (next.capped) {
           notify("At most five sessions can be selected.", "selection");

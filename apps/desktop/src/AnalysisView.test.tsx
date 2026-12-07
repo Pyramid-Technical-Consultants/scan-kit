@@ -2,7 +2,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 import { AnalysisView } from "./AnalysisView";
 import { logLines } from "./debug-log";
@@ -1754,5 +1754,165 @@ it("keeps a distinct palette color per session under a canvas stub", () => {
     expect(new Set(colors).size).toBe(2);
   } finally {
     HTMLCanvasElement.prototype.getContext = real;
+  }
+});
+
+it("bars a second export across a remount while one is in flight", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const invokeMock = vi.mocked(invoke);
+  const openMock = vi.mocked(open);
+  const saveMock = vi.mocked(save);
+  const original = invokeMock.getMockImplementation();
+  const originalOpen = openMock.getMockImplementation();
+  const originalSave = saveMock.getMockImplementation();
+  // The export's poll frames stay unfinished until the test releases them —
+  // the first export is deliberately in flight across the remount.
+  let exportFinished = false;
+  const frame = (task: number, finished: boolean) => {
+    const report = {
+      task,
+      generation: task,
+      phase: finished ? "done" : "running",
+      done: finished ? 1 : 0,
+      total: 1,
+      note: "",
+      finished,
+    };
+    const json = new TextEncoder().encode(JSON.stringify(report));
+    const out = new Uint8Array(4 + json.length);
+    new DataView(out.buffer).setUint32(0, json.length, true);
+    out.set(json, 4);
+    return out;
+  };
+  try {
+    openMock.mockImplementation(async () => "C:/study");
+    saveMock.mockImplementation(async () => "C:/out.pdf");
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "scan_kit_phantom_catalog") {
+        return { save_dir: null };
+      }
+      if (command === "scan_kit_open_study") {
+        return { report: "study" };
+      }
+      if (command === "scan_kit_start") {
+        const view = (args as { view?: string }).view ?? "";
+        if (view.startsWith("write_")) {
+          return { task: 90, generation: 90 };
+        }
+        return original?.call(invokeMock, command, args as { view?: string });
+      }
+      if (command === "scan_kit_poll") {
+        const task = (args as { task?: number }).task ?? 0;
+        if (task === 90) {
+          return frame(90, exportFinished);
+        }
+        return original?.call(invokeMock, command, args as { view?: string });
+      }
+      if (command === "scan_kit_cancel") {
+        return null;
+      }
+      return original?.call(invokeMock, command, args as { view?: string });
+    });
+    const openStudy = async () => {
+      await vi.waitFor(() => {
+        expect([...host.querySelectorAll("button")].some((n) => n.textContent === "Open Study")).toBe(
+          true,
+        );
+      });
+      const button = [...host.querySelectorAll("button")].find((n) => n.textContent === "Open Study");
+      await act(async () => {
+        button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(50);
+      });
+    };
+    const writeStarts = () =>
+      invokeMock.mock.calls.filter(
+        ([name, args]) =>
+          name === "scan_kit_start" && String((args as { view?: string }).view).startsWith("write_"),
+      );
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    await openStudy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    invokeMock.mockClear();
+    // Start the report export — its polls stay unfinished, so it is in flight
+    // for everything below until the test releases it.
+    const exportReport = [...host.querySelectorAll("button")].find((n) => n.textContent === "Export report");
+    await act(async () => {
+      exportReport?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(writeStarts()).toHaveLength(1);
+    // Same instance: the dose export must not start — and the same after a
+    // full remount, which is the hole an instance-local guard left open.
+    const exportDose = () =>
+      [...host.querySelectorAll("button")].find((n) => n.textContent === "Export dose");
+    await act(async () => {
+      exportDose()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(writeStarts()).toHaveLength(1);
+    await act(async () => {
+      root.unmount();
+    });
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    await openStudy();
+    await act(async () => {
+      exportDose()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(writeStarts()).toHaveLength(1);
+    // Let the first export finish — the mutex releases and the dose export
+    // may start.
+    exportFinished = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    await act(async () => {
+      exportDose()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(writeStarts()).toHaveLength(2);
+  } finally {
+    exportFinished = true;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+    if (originalOpen != null) {
+      openMock.mockImplementation(originalOpen);
+    }
+    if (originalSave != null) {
+      saveMock.mockImplementation(originalSave);
+    }
   }
 });

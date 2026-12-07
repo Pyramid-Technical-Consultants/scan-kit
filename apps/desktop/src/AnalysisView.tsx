@@ -48,7 +48,7 @@ import {
 import { usePageLoad } from "@/page-load";
 import { sessionColor, shownSessionIds } from "@/session-colors";
 import { acceptReport, bytesOf, driveTask, parsePoll, type Report } from "@/task-client";
-import { dismissNotice, logError, notifyError, notifySaved } from "@/notify";
+import { dismissNotice, logError, notify, notifyError, notifySaved } from "@/notify";
 import { isPlotFatal, PLOT_FATAL_NOTICE } from "@/plot-fatal";
 import { ScrubBar, useScrub, type Scrub } from "@/scrub-bar";
 import { DoseBoard } from "@/DoseBoard";
@@ -345,6 +345,14 @@ function slotRows(slots: readonly ControlSlot[]): { inline: boolean; slots: Cont
 // Plot starts are backend-slot ordered, not component-instance state. A keyed
 // remount must not give a replacement view a fresh queue behind an old start.
 let plotStartChain: Promise<unknown> = Promise.resolve();
+
+// Exports deliberately outlive their view instance (the write finishes after
+// unmount), so the busy mutex must too: a remounted view holding only a fresh
+// instance ref would start a second export, and the shared backend slot
+// cancels the first silently — liveRef being false on the dead instance
+// suppresses even the cancellation toast. Armed synchronously on click, before
+// the non-modal save dialog, so overlapping dialogs cannot race either.
+let exportHeld = false;
 
 export function AnalysisView({
   viewId,
@@ -886,6 +894,9 @@ export function AnalysisView({
     // silently. exportBusy gates the buttons but updates a render late, so a
     // non-modal dialog can still double-fire; the ref is synchronous.
     if (exportBusyRef.current) {
+      // Unreachable through the click handlers — the module mutex rejects
+      // a second export before the dialog — kept as a synchronous guard
+      // against any future caller.
       return;
     }
     exportBusyRef.current = true;
@@ -930,6 +941,7 @@ export function AnalysisView({
         }
       })
       .finally(() => {
+        exportHeld = false;
         exportBusyRef.current = false;
         setExportBusy(false);
       });
@@ -1711,6 +1723,16 @@ export function AnalysisView({
             variant="outline"
             disabled={opening}
             onClick={() => {
+              // The dialog is non-modal — arm synchronously on click like
+              // scannerPickRef, or a second click spawns a chain whose
+              // resolution order, not the user's latest choice, wins.
+              if (openingRef.current) {
+                return;
+              }
+              openingRef.current = true;
+              const release = () => {
+                openingRef.current = false;
+              };
               void invoke<{ save_dir: string | null }>("scan_kit_phantom_catalog")
                 .catch(() => ({ save_dir: null }))
                 .then((catalog) =>
@@ -1721,16 +1743,14 @@ export function AnalysisView({
                   }),
                 )
                 .then((selected) => {
-                // `opening` here is a stale render closure — the dialog is
-                // non-modal, so gate the second click on the ref instead.
-                if (typeof selected !== "string" || openingRef.current) {
+                if (typeof selected !== "string") {
+                  release();
                   return;
                 }
-                openingRef.current = true;
                 setOpening(true);
                 void invoke<{ report: string }>("scan_kit_open_study", { path: selected })
                   .then((opened) => {
-                    openingRef.current = false;
+                    release();
                     if (!liveRef.current) {
                       return;
                     }
@@ -1740,7 +1760,7 @@ export function AnalysisView({
                     setOpening(false);
                   })
                   .catch((reason: unknown) => {
-                    openingRef.current = false;
+                    release();
                     if (!liveRef.current) {
                       return;
                     }
@@ -1748,7 +1768,10 @@ export function AnalysisView({
                     notifyError(reason);
                   });
               })
-                .catch((reason: unknown) => notifyError(reason));
+                .catch((reason: unknown) => {
+                  release();
+                  notifyError(reason);
+                });
             }}
           >
             Open Study
@@ -1873,16 +1896,25 @@ export function AnalysisView({
             variant="outline"
             disabled={exportBusy}
             onClick={() => {
+              if (exportHeld) {
+                notify("An export is already running — wait for it to finish.", "export");
+                return;
+              }
+              exportHeld = true;
               void save({
                 defaultPath: "qa.pdf",
                 filters: [{ name: "PDF report", extensions: ["pdf"] }],
               }).then((selected) => {
                 if (typeof selected !== "string") {
+                  exportHeld = false;
                   return;
                 }
                 runExport("write_report", selected);
               })
-                .catch((reason: unknown) => notifyError(reason));
+                .catch((reason: unknown) => {
+                  exportHeld = false;
+                  notifyError(reason);
+                });
             }}
           >
             Export report
@@ -1893,18 +1925,27 @@ export function AnalysisView({
             variant="outline"
             disabled={exportBusy}
             onClick={() => {
+              if (exportHeld) {
+                notify("An export is already running — wait for it to finish.", "export");
+                return;
+              }
+              exportHeld = true;
               void save({
                 defaultPath: "dose.dcm",
                 filters: [{ name: "DICOM dose", extensions: ["dcm"] }],
               }).then((selected) => {
                 if (typeof selected !== "string") {
+                  exportHeld = false;
                   return;
                 }
                 runExport("write_dose", selected, {
                   description: "scan-kit MC",
                 });
               })
-                .catch((reason: unknown) => notifyError(reason));
+                .catch((reason: unknown) => {
+                  exportHeld = false;
+                  notifyError(reason);
+                });
             }}
           >
             Export dose
