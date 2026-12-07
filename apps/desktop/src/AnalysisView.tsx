@@ -740,8 +740,15 @@ export function AnalysisView({
         return { painted: "", stop: true };
       }
       // Drop the bad bytes — each DoseCell's onReady retries this paint, and
-      // keeping the payload would re-throw (and re-toast) per cell.
+      // keeping the payload would re-throw (and re-toast) per cell. The
+      // shared wasm decode goes with them: nothing will retry these bytes,
+      // and installed cells keep their own clones of the dose cubes, so the
+      // handle only pins memory it can never serve again.
       payload.current = null;
+      if (decoded.current?.bytes === bytes) {
+        decoded.current.payload.free();
+        decoded.current = null;
+      }
       notifyError(messageOf(reason), "analysis");
       return { painted: "", stop: true };
     }
