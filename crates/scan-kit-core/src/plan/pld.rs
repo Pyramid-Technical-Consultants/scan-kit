@@ -18,19 +18,33 @@ pub fn parse_pld(text: &str, beam_size: f64) -> Result<Vec<ImportSpot>, String> 
     let flush = |energy: &Option<f64>,
                  pending: &mut Vec<(f64, f64, f64)>,
                  spots: &mut Vec<ImportSpot>,
-                 plan_index: &mut i32| {
+                 plan_index: &mut i32|
+     -> Result<(), String> {
         let Some(energy) = *energy else {
-            return;
+            return Ok(());
         };
         for (x, y, weight) in pending.drain(..) {
             // Divide before multiplying: weight is a fraction of cumulative,
-            // so the ratio stays in [0, 1] and the product cannot overflow or
-            // underflow when the true charge is representable.
+            // so the ratio stays in [0, 1] and the product cannot overflow
+            // when the true charge is representable. No operand order is
+            // exact for every f64 extreme — a subnormal weight over a huge
+            // cumulative still underflows the ratio — so a positive weight
+            // whose charge computation failed is rejected, never skipped.
             let charge = if weight <= 0.0 || header.cumulative <= 0.0 {
                 0.0
             } else {
                 weight / header.cumulative * header.total_mu
             };
+            if weight > 0.0
+                && header.cumulative > 0.0
+                && header.total_mu > 0.0
+                && !(charge.is_finite() && charge > 0.0)
+            {
+                return Err(format!(
+                    "PLD element weight {weight} of cumulative {} MU scaled to an unrepresentable charge",
+                    header.cumulative
+                ));
+            }
             if !(charge.is_finite() && charge > 0.0) {
                 continue;
             }
@@ -44,10 +58,11 @@ pub fn parse_pld(text: &str, beam_size: f64) -> Result<Vec<ImportSpot>, String> 
             });
             *plan_index += 1;
         }
+        Ok(())
     };
     for line in &lines[1..] {
         if line.starts_with("Layer,") {
-            flush(&energy, &mut pending, &mut spots, &mut plan_index);
+            flush(&energy, &mut pending, &mut spots, &mut plan_index)?;
             seen.clear();
             energy = Some(parse_layer_header(line)?.0);
             continue;
@@ -83,7 +98,7 @@ pub fn parse_pld(text: &str, beam_size: f64) -> Result<Vec<ImportSpot>, String> 
             pending.push((x, y, weight));
         }
     }
-    flush(&energy, &mut pending, &mut spots, &mut plan_index);
+    flush(&energy, &mut pending, &mut spots, &mut plan_index)?;
     seen.clear();
     if energy.is_none() {
         return Err("PLD file contains no Layer headers".into());
@@ -169,6 +184,16 @@ Layer,Spot1,100,10,4
         let spots = parse_pld(&text, 4.0).unwrap();
         assert_eq!(spots.len(), 1);
         assert_eq!(spots[0].charge, 1e308);
+    }
+
+    #[test]
+    fn an_unrepresentable_positive_charge_is_rejected_not_skipped() {
+        // weight/cumulative underflows to zero even though the true charge
+        // (5e-324) is representable — no operand order is exact here, so the
+        // import must fail loudly rather than drop the spot silently.
+        let text = pld("1e308", "1e308", "Element,0,0,5e-324");
+        let error = parse_pld(&text, 4.0).unwrap_err();
+        assert!(error.contains("unrepresentable"), "{error}");
     }
 
     #[test]
