@@ -576,26 +576,40 @@ mod net {
             // server that never ends its listing would never trip it at all.
             let mut items = Vec::new();
             let mut listed = 0usize;
+            let mut listed_bytes = 0u64;
+            let deadline = Instant::now() + TRANSFER_BUDGET;
             let mut dir = sftp.opendir(Path::new(path)).map_err(map_sftp)?;
             // libssh2 error codes — the ssh2 crate keeps its raw module
             // private, so these literals mirror its own convenience readdir.
             const END_OF_LISTING: i32 = -16; // LIBSSH2_ERROR_FILE
             const EAGAIN: i32 = -37; // LIBSSH2_ERROR_EAGAIN
             loop {
+                // The session timeout bounds one blocking read; a peer
+                // trickling entries inside that window holds the listing —
+                // and the copy lock behind it — open-endedly without a budget.
+                if Instant::now() > deadline {
+                    return Err(format!("listing {path} exceeded the transfer budget"));
+                }
                 let (entry, stat) = match dir.readdir() {
                     Ok(pair) => pair,
                     Err(err) if err.code() == ssh2::ErrorCode::Session(END_OF_LISTING) => break,
                     Err(err) if err.code() == ssh2::ErrorCode::Session(EAGAIN) => continue,
                     Err(err) => return Err(map_sftp(err)),
                 };
-                if name_is_dot(&entry) {
-                    continue;
-                }
-                // Same count the cap always measured: every non-dot entry the
-                // wire reports, before symlink or encoding filtering.
+                // Every wire entry counts, dots included — a server streaming
+                // "." forever must still trip the cap — and every wire name
+                // pays its bytes: 100k entries of tens of KiB each would
+                // otherwise retain gigabytes before the count ever mattered.
                 listed += 1;
+                listed_bytes += entry.as_os_str().len() as u64;
                 if listed > MAX_LIST_ENTRIES {
                     return Err(format!("{path} lists more than {MAX_LIST_ENTRIES} entries"));
+                }
+                if listed_bytes > MAX_LIST_BYTES {
+                    return Err(format!("{path} lists more than {MAX_LIST_BYTES} bytes of names"));
+                }
+                if name_is_dot(&entry) {
+                    continue;
                 }
                 if stat.file_type().is_symlink() {
                     continue;
@@ -604,7 +618,12 @@ mod net {
                 // separator (`a\b` -> `b`); take it whole so the
                 // separator guards see the real name.
                 let Some(name) = entry.as_os_str().to_str() else {
-                    continue;
+                    // A name scan-kit cannot represent must fail the listing,
+                    // not vanish from it — a silent skip would let a recursive
+                    // copy stamp an incomplete tree as complete.
+                    return Err(format!(
+                        "{path} holds an entry whose name is not valid UTF-8 — unsupported"
+                    ));
                 };
                 items.push(Item {
                     name: name.to_owned(),
