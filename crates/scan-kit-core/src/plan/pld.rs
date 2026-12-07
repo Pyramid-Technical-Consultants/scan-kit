@@ -23,10 +23,13 @@ pub fn parse_pld(text: &str, beam_size: f64) -> Result<Vec<ImportSpot>, String> 
             return;
         };
         for (x, y, weight) in pending.drain(..) {
+            // Divide before multiplying: weight is a fraction of cumulative,
+            // so the ratio stays in [0, 1] and the product cannot overflow or
+            // underflow when the true charge is representable.
             let charge = if weight <= 0.0 || header.cumulative <= 0.0 {
                 0.0
             } else {
-                weight * header.total_mu / header.cumulative
+                weight / header.cumulative * header.total_mu
             };
             if !(charge.is_finite() && charge > 0.0) {
                 continue;
@@ -62,8 +65,17 @@ pub fn parse_pld(text: &str, beam_size: f64) -> Result<Vec<ImportSpot>, String> 
         let x = parse_pld_float(parts[1], "element X position")?;
         let y = parse_pld_float(parts[2], "element Y position")?;
         let weight = parse_pld_float(parts[3], "element meterset weight")?;
-        // Linear find is O(n^2) over a layer of unique positions.
-        let key = (x.to_bits(), y.to_bits());
+        // Zero is a legitimate no-dose row, but a negative meterset weight is
+        // corrupt input, not an instruction — same rule the DICOM reader applies.
+        if weight < 0.0 {
+            return Err(format!(
+                "PLD element meterset weight must not be negative: {line:?}"
+            ));
+        }
+        // Linear find is O(n^2) over a layer of unique positions. +0.0 and -0.0
+        // are the same physical coordinate, so canonicalize before keying on bits.
+        let canonical = |value: f64| if value == 0.0 { 0.0 } else { value };
+        let key = (canonical(x).to_bits(), canonical(y).to_bits());
         if let Some(&slot) = seen.get(&key) {
             pending[slot].2 += weight;
         } else {
@@ -134,4 +146,48 @@ pub(super) fn parse_pld_float(value: &str, label: &str) -> Result<f64, String> {
         return Err(format!("Invalid {label}: {value:?}"));
     }
     Ok(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pld(total_mu: &str, cumulative: &str, elements: &str) -> String {
+        format!(
+            "Beam,meta,meta,meta,meta,meta,meta,{total_mu},{cumulative},1
+Layer,Spot1,100,10,4
+{elements}"
+        )
+    }
+
+    // [req:SK-SFTW-043]
+    #[test]
+    fn charge_scales_without_overflowing_the_intermediate() {
+        // weight == cumulative == total means the true charge is exactly the
+        // representable 1e308; multiplying before dividing overflows to inf.
+        let text = pld("1e308", "1e308", "Element,0,0,1e308");
+        let spots = parse_pld(&text, 4.0).unwrap();
+        assert_eq!(spots.len(), 1);
+        assert_eq!(spots[0].charge, 1e308);
+    }
+
+    #[test]
+    fn a_negative_element_weight_is_rejected() {
+        let text = pld("10", "5", "Element,0,0,-1");
+        let error = parse_pld(&text, 4.0).unwrap_err();
+        assert!(error.contains("negative"), "{error}");
+    }
+
+    #[test]
+    fn signed_zeros_consolidate_to_one_position() {
+        let text = pld(
+            "10",
+            "5",
+            "Element,0,0,2
+Element,-0,0,3",
+        );
+        let spots = parse_pld(&text, 4.0).unwrap();
+        assert_eq!(spots.len(), 1);
+        assert_eq!(spots[0].charge, 10.0);
+    }
 }

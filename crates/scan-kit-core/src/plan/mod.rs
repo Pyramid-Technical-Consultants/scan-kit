@@ -305,11 +305,11 @@ pub fn validate_plan(template: &str, params: &Value) -> Vec<String> {
                 errors
                     .push("Layer transition must be Reset to Corner or Continue from End.".into());
             }
-            let per_layer = params
-                .get("spots_x")
-                .and_then(as_int)
-                .unwrap_or(0)
-                .saturating_mul(params.get("spots_y").and_then(as_int).unwrap_or(0));
+            // A missing dimension takes the generation default (33), not zero —
+            // validating with zero let a huge grid skip the budget entirely.
+            let per_layer = int_param(params, "spots_x", 33)
+                .max(1)
+                .saturating_mul(int_param(params, "spots_y", 33).max(1));
             errors.extend(validate_spot_budget(params, per_layer));
             errors.extend(validate_weights(params));
             errors
@@ -1226,6 +1226,25 @@ mod tests {
         assert!(rows[2].contains(",70,"));
         assert!(rows[2].contains(",10,"));
         assert!(rows[3].contains(",-10,"));
+    }
+
+    #[test]
+    fn the_spot_budget_counts_defaulted_grid_dimensions() {
+        // spots_y is absent: generation defaults it to 33, so validation must
+        // budget 1000 x 33 per layer — not 1000 x 0, which used to skip the cap.
+        let errors = validate_plan(
+            "rectangular_field",
+            &json!({
+            "selected_energies": standard_energies(),
+            "spots_x": 1000,
+            "spot_weight_method": "fixed",
+            "spot_weight_mu": 0.02
+            }),
+        );
+        assert!(
+            errors.iter().any(|error| error.contains("spot budget")),
+            "{errors:?}"
+        );
     }
 
     #[test]
