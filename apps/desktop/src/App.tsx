@@ -1523,6 +1523,7 @@ export default function App() {
             folder={folder ?? ""}
             sessions={selectedIds.map((id) => ({
               id,
+              folderId: rows.find((row) => row.session_id === id)?.folder_id,
               note: rows.find((row) => row.session_id === id)?.note ?? "",
             }))}
             selectedIds={selectedIds}

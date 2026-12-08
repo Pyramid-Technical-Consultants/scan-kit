@@ -201,6 +201,10 @@ export function ConfigTuning({
   const previewDrag = useRef(PREVIEW_RATIO);
   const [previewFrac, setPreviewFrac] = useState(PREVIEW_RATIO);
   const [excluded, setExcluded] = useState<string[]>([]);
+  // Exclusions key on stable identity: display ids reshuffle when duplicate
+  // sessions are discovered, and a key change must not silently re-include
+  // a session the user excluded.
+  const stableKey = (id: string) => sessions.find((item) => item.id === id)?.folderId ?? id;
   const tones = useMemo(() => toneColors(), []);
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -211,15 +215,17 @@ export function ConfigTuning({
   const workflow = catalog?.workflows.find((item) => item.id === workflowId) ?? catalog?.workflows[0];
   const picksSessions = workflow?.sessions === true;
   const sessionIds = useMemo(
-    () => selectedIds.filter((id) => !excluded.includes(id)),
-    [excluded, selectedIds],
+    () => selectedIds.filter((id) => !excluded.includes(stableKey(id))),
+    [excluded, selectedIds, sessions],
   );
   // An exclusion of a no-longer-selected session must not linger — the view
   // is kept mounted, so a re-selected id would arrive still excluded.
   const [prevSelectedIds, setPrevSelectedIds] = useState(selectedIds);
   if (prevSelectedIds !== selectedIds) {
     setPrevSelectedIds(selectedIds);
-    setExcluded((current) => current.filter((id) => selectedIds.includes(id)));
+    setExcluded((current) =>
+      current.filter((key) => selectedIds.some((id) => stableKey(id) === key)),
+    );
   }
   // Only the anchor decides which config opens — the array identity
   // changes on every exclusion click and would re-fire the open.
@@ -944,11 +950,12 @@ export function ConfigTuning({
           {picksSessions ? (
             <SessionList
               sessions={sessions}
-              isChecked={(id) => !excluded.includes(id)}
+              isChecked={(id) => !excluded.includes(stableKey(id))}
               onCheckedChange={(id, checked) =>
-                setExcluded((current) =>
-                  checked ? current.filter((item) => item !== id) : [...current, id],
-                )
+                setExcluded((current) => {
+                  const key = stableKey(id);
+                  return checked ? current.filter((item) => item !== key) : [...current, key];
+                })
               }
             />
           ) : null}
