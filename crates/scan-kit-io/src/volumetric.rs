@@ -114,6 +114,24 @@ struct Cloud {
     commanded: bool,
 }
 
+/// A lattice that cannot truthfully hold the beam is a hard failure — but
+/// scenes are infallible, so the actionable error arrives as the view itself
+/// rather than silent wrong dose.
+fn lattice_error_scene(message: &str) -> PlotScene {
+    PlotScene {
+        title: "Volumetric".into(),
+        panels: vec![note(message)],
+        controls: Vec::new(),
+        table: None,
+        columns: 0,
+        column_weights: Vec::new(),
+        row_weights: Vec::new(),
+        side: 0,
+        row_splits: Vec::new(),
+        volume: scan_kit_core::VolumeMark::default(),
+    }
+}
+
 pub fn volumetric(
     root: &Path,
     session_ids: &[String],
@@ -263,7 +281,7 @@ pub fn volumetric(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut voxel_mm = voxel_mm;
-    let mut frame = dose_frame(
+    let mut frame = match dose_frame(
         mat,
         &all,
         quantity,
@@ -274,7 +292,10 @@ pub fn volumetric(
         k_mu,
         gap_mm,
         margin_sigma,
-    );
+    ) {
+        Ok(frame) => frame,
+        Err(message) => return lattice_error_scene(&message),
+    };
     if preview {
         let mut steps = 0;
         while steps < 3 {
@@ -296,13 +317,17 @@ pub fn volumetric(
                         gap_mm,
                         margin_sigma,
                     )
-                    .visits
+                    .map(|frame| frame.visits)
+                    // An over-budget lattice is infinitely expensive for
+                    // budgeting — the loop coarsens and the final frame
+                    // errors honestly if even the coarsest cannot fit.
+                    .unwrap_or(u64::MAX)
                 }),
             ) else {
                 break;
             };
             voxel_mm = next;
-            frame = dose_frame(
+            match dose_frame(
                 mat,
                 &all,
                 quantity,
@@ -313,7 +338,10 @@ pub fn volumetric(
                 k_mu,
                 gap_mm,
                 margin_sigma,
-            );
+            ) {
+                Ok(next_frame) => frame = next_frame,
+                Err(message) => return lattice_error_scene(&message),
+            }
             steps += 1;
         }
     }
@@ -2416,7 +2444,8 @@ mod tests {
             2.0e-8,
             10.0,
             0.0,
-        );
+        )
+        .unwrap();
         assert!(frame.planes_only(), "visits {}", frame.visits);
         assert!(lattice_planes(&frame).is_none());
         assert_eq!(next_preview_voxel(1.0, frame.visits), Some(2.0));
@@ -2748,10 +2777,13 @@ mod tests {
         std::fs::create_dir_all(&session).unwrap();
         std::fs::write(
             session.join("input_map.csv"),
-            "energy,charge_req,position_x,position_y\n180,0.05,0,0\n",
+            "energy,charge_req,position_x,position_y\n70,0.05,0,0\n",
         )
         .unwrap();
         std::fs::write(session.join("spot_data.csv"), "ic1_total_dose\n0.05\n").unwrap();
+        // 70 MeV keeps the essential z span inside the lattice budget even
+        // at the 0.25 mm clamp — a high-energy fixture now honestly errors
+        // there, which is the lattice-validation behavior, not voxel parsing.
         let cube = |voxel: &str| {
             super::volumetric(
                 &root,
