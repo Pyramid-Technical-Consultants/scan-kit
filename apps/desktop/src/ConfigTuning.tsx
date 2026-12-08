@@ -204,7 +204,10 @@ export function ConfigTuning({
   // Exclusions key on stable identity: display ids reshuffle when duplicate
   // sessions are discovered, and a key change must not silently re-include
   // a session the user excluded.
-  const stableKey = (id: string) => sessions.find((item) => item.id === id)?.folderId ?? id;
+  const stableKeys = useMemo(
+    () => new Map(sessions.map((item) => [item.id, item.folderId ?? item.id])),
+    [sessions],
+  );
   const tones = useMemo(() => toneColors(), []);
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -215,8 +218,8 @@ export function ConfigTuning({
   const workflow = catalog?.workflows.find((item) => item.id === workflowId) ?? catalog?.workflows[0];
   const picksSessions = workflow?.sessions === true;
   const sessionIds = useMemo(
-    () => selectedIds.filter((id) => !excluded.includes(stableKey(id))),
-    [excluded, selectedIds, sessions],
+    () => selectedIds.filter((id) => !excluded.includes(stableKeys.get(id) ?? id)),
+    [excluded, selectedIds, stableKeys],
   );
   // An exclusion of a no-longer-selected session must not linger — the view
   // is kept mounted, so a re-selected id would arrive still excluded.
@@ -224,7 +227,7 @@ export function ConfigTuning({
   if (prevSelectedIds !== selectedIds) {
     setPrevSelectedIds(selectedIds);
     setExcluded((current) =>
-      current.filter((key) => selectedIds.some((id) => stableKey(id) === key)),
+      current.filter((key) => selectedIds.some((id) => (stableKeys.get(id) ?? id) === key)),
     );
   }
   // Only the anchor decides which config opens — the array identity
@@ -950,10 +953,10 @@ export function ConfigTuning({
           {picksSessions ? (
             <SessionList
               sessions={sessions}
-              isChecked={(id) => !excluded.includes(stableKey(id))}
+              isChecked={(id) => !excluded.includes(stableKeys.get(id) ?? id)}
               onCheckedChange={(id, checked) =>
                 setExcluded((current) => {
-                  const key = stableKey(id);
+                  const key = stableKeys.get(id) ?? id;
                   return checked ? current.filter((item) => item !== key) : [...current, key];
                 })
               }

@@ -295,6 +295,8 @@ export default function App() {
   const [checks, setChecks] = useState<CheckPaint | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [tab, setTab] = useState<LauncherView>("Data Analysis");
+  // Flipped by any user tab click — startup hydration must not revert it.
+  const [tabInteracted, setTabInteracted] = useState(false);
   const [analysis, setAnalysis] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<SessionMenu | null>(null);
   const [trashConfirm, setTrashConfirm] = useState<{
@@ -604,17 +606,6 @@ export default function App() {
           logError(error);
         }
       });
-    invoke<string | null>("scan_kit_last_main_tab")
-      .then((saved) => {
-        if (active && saved != null && isLauncherView(saved) && !tabInteraction.current) {
-          setTab(saved);
-        }
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          logError(error);
-        }
-      });
     invoke<string[]>("scan_kit_data_dirs")
       .then(async (roots) => {
         if (!active) {
@@ -752,14 +743,11 @@ export default function App() {
   // tab could persist after the newer one. Chained, enqueue order is click
   // order and the last write to land is always the latest tab.
   const tabChain = useRef<Promise<unknown>>(Promise.resolve());
-  // Set on any user tab click — startup hydration landing after it must not
-  // revert the user's choice back to the saved tab.
-  const tabInteraction = useRef(false);
   const selectTab = useCallback((next: string) => {
     if (!isLauncherView(next)) {
       return;
     }
-    tabInteraction.current = true;
+    setTabInteracted(true);
     setTab(next);
     const run = tabChain.current.then(() => invoke("scan_kit_set_last_main_tab", { tab: next }));
     tabChain.current = run.catch(() => undefined);
@@ -767,6 +755,30 @@ export default function App() {
       notifyError(error);
     });
   }, []);
+
+  // Its own effect: a user click flips tabInteracted, the cleanup cancels
+  // the in-flight read, and the re-run returns early — the saved tab never
+  // reverts a choice the user already made.
+  useEffect(() => {
+    if (tabInteracted) {
+      return;
+    }
+    let active = true;
+    invoke<string | null>("scan_kit_last_main_tab")
+      .then((saved) => {
+        if (active && saved != null && isLauncherView(saved)) {
+          setTab(saved);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          logError(error);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [tabInteracted]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
