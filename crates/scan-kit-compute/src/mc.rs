@@ -422,7 +422,15 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
                 "spot energy outside the table range".into(),
             ));
         }
-        let spread = f64::from(request.spread_pct).max(0.0) / 100.0 * f64::from(energy);
+        // A negative spread is malformed input, not zero spread: the Gaussian
+        // is symmetric, so the shader would transport a |sigma| tail the gate
+        // never measured. Reject rather than normalize at the trust boundary.
+        if request.spread_pct < 0.0 {
+            return Err(ComputeError::Message(format!(
+                "spot {i} energy spread is negative"
+            )));
+        }
+        let spread = f64::from(request.spread_pct) / 100.0 * f64::from(energy);
         if !spread.is_finite() || spread > f64::from(f32::MAX) {
             return Err(ComputeError::Message(format!(
                 "spot {i} energy spread out of range"
@@ -604,9 +612,14 @@ fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
                     "spot energy outside the table range".into(),
                 ));
             }
-            if f64::from(record[2]) + 6.0 * f64::from(record[3]).max(0.0) >= NUCLEAR_CEILING_MEV {
+            if record[3] < 0.0 {
+                return Err(ComputeError::Message(
+                    "spot energy spread is negative".into(),
+                ));
+            }
+            if f64::from(record[2]) + 6.0 * f64::from(record[3]) >= NUCLEAR_CEILING_MEV {
                 return Err(ComputeError::Message(format!(
-                    "spot energy reaches past {NUCLEAR_CEILING_MEV} MeV within its spread -                      the nuclear-interaction tables end there and transport would silently                      run without nuclear physics"
+                    "spot energy reaches past {NUCLEAR_CEILING_MEV} MeV within its spread —                      the nuclear-interaction tables end there and transport would silently                      run without nuclear physics"
                 )));
             }
             let beam = record[6];
@@ -2371,6 +2384,11 @@ mod tests {
         let mut bad = request();
         bad.spots[4] = 2.0;
         assert!(patient_launch(&bad).is_err());
+        // spots[3] is the energy sigma — negative is malformed, not zero:
+        // the symmetric Gaussian transports the same tail magnitude.
+        let mut bad = request();
+        bad.spots[3] = -0.5;
+        assert!(patient_launch(&bad).is_err());
         assert!(patient_launch(&request()).is_ok());
     }
 
@@ -2410,6 +2428,21 @@ mod tests {
             ..slab(1)
         })
         .is_ok());
+    }
+
+    #[test]
+    fn slab_launch_rejects_negative_spread() {
+        // A negative sigma is not zero spread: the Gaussian is symmetric, so
+        // the shader would transport the same magnitude tail the gate never
+        // measured. Malformed input is rejected, not normalized away.
+        let err = slab_launch(&SlabRequest {
+            energy: vec![240.0],
+            spread_pct: -1.0,
+            ..slab(1)
+        })
+        .err()
+        .expect("negative spread must be rejected");
+        assert!(err.to_string().contains("negative"), "{err}");
     }
 
     #[test]

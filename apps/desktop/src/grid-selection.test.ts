@@ -1,7 +1,7 @@
 import { CompactSelection, type GridSelection } from "@glideapps/glide-data-grid";
 import { expect, it } from "vitest";
 
-import { selectedSessionIds, selectWholeRows } from "./grid-selection";
+import { anchorOrdering, selectedSessionIds, selectWholeRows } from "./grid-selection";
 
 function selection(
   cell: readonly [number, number],
@@ -33,7 +33,8 @@ it("keeps a dragged row span and widens each extra range", () => {
 it("toggles the highlighted rows, or only the clicked row when it sits outside them", () => {
   const ids = ["a", "b", "c", "d", "e"];
   const span = selection([0, 1], { x: 0, y: 1, width: 10, height: 2 }, [{ x: 0, y: 4, width: 10, height: 1 }]);
-  expect(selectedSessionIds(ids, span, 2)).toEqual(["b", "c", "e"]);
+  // The clicked row leads — row-specific menu actions anchor on the first id.
+  expect(selectedSessionIds(ids, span, 2)).toEqual(["c", "b", "e"]);
   expect(selectedSessionIds(ids, span, 0)).toEqual(["a"]);
   expect(
     selectedSessionIds(ids, { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, 3),
@@ -47,4 +48,28 @@ it("leaves a selection that is already full width alone", () => {
     columns: CompactSelection.empty(),
     rows: CompactSelection.empty(),
   });
+});
+
+it("caps an over-cap highlight at the limit and reports it", () => {
+  const result = anchorOrdering(["a", "b", "c", "d", "e", "f", "g"], [], 5);
+  expect(result.ids).toEqual(["a", "b", "c", "d", "e"]);
+  expect(result.capped).toBe(true);
+});
+
+it("leads with clicked rows and follows with prior selections within the cap", () => {
+  const result = anchorOrdering(["b"], ["a", "b", "c"], 5);
+  expect(result.ids).toEqual(["b", "a", "c"]);
+  expect(result.capped).toBe(false);
+});
+
+it("fills remaining room with prior selections and caps overflow", () => {
+  const result = anchorOrdering(["x", "y"], ["x", "p", "q", "r", "s", "t"], 5);
+  expect(result.ids).toEqual(["x", "y", "p", "q", "r"]);
+  expect(result.capped).toBe(true);
+});
+
+it("drops duplicate and empty clicked ids before counting", () => {
+  const result = anchorOrdering(["a", "", "a", "b"], [], 5);
+  expect(result.ids).toEqual(["a", "b"]);
+  expect(result.capped).toBe(false);
 });

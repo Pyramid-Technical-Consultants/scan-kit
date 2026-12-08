@@ -19,8 +19,15 @@ export function selectedSessionIds(
       add(range);
     }
   }
-  const rows = indexes.has(clickedRow) ? [...indexes] : [clickedRow];
-  rows.sort((left, right) => left - right);
+  // The clicked row leads: row-specific menu actions (e.g. Open in Config
+  // Tuning) anchor on the first id, and a plain ascending order would anchor
+  // on the highlight's topmost row instead — or drop the clicked row entirely
+  // when a cap applies.
+  const rest = indexes.has(clickedRow)
+    ? [...indexes].filter((index) => index !== clickedRow)
+    : [];
+  rest.sort((left, right) => left - right);
+  const rows = [clickedRow, ...rest];
   return rows.flatMap((index) => {
     const id = displayIds[index];
     return id == null ? [] : [id];
@@ -62,4 +69,39 @@ export function selectWholeRows(selection: GridSelection, columnCount: number): 
       rangeStack: current.rangeStack.map((range) => widen(range, columnCount)),
     },
   };
+}
+
+/**
+ * Selection order for a row-specific action that anchors on the first id (e.g.
+ * Open in Config Tuning): the action's own rows lead, prior selections follow,
+ * and the total never exceeds `cap` — an unbounded highlight would otherwise
+ * break the downstream MAX_SELECTED invariant.
+ */
+export function anchorOrdering(
+  clickedIds: readonly string[],
+  selectedIds: readonly string[],
+  cap: number,
+): { ids: string[]; capped: boolean } {
+  const ids: string[] = [];
+  for (const id of clickedIds) {
+    if (id === "" || ids.includes(id)) {
+      continue;
+    }
+    if (ids.length >= cap) {
+      return { ids, capped: true };
+    }
+    ids.push(id);
+  }
+  let capped = false;
+  for (const id of selectedIds) {
+    if (ids.includes(id)) {
+      continue;
+    }
+    if (ids.length >= cap) {
+      capped = true;
+      break;
+    }
+    ids.push(id);
+  }
+  return { ids, capped };
 }

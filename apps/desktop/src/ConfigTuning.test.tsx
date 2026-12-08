@@ -367,6 +367,32 @@ it("prunes exclusions when the selection set changes", async () => {
   expect(otherBox()?.getAttribute("aria-checked")).toBe("true");
 });
 
+it("does not collapse same-named sessions across libraries into one exclusion", async () => {
+  // folder_id is unique only within one library: two libraries can both hold
+  // a session folder named "run". Excluding one must leave the other in.
+  const host = document.createElement("div");
+  document.body.append(host);
+  const sessions = [
+    { id: "run", note: "", folderId: "run", library: "C:/libA" },
+    { id: "run · b", note: "", folderId: "run", library: "C:/libB" },
+  ];
+  const ids = sessions.map((item) => item.id);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<ConfigTuning active folder="C:/data" sessions={sessions} selectedIds={ids} />);
+  });
+  const firstBox = () => document.querySelector("[aria-label='Include run']");
+  const secondBox = () => document.querySelector("[aria-label='Include run · b']");
+  expect(firstBox()?.getAttribute("aria-checked")).toBe("true");
+  expect(secondBox()?.getAttribute("aria-checked")).toBe("true");
+  await act(async () => {
+    firstBox()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  expect(firstBox()?.getAttribute("aria-checked")).toBe("false");
+  // The same-named session in the other library stays included.
+  expect(secondBox()?.getAttribute("aria-checked")).toBe("true");
+});
+
 it("keeps short xml values in a short field", () => {
   expect(fieldBoxClass({ kind: "int", value: "1" })).toBe("w-28");
   expect(fieldBoxClass({ kind: "string", value: "device" })).toBe("w-36");
