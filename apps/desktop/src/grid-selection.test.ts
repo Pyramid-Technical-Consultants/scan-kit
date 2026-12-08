@@ -33,7 +33,8 @@ it("keeps a dragged row span and widens each extra range", () => {
 it("toggles the highlighted rows, or only the clicked row when it sits outside them", () => {
   const ids = ["a", "b", "c", "d", "e"];
   const span = selection([0, 1], { x: 0, y: 1, width: 10, height: 2 }, [{ x: 0, y: 4, width: 10, height: 1 }]);
-  expect(selectedSessionIds(ids, span, 2)).toEqual(["b", "c", "e"]);
+  // The clicked row leads — row-specific menu actions anchor on the first id.
+  expect(selectedSessionIds(ids, span, 2)).toEqual(["c", "b", "e"]);
   expect(selectedSessionIds(ids, span, 0)).toEqual(["a"]);
   expect(
     selectedSessionIds(ids, { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, 3),

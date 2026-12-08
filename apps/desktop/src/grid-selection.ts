@@ -19,8 +19,15 @@ export function selectedSessionIds(
       add(range);
     }
   }
-  const rows = indexes.has(clickedRow) ? [...indexes] : [clickedRow];
-  rows.sort((left, right) => left - right);
+  // The clicked row leads: row-specific menu actions (e.g. Open in Config
+  // Tuning) anchor on the first id, and a plain ascending order would anchor
+  // on the highlight's topmost row instead — or drop the clicked row entirely
+  // when a cap applies.
+  const rest = indexes.has(clickedRow)
+    ? [...indexes].filter((index) => index !== clickedRow)
+    : [];
+  rest.sort((left, right) => left - right);
+  const rows = [clickedRow, ...rest];
   return rows.flatMap((index) => {
     const id = displayIds[index];
     return id == null ? [] : [id];

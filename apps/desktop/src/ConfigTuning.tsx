@@ -180,6 +180,10 @@ export function ConfigTuning({
   const [opening, setOpening] = useState(false);
   usePageLoad(waiting || busy || previewing || opening);
   const openSeq = useRef(0);
+  // The (folder, anchor) pair of the last completed open — activation re-fires
+  // must not reload an unchanged context (the reload would prompt to discard
+  // unsaved edits when nothing actually changed).
+  const lastOpenKey = useRef<string | null>(null);
   const previewGen = useRef(0);
   // Superseded previews are uninterruptible spawn_blocking work — starting
   // one per debounce piles them up. At most one runs; a newer request sets
@@ -323,6 +327,10 @@ export function ConfigTuning({
     if (!active) {
       return;
     }
+    const openKey = `${folder} ${anchorId}`;
+    if (openKey === lastOpenKey.current) {
+      return;
+    }
     const seq = ++openSeq.current;
     let cancel = false;
     // Open the config for a session actually in the run — an excluded
@@ -348,6 +356,7 @@ export function ConfigTuning({
         }
         setConfigDir(opened.path);
         setFiles(opened.files);
+        lastOpenKey.current = openKey;
         clearEditor();
         const preferred = opened.files.find((name) => name.endsWith("devices.xml")) ?? opened.files[0];
         if (preferred != null) {
