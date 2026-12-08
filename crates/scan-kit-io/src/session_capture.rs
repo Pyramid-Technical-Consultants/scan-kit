@@ -2084,11 +2084,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sk_clock_warn_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dev = device("RCI");
-        let sheet = sheet(&"timestamp(ticks),c_beamI
+        let sheet = sheet(
+            "timestamp(ticks),c_beamI
 0,1
 1,1
 2,0
-".to_string());
+",
+        );
         let slices = vec![(&dev, sheet)];
         let status = Map::new();
         let mut warnings = Vec::new();
