@@ -13,8 +13,8 @@ use scan_kit_io::{calibration::CtCalibration, BeamModel};
 
 use crate::cases::{PatientCase, CROP_FRAC, CROP_MARGIN, EV_PER_G_TO_GY, SEED};
 use crate::mcsquare::{
-    crop_box, crop_vol, materials_dir_extended, mhd_spacing, pyfloat, read_mhd, repo_root, write_mhd,
-    write_text, TempDir,
+    crop_box, crop_vol, materials_dir_extended, mhd_spacing, pyfloat, read_mhd, repo_root,
+    write_mhd, write_text, TempDir,
 };
 
 pub fn patient_bdl() -> PathBuf {

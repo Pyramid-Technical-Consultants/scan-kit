@@ -544,7 +544,11 @@ fn run() -> Result<(), String> {
     // The extended tree mirrors Materials with the ICRU nuclear files continued
     // to 330 MeV (extend-mc-nuclear); prefer it when present so the pack carries
     // the extended physics.
-    let extended = root.mcsquare.parent().unwrap().join("mcsquare-extended/Materials");
+    let extended = root
+        .mcsquare
+        .parent()
+        .unwrap()
+        .join("mcsquare-extended/Materials");
     let materials = if extended.join("Water").is_dir() {
         extended
     } else {

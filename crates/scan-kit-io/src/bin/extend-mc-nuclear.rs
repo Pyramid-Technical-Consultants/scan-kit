@@ -57,9 +57,12 @@ fn read_text(path: &Path) -> Result<String, String> {
 fn continue_linear(xs: &[f64], ys: &[f64], n: usize, x_new: f64, floor: f64) -> f64 {
     let start = xs.len().saturating_sub(n);
     let (xs, ys) = (&xs[start..], &ys[start..]);
-    let (sx, sy, sxx, sxy) = xs.iter().zip(ys).fold((0.0, 0.0, 0.0, 0.0), |(sx, sy, sxx, sxy), (&x, &y)| {
-        (sx + x, sy + y, sxx + x * x, sxy + x * y)
-    });
+    let (sx, sy, sxx, sxy) = xs
+        .iter()
+        .zip(ys)
+        .fold((0.0, 0.0, 0.0, 0.0), |(sx, sy, sxx, sxy), (&x, &y)| {
+            (sx + x, sy + y, sxx + x * x, sxy + x * y)
+        });
     let m = xs.len() as f64;
     let denom = m * sxx - sx * sx;
     let last = *ys.last().unwrap_or(&0.0);
@@ -70,7 +73,11 @@ fn continue_linear(xs: &[f64], ys: &[f64], n: usize, x_new: f64, floor: f64) -> 
     let intercept = (sy - slope * sx) / m;
     let v = slope * x_new + intercept;
     // A sign flip is an extrapolation artifact, not physics — hold the floor.
-    if last >= 0.0 { v.max(floor) } else { v }
+    if last >= 0.0 {
+        v.max(floor)
+    } else {
+        v
+    }
 }
 
 struct ElasticBlock {
@@ -183,7 +190,10 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
             }
             "Multiplicity" => {
                 if let Some(b) = blocks.last_mut() {
-                    if let Some(s) = SPECIES.iter().position(|&x| x == t.get(1).map_or("", String::as_str)) {
+                    if let Some(s) = SPECIES
+                        .iter()
+                        .position(|&x| x == t.get(1).map_or("", String::as_str))
+                    {
                         b.mult[s] = t[2].parse().map_err(|_| "bad Multiplicity")?;
                     }
                 }

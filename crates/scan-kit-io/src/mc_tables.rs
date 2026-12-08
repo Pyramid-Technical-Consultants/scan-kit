@@ -185,7 +185,16 @@ fn pack() -> Result<McTables, String> {
     let int_offsets = vec![
         ("I_EL", i_el as i32),
         ("I_RS", (i_el + ne * 5) as i32),
-        ("I_RN", (i_el + ne * 5 + files.get("in_rows_start").ok_or("in_rows_start")?.i32s()?.len()) as i32),
+        (
+            "I_RN",
+            (i_el
+                + ne * 5
+                + files
+                    .get("in_rows_start")
+                    .ok_or("in_rows_start")?
+                    .i32s()?
+                    .len()) as i32,
+        ),
     ];
     Ok(McTables {
         float_offsets,
@@ -273,8 +282,12 @@ mod tests {
             assert!(tables.media.iter().any(|media| media == name), "{name}");
         }
         assert!((tables.floats[0] - 1.0).abs() < 0.05);
-        assert_eq!(tables.floats.len(), 562_452);
-        assert_eq!(tables.ints.len(), 2_100);
+        // Canary sizes for the tables extended to 330 MeV — they change
+        // legitimately when extend-mc-nuclear / build-mc-tables regenerate
+        // the npz, and the shader constants must move with them (the
+        // scan-kit-compute guard test recomputes the layout dynamically).
+        assert_eq!(tables.floats.len(), 776_500);
+        assert_eq!(tables.ints.len(), 2_772);
         assert_eq!(tables.ids.len(), tables.media.len());
         assert!((tables.spr[0] - 1.0).abs() < 1e-3);
     }

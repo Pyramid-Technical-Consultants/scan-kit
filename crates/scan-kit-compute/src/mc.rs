@@ -2463,7 +2463,9 @@ mod tests {
         let tables = mc_tables();
         let wgsl_const = |name: &str| -> i32 {
             let needle = format!("const {name}: i32 = ");
-            let at = TRANSPORT.find(&needle).unwrap_or_else(|| panic!("{name} missing from the shader"));
+            let at = TRANSPORT
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} missing from the shader"));
             TRANSPORT[at + needle.len()..]
                 .split(';')
                 .next()
