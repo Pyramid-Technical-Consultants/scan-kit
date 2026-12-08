@@ -1466,9 +1466,33 @@ export default function App() {
                   );
                 }}
                 onTune={() => {
-                  if (!sessionMenu.rowIds.every((id) => selectedIds.includes(id))) {
-                    commitSelection(toggleListedSessions(selectedIds, sessionMenu.rowIds));
+                  // Config Tuning anchors on the FIRST selected session, and
+                  // this menu is row-specific — the clicked rows must lead
+                  // the selection or the tab opens a different session's
+                  // config under the clicked row's label. Toggle ordering
+                  // appends behind an existing first row (and does nothing
+                  // when the rows are already selected), so neither form of
+                  // it can anchor correctly.
+                  const clicked = sessionMenu.rowIds.filter((id) => id !== "");
+                  const leading: string[] = [];
+                  for (const id of clicked) {
+                    if (!leading.includes(id)) {
+                      leading.push(id);
+                    }
                   }
+                  let capped = false;
+                  const ids = [...leading];
+                  for (const id of selectedIds) {
+                    if (ids.includes(id)) {
+                      continue;
+                    }
+                    if (ids.length >= MAX_SELECTED) {
+                      capped = true;
+                      break;
+                    }
+                    ids.push(id);
+                  }
+                  commitSelection({ ids, capped });
                   selectTab("Configuration Tuning");
                 }}
                 onToggleRows={() => {
