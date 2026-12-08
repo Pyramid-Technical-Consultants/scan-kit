@@ -329,18 +329,18 @@ export function PlanRunner() {
     // fine, and robbing the user of it is worse; but they should know to
     // double-check its validity rather than trust the artifact blindly.
     {
+      // The artifact labels itself from the map manager's combined state,
+      // but the two sources can diverge in either direction — mid-run in
+      // either one is mid-run for the user extracting data.
       const state = view.state.trim().toLowerCase();
-      const midRun = ["dosing", "active", "running", "paused", "stopping"].some((word) =>
-        state.includes(word),
-      );
-      // The artifact labels itself from the map manager's combined state —
-      // judge the capture's honesty by the same source it will be written
-      // from, not the controller state the live display happens to show.
       const combined = (view.combined_state ?? "").trim().toLowerCase();
+      const midRun = ["dosing", "active", "running", "paused", "stopping"].some(
+        (word) => state.includes(word) || combined.includes(word),
+      );
       const unknown = combined === "" || combined === "unknown";
       if (view.connected && midRun) {
         notify(
-          `The run still appears to be in progress (${view.state}). The capture is downloading anyway — double-check the recovered data before relying on it.`,
+          `The run still appears to be in progress (${view.combined_state || view.state}). The capture is downloading anyway — double-check the recovered data before relying on it.`,
           "runner-copy",
         );
       } else if (view.connected && unknown) {
