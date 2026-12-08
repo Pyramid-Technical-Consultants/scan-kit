@@ -90,3 +90,37 @@ attenuation. The pion channel (~280+ MeV threshold) is neglected — its cross-s
 at 300–330 MeV is small but nonzero, so dose near the end of range at the highest
 energies carries an additional few-percent systematic beyond the nuclear-data
 uncertainty above.
+
+## End-to-end validation against MCsquare goldens
+
+The strongest validation of the port in the extended domain: goldens generated
+by a patched MCsquare consuming the same extended ASCII tables, compared against
+the GPU engine. MCsquare itself cannot be built by any current compiler (Intel
+Cilk array sections were removed even from Intel's compilers, and upstream never
+ported away); `validation/mcsquare-build/` contains the scalar-collapse build
+recipe — VLENGTH=1 collapses the dialect to scalar C with identical physics —
+whose correctness was first established against the original prebuilt-binary
+goldens (0.18% IDD at peak, plateau ratio 1.0015 at 100 MeV).
+
+Results at strict tolerances (1% IDD, gamma 1%/1mm), water slabs with 0.7%
+energy spread:
+
+| case | IDD dev | dR80 | gamma |
+|---|---|---|---|
+| water_240_s3 | 0.37% | -0.01 mm | 99.87% |
+| water_250_s3 | 0.54% | -0.00 mm | 99.84% |
+| water_255_s3 | 0.37% | +0.00 mm | 99.87% |
+| water_260_s3 | 0.44% | +0.03 mm | 99.88% |
+| water_280_s3 | 0.46% | +0.02 mm | 99.86% |
+| water_300_s3 | 0.51% | -0.01 mm | 99.79% |
+
+The 240/250/255 cases are regression probes pinning the table boundary: during
+this work the shader's mixture-path ICRU gate was found still clamped at
+249 MeV (water is a mixture), which produced a 10% IDD divergence at 260 with an
+entrance-deficit/peak-buildup attenuation signature while passing perfectly at
+240. The probes make that failure mode loud in CI.
+
+Caveat on circularity, honestly: these goldens consume the same extended tables
+the GPU engine does, so they validate *port fidelity* in the extended domain,
+not the extrapolation itself — the Tripathi comparison above is the evidence for
+the data. High-energy goldens are 1e7 primaries like the rest of the suite.
