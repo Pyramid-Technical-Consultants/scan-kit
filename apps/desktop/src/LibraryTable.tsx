@@ -83,7 +83,7 @@ export type LibraryRow = {
   config: string;
 };
 
-export type NoteEdit = { sessionId: string; library: string; before: string; after: string };
+export type NoteEdit = { sessionId: string; folderId?: string; library: string; before: string; after: string };
 
 export type SessionMenu = { sessionId: string; library: string; x: number; y: number; rowIds: string[] };
 
@@ -247,7 +247,7 @@ export function LibraryTable({
     selectedVisible,
   );
 
-  const noteEdit = useRef<{ cell: Item; id: string; note: string; library: string } | null>(null);
+  const noteEdit = useRef<{ cell: Item; id: string; folderId?: string; note: string; library: string } | null>(null);
   // A committed note stays "after" until rows catch up with the write —
   // a second edit opened in that window must not capture the stale cell
   // as `before` (it would prefill the old text and corrupt the undo chain).
@@ -286,6 +286,7 @@ export function LibraryTable({
           ? {
               cell,
               id: row.session_id,
+              folderId: row.folder_id,
               note: pending ?? row.note,
               library: row.library ?? folder ?? "",
             }
@@ -330,6 +331,7 @@ export function LibraryTable({
         // would compare against a note that never persisted.
         void onCommitNote({
           sessionId: edit?.id ?? row.session_id,
+          folderId: edit?.folderId ?? row.folder_id,
           library: edit?.library ?? row.library ?? folder ?? "",
           before,
           after: newValue.data,

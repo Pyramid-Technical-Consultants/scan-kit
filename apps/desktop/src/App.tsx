@@ -1075,15 +1075,22 @@ export default function App() {
     });
   }, [openLocation, openAnalysis, selectTab, commitSelection, rows]);
 
-  const writeNote = useCallback(async (sessionId: string, library: string, note: string) => {
+  const writeNote = useCallback(async (sessionId: string, library: string, note: string, folderId?: string) => {
     // session_id is not unique across locations - the note must commit to
-    // the copy the user clicked, not the first catalog match.
+    // the copy the user clicked, not the first catalog match. The display
+    // key itself is a presentation artifact: writing it as an id upserts a
+    // NULL-storage ghost row no trash can remove, so without stable identity
+    // the write must fail loudly rather than land nowhere.
     const row = rows.find((item) => item.session_id === sessionId && item.library === library);
     const path = row?.library ?? library;
     if (path == null) {
       return;
     }
-    await invoke("scan_kit_set_note", { path, sessionId: row?.folder_id ?? sessionId, note });
+    const stableId = folderId ?? row?.folder_id;
+    if (stableId == null) {
+      throw new Error("The session's identity changed while editing — the note was not written. Try again.");
+    }
+    await invoke("scan_kit_set_note", { path, sessionId: stableId, note });
     setRows((current) =>
       current.map((item) =>
         item.session_id === sessionId && item.library === library ? { ...item, note } : item,
@@ -1105,7 +1112,7 @@ export default function App() {
       setUndo((stack) => [...stack, edit]);
       setRedo([]);
       const run = noteChain.current.then(() =>
-        writeNote(edit.sessionId, edit.library, edit.after),
+        writeNote(edit.sessionId, edit.library, edit.after, edit.folderId),
       );
       noteChain.current = run.catch(() => undefined);
       return run
@@ -1158,7 +1165,7 @@ export default function App() {
     const key = `${edit.library}\0${edit.sessionId}`;
     pendingNotes.current.set(key, note);
     const run = noteChain.current.then(() =>
-      writeNote(edit.sessionId, edit.library, note),
+      writeNote(edit.sessionId, edit.library, note, edit.folderId),
     );
     noteChain.current = run.catch(() => undefined);
     try {
