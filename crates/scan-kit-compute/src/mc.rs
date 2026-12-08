@@ -41,7 +41,12 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: v
     if (hi == 0xFFFFFFFFu && lo >= 0x80000000u) { q = f32(bitcast<i32>(lo)); }
     let b = q * P.scale;
     if (P.mode == 2) {
-        dose_out[i] = (dose_sum[i] + b) * P.gain;
+        // Published dose clamps at zero like MCsquare's postprocessing:
+        // straggling noise is signed, but dose is physical — negative noise
+        // in low-flux voxels must not publish as negative dose. The signed
+        // accumulation itself is untouched, so the energy ledger still
+        // closes and the noise stays statistically unbiased internally.
+        dose_out[i] = max((dose_sum[i] + b) * P.gain, 0.0);
         return;
     }
     tally[2u * i] = 0u;
@@ -49,7 +54,7 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: v
     let s = dose_sum[i] + b;
     dose_sum[i] = s;
     dose_sq[i] += b * b;
-    if (P.mode == 1) { dose_out[i] = s * P.gain; }
+    if (P.mode == 1) { dose_out[i] = max(s * P.gain, 0.0); }
 }
 
 var<workgroup> red_s: array<f32, 256>;
@@ -1460,7 +1465,9 @@ impl Live {
                 let words = &region[i * 16..i * 16 + 16];
                 let den = pack_i64(u32_le(words, 2), u32_le(words, 3));
                 if den > 0 {
-                    let num = pack_i64(u32_le(words, 0), u32_le(words, 1));
+                    // MCsquare clamps the LET numerator at zero for the same
+                    // reason: signed noise is not negative physics.
+                    let num = pack_i64(u32_le(words, 0), u32_le(words, 1)).max(0);
                     *slot = (num as f64 / den as f64) as f32;
                 }
             }
