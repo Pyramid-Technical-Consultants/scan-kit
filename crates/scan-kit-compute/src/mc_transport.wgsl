@@ -989,17 +989,23 @@ fn into_patient(pp: ptr<function, Particle>, b: i32) -> bool {
     let hi = lo + vec3f(P.vx * f32(P.nx), P.vy * f32(P.ny), P.vz * f32(P.nz));
     if (voxel_index(p.x) < 0) {
         // Slab method: first entry of the ray into the CT box. Exactly
-        // axis-aligned directions are normal (gantry-0 beams) — substitute a
-        // tiny nonzero component so no infinity or NaN ever forms; the
-        // min/max pairing is sign-agnostic, so any nonzero value classifies
-        // the parallel axis correctly.
+        // axis-aligned directions are normal (gantry-0 beams), and a truly
+        // parallel axis has no finite entry/exit pair — outside the slab it
+        // is an unconditional miss, inside it imposes no constraint at all.
+        // A finite stand-in for the infinite interval can overlap another
+        // parallel axis's stand-in and mask the miss, so classify first.
         let tiny_d = abs(p.d) < vec3f(1e-12);
+        let parallel_out = tiny_d & ((p.x < lo) | (p.x > hi));
         let inv = 1.0 / select(p.d, vec3f(1e-30), tiny_d);
-        let t0 = (lo - p.x) * inv;
-        let t1 = (hi - p.x) * inv;
+        // Parallel-inside axes are widened to the finite infinities so the
+        // min/max pairing ignores them; their divided values are discarded.
+        var t0 = (lo - p.x) * inv;
+        var t1 = (hi - p.x) * inv;
+        t0 = select(t0, vec3f(-1e30), tiny_d);
+        t1 = select(t1, vec3f(1e30), tiny_d);
         let tn = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
         let tf = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-        if (!(tf > max(tn, 0.0))) {
+        if (any(parallel_out) || !(tf > max(tn, 0.0))) {
             g_leak += p.M * p.T;
             return false;
         }
