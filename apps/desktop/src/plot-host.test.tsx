@@ -70,6 +70,34 @@ describe("releasePlotter", () => {
     expect(plot.free).toHaveBeenCalledTimes(1);
   });
 
+  it("reacquiring after a fatal free creates a fresh plot, not the zombie", async () => {
+    // The retire-on-fatal path frees behind the cache's back; a resize then
+    // reacquires the canvas. The cached promise used to resolve to the freed
+    // object — every method call landed in freed wasm memory.
+    const node = document.createElement("canvas");
+    const zombie = await plotterFor(node);
+    freePlotter(zombie);
+    const fresh = await plotterFor(node);
+    expect(fresh).not.toBe(zombie);
+    expect(vi.mocked(zombie.free).mock.calls.length).toBe(1);
+    expect(vi.mocked(fresh.free).mock.calls.length).toBe(0);
+  });
+
+  it("a stale free never evicts a live plot's cache entry", async () => {
+    // releasePlotter's free is async — a fresh acquire can land first. A
+    // late free of the old plot must not evict the new plot's entry.
+    const node = document.createElement("canvas");
+    const old = await plotterFor(node);
+    releasePlotter(node);
+    const fresh = await plotterFor(node);
+    expect(fresh).not.toBe(old);
+    // Flush the async release-free of the old plot.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(vi.mocked(old.free).mock.calls.length).toBe(1);
+    const again = await plotterFor(node);
+    expect(again).toBe(fresh);
+  });
+
   it("still frees at teardown when no fatal path ran", async () => {
     const node = document.createElement("canvas");
     const plot = await plotterFor(node);

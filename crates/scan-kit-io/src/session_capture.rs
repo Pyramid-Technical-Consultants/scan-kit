@@ -705,7 +705,13 @@ pub fn capture(
         .unwrap_or_default()
         .as_str()
     {
-        "" => "FnStateMapComplete".into(),
+        // Absence of evidence is not evidence of completion: the state key
+        // is missing when the websocket was evicted, the connect window
+        // didn't include it, or the device doesn't publish it — exactly the
+        // messed-up situations a user still needs their data out of. An
+        // unknown state must not read as a completed map; the UI warns at
+        // download time, and this artifact stays honest about what is known.
+        "" => "FnStateMapUnknown".into(),
         text => format!("FnStateMap{}", title_case(text)),
     };
     write_text(
@@ -1021,9 +1027,16 @@ fn join_timeslices(
                     }
                     _ => key,
                 };
-                if !part.rows.contains_key(&key) {
-                    part.order.push(key.clone());
+                // The remap can land on a key another row already occupies —
+                // the occurrence number was assigned against the pre-inference
+                // base, so an inferred (L,S,ts,0) can collide with an explicit
+                // (L,S,ts,0). Bump past any collision instead of overwriting a
+                // delivery; the numbering is only a uniqueness device.
+                let mut key = key;
+                while part.rows.contains_key(&key) {
+                    key.3 += 1;
                 }
+                part.order.push(key.clone());
                 part.rows.insert(key, row);
             }
         }
@@ -1579,13 +1592,22 @@ fn write_termination(
         .map(|(_, sheet)| sheet);
 
     // Wall clock: the controller's elapsed seconds wins; the timeslice clock
-    // (`timestamp`, ms since start) is the fallback.
+    // (`timestamp`, ms since start) is the fallback. The header declares the
+    // clock's unit — dividing by 1000 regardless reads a timestamp(s) column
+    // 1000x too small. A unit we cannot convert omits the timing lines rather
+    // than misreporting them; a bare header keeps the ms convention.
+    let clock_seconds = rci_slice.and_then(|sheet| {
+        let index = sheet.column("timestamp")?;
+        let header = sheet.header.get(index)?;
+        tables::unit_seconds(tables::header_unit(header).unwrap_or("ms"))
+    });
     let ticks = rci_slice
         .map(|sheet| column_values(sheet, "timestamp"))
         .unwrap_or_default();
     let span_s = (|| {
         let (first, last) = (ticks.first()?, ticks.last()?);
-        (ticks.len() > 1).then(|| (last - first) / 1000.0)
+        let factor = clock_seconds?;
+        (ticks.len() > 1).then(|| (last - first) * factor)
     })();
     let elapsed_s = status
         .get(TIME_ELAPSED)
@@ -1593,9 +1615,10 @@ fn write_termination(
         .filter(|seconds| *seconds > 0.0)
         .or(span_s);
 
-    // Beam-on: the ms of the timeslice clock where commanded beam current
-    // (`c_beamI`) is nonzero.
+    // Beam-on: the timeslice clock where commanded beam current (`c_beamI`)
+    // is nonzero — same declared-unit conversion as the wall clock above.
     let beam_on_s = rci_slice.and_then(|sheet| {
+        let factor = clock_seconds?;
         let ti = sheet.column("timestamp")?;
         let bi = sheet.column("c_beamI")?;
         let mut ms = 0.0;
@@ -1616,11 +1639,25 @@ fn write_termination(
                 prev = t;
             }
         }
-        Some(ms / 1000.0)
+        Some(ms * factor)
     });
 
     // Total dose target: the plan's CHARGE_REQ sum, else the primary channel's
-    // `icN_dose_target` scaled from C into the measured units.
+    // `icN_dose_target` scaled from C into the measured units. CHARGE_REQ is
+    // MU and the capture bundle carries no K_MU calibration to convert with —
+    // the unit travels with the value so a raw MU sum can never be read as
+    // comparable to the measured nC totals (a ~20x misread at typical
+    // calibrations). The fallback path IS scaled into measured units, so it
+    // keeps the bare label.
+    let dose_target_units = if input_map
+        .as_ref()
+        .map(|sheet| column_icase(sheet, "charge_req"))
+        .is_some_and(|values| !values.is_empty())
+    {
+        " (MU)"
+    } else {
+        ""
+    };
     let dose_target = input_map
         .as_ref()
         .map(|sheet| column_icase(sheet, "charge_req"))
@@ -1720,7 +1757,9 @@ fn write_termination(
     let mut text = format!(
         "Termination status: {}\nDate: {}\nSession ID: {session_id}\nError code: 0\n",
         if state.is_empty() {
-            "eNORMAL".into()
+            // Same inversion as the DCSState label above: a missing status
+            // snapshot must not read as a normal termination.
+            "eUNKNOWN".into()
         } else {
             state
         },
@@ -1741,7 +1780,11 @@ fn write_termination(
         }
     }
     if let Some(target) = dose_target {
-        text.push_str(&format!("Total dose target: {}\n", num_text(target)));
+        text.push_str(&format!(
+            "Total dose target{}: {}\n",
+            dose_target_units,
+            num_text(target)
+        ));
     }
     if let Some(elapsed) = elapsed_s {
         text.push_str(&format!(
@@ -1945,6 +1988,116 @@ mod tests {
         let (dest, _src) = spot_columns(&dev, &sheet);
         assert!(!dest.iter().any(|d| d == "timestamp" || d == "point_time"));
         assert!(dest.iter().any(|d| d == "spot_no"));
+    }
+
+    #[test]
+    fn a_missing_status_snapshot_does_not_read_as_normal_termination() {
+        // The status map arrives empty exactly in the messed-up situations
+        // a user still needs their data out of — the artifact must stay
+        // honest about what is unknown rather than claim a clean end.
+        let dir = std::env::temp_dir().join(format!("sk_eunknown_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &[], &[]).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Termination status"))
+            .unwrap_or("");
+        assert!(line.contains("eUNKNOWN"), "fabricated clean status: {line}");
+        assert!(!line.contains("eNORMAL"), "fabricated clean status: {line}");
+    }
+
+    #[test]
+    fn termination_timing_honors_the_declared_timestamp_unit() {
+        // timestamp(s) spanning 2 seconds must read 2 seconds — dividing
+        // declared-unit timestamps by 1000 regardless misreads them 1000x.
+        // The beam-on fixture integrates one clock interval in any unit;
+        // the delivery span covers two. Both must scale by the declared unit.
+        for (header, expect) in [
+            ("timestamp(s)", 1.0),
+            ("timestamp(ms)", 1.0),
+            ("timestamp(us)", 1.0),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "sk_clock_unit_{}_{}",
+                header.replace(['(', ')'], ""),
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dev = device("RCI");
+            let scale = match header {
+                "timestamp(s)" => 1.0,
+                "timestamp(ms)" => 1e3,
+                _ => 1e6,
+            };
+            let sheet = sheet(&format!(
+                "{header},c_beamI
+{},1
+{},1
+{},0
+",
+                0.0 * scale,
+                1.0 * scale,
+                2.0 * scale
+            ));
+            let slices = vec![(&dev, sheet)];
+            let status = Map::new();
+            write_termination(&dir, "sess", &status, &[], &slices).unwrap();
+            let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+            let beam_line = text
+                .lines()
+                .find(|line| line.starts_with("Beam on time"))
+                .unwrap_or("");
+            assert!(
+                beam_line.contains(&num_text(expect)),
+                "{header}: beam line {beam_line:?} missing {expect}"
+            );
+            let delivery_line = text
+                .lines()
+                .find(|line| line.starts_with("Session delivery time"))
+                .unwrap_or("");
+            assert!(
+                delivery_line.contains(&num_text(2.0 * expect)),
+                "{header}: delivery line {delivery_line:?} missing {}",
+                2.0 * expect
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_backed_target_line_names_its_mu_units() {
+        // With input_map.csv present the target is a raw CHARGE_REQ sum in
+        // MU — emitted beside nC totals it must carry its unit, or a reader
+        // compares 0.35 "target" against 7 nC delivered and misreads a
+        // factor-of-20 overdose.
+        let dir = std::env::temp_dir().join(format!("sk_mu_target_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "energy,charge_req
+70,0.35
+",
+        )
+        .unwrap();
+        let dev = device("IC");
+        let sheet = sheet(
+            "point_dose,total_dose
+1.0,7.0e8
+",
+        );
+        let spots = vec![(&dev, sheet)];
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &spots, &[]).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let target_line = text
+            .lines()
+            .find(|line| line.starts_with("Total dose target"))
+            .unwrap_or("");
+        assert!(
+            target_line.starts_with("Total dose target (MU): "),
+            "unlabeled mixed-unit line: {target_line}"
+        );
     }
 
     #[test]
@@ -2221,6 +2374,31 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], "1,1,10,3.5,64.5,0,7,1,1,10,1,0");
         assert_eq!(rows[1], "1,2,20,4.0,62,0,8,1,2,20,0,0");
+    }
+
+    #[test]
+    fn an_inferred_row_never_overwrites_an_explicit_row_at_the_same_key() {
+        // One sheet mixing explicit and missing metadata at the same
+        // (layer, spot, timeslice): the explicit row keys (1,0,1,0), the
+        // missing one keys ("","",1,0) and inference rewrites it onto the
+        // explicit row's key — occurrence must bump, not overwrite.
+        let ic = sheet(
+            "spot_no,layer_id,timesliceNumber,timestamp(ms),ic1_total_dose_spot(nC)
+1,0,1,10,3.5
+,,1,20,4.1
+",
+        );
+        let parts = vec![(device("IX256_1"), ic)];
+        let text = join_timeslices(&refs(&parts), &mut Vec::new()).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert!(
+            rows.iter().any(|row| row.contains("3.5")),
+            "explicit delivery lost: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("4.1")),
+            "inferred delivery lost: {rows:?}"
+        );
     }
 
     #[test]

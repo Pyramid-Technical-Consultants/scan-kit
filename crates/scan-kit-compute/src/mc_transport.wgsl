@@ -72,7 +72,9 @@ struct Params {
 @group(0) @binding(7) var<storage, read> density: array<f32>;
 // Per voxel (lo, hi) of E x LET (keV/um), then (lo, hi) of E, in quanta.
 @group(0) @binding(8) var<storage, read_write> let_tally: array<atomic<u32>>;
-// Per beam: gantry-frame to grid rotation (9, row-major), isocenter (3), nozzle, SMX, SMY distances (cm).
+// Per beam: gantry-frame to grid rotation (9, row-major), isocenter (3) in
+// cm; nozzle/SMX/SMY distances stay in BDL millimetres through the scanning
+// geometry — only the final phase-space position is converted to cm.
 @group(0) @binding(9) var<storage, read> beam: array<f32>;
 
 const PI: f32 = 3.14159265358979;

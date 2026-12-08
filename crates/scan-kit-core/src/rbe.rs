@@ -95,14 +95,24 @@ pub fn rbe(model: RbeModel, dose: f64, letd: f64, alpha_beta: f64) -> f64 {
                 return RBE_CONSTANT;
             };
             let d = dose.max(1e-6);
-            // Solve the LQ quadratic in the scaled form: dividing through by
-            // alpha_beta keeps ab^2 out of the discriminant, which overflowed
-            // to inf for large-but-accepted (a/b)x while the true RBE stayed
-            // order unity. Same root as the textbook form, exact in exact
-            // arithmetic: (sqrt(X)-1)/(2u) rationalized to 2(hi+u·lo²)/(sqrt(X)+1).
+            // Solve the LQ quadratic in whichever form is stable at this
+            // magnitude — both are the same root in exact arithmetic.
+            // Large ab: the textbook discriminant's ab^2 overflows, so use
+            // the scaled form (divide through by ab) — no subtraction, no
+            // big squaring. Small ab: the scaled u^2 overflows instead, so
+            // use the textbook form — no cancellation there because the
+            // sqrt dwarfs the subtracted ab. The u=1 crossover is safe in
+            // either direction.
             let u = d / alpha_beta;
-            let r = (2.0 * hi + 2.0 * u * lo * lo)
-                / ((1.0 + 4.0 * u * hi + 4.0 * u * u * lo * lo).sqrt() + 1.0);
+            let r = if u <= 1.0 {
+                (2.0 * hi + 2.0 * u * lo * lo)
+                    / ((1.0 + 4.0 * u * hi + 4.0 * u * u * lo * lo).sqrt() + 1.0)
+            } else {
+                ((alpha_beta * alpha_beta + 4.0 * d * alpha_beta * hi + 4.0 * d * d * lo * lo)
+                    .sqrt()
+                    - alpha_beta)
+                    / (2.0 * d)
+            };
             if dose > 1e-6 {
                 r
             } else {
@@ -152,6 +162,16 @@ mod tests {
         let r = rbe(RbeModel::McNamara, 2.0, 2.0, 1e155);
         assert!(r.is_finite(), "r={r}");
         assert!((r - 0.991).abs() < 0.01, "r={r}");
+    }
+
+    #[test]
+    fn a_tiny_alpha_beta_keeps_rbe_finite() {
+        // ab=1e-300 pushes the scaled form's u^2 to inf — inf/inf is NaN
+        // even though the textbook result is finite. The branched form must
+        // cover both extremes of the accepted positive continuum.
+        let r = rbe(RbeModel::McNamara, 2.0, 2.0, 1e-300);
+        assert!(r.is_finite(), "r={r}");
+        assert!(r > 0.0, "r={r}");
     }
 
     #[test]

@@ -91,8 +91,18 @@ function DoseCell({
               box.width < 1 || box.height < 1
                 ? next
                 : backingSize(box.width, box.height, window.devicePixelRatio);
-            created.solo(panel);
-            created.resize(sized.width, sized.height);
+            try {
+              created.solo(panel);
+              created.resize(sized.width, sized.height);
+            } catch (reason) {
+              // A fatal trap here leaves the plot object poisoned — without
+              // the free, the cached promise keeps resolving to it and the
+              // next resize acquires the zombie again.
+              if (isPlotFatal(reason)) {
+                freePlotter(created);
+              }
+              throw reason;
+            }
             plots.current[panel] = created;
             readyRef.current(panel);
           })
@@ -105,8 +115,9 @@ function DoseCell({
           });
         return;
       }
-      plot.resize(next.width, next.height);
-      inputRef.current(panel);
+      if (guardInput((plot) => plot.resize(next.width, next.height))) {
+        inputRef.current(panel);
+      }
     };
     const locate = (event: { clientX: number; clientY: number }) => {
       const rect = node.getBoundingClientRect();

@@ -323,6 +323,28 @@ export function PlanRunner() {
     if (copyBusyRef.current) {
       return;
     }
+    // Warn — never block — when the capture may not reflect a completed,
+    // clean run. Data recovered from a messed-up software state is often
+    // fine, and robbing the user of it is worse; but they should know to
+    // double-check its validity rather than trust the artifact blindly.
+    {
+      const state = view.state.trim().toLowerCase();
+      const midRun = ["dosing", "active", "running", "paused", "stopping"].some((word) =>
+        state.includes(word),
+      );
+      const unknown = state === "" || state === "—" || state === "unknown";
+      if (view.connected && midRun) {
+        notify(
+          `The run still appears to be in progress (${view.state}). The capture is downloading anyway — double-check the recovered data before relying on it.`,
+          "runner-copy",
+        );
+      } else if (view.connected && unknown) {
+        notify(
+          "The device state is unknown — the capture is downloading anyway, but the session artifact cannot confirm a completed run. Double-check the recovered data before relying on it.",
+          "runner-copy",
+        );
+      }
+    }
     copyBusyRef.current = true;
     setCopyBusy(true);
     try {

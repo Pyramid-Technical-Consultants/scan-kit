@@ -180,9 +180,14 @@ pub(super) fn dose_grid(
     ];
     let mut hi_i = [(hi[0] / v).ceil(), (hi[1] / v).ceil(), (hi[2] / v).ceil()];
     if let Some(floor) = z_floor {
-        // floor() like the x/y extents — ceil() can shave the last voxel
-        // off an explicitly requested slab depth.
-        lo_i[2] = lo_i[2].max((floor / v).floor());
+        // A requested phantom thickness is EXACT — the user either has that
+        // physical phantom (shoot-through depth is information nothing else
+        // can supply) or picks Auto instead. The MC engine transports the
+        // full depth either way; cropping a shorter-range beam's lattice
+        // here made the engines disagree on identical settings. floor()
+        // like the x/y extents — ceil() can shave the last voxel off an
+        // explicitly requested slab depth.
+        lo_i[2] = (floor / v).floor();
         hi_i[2] = hi_i[2].max(lo_i[2] + 1.0);
     }
     // A finite-but-extreme coordinate still floors/ceils to +/-inf - bail
@@ -194,13 +199,25 @@ pub(super) fn dose_grid(
     for i in 0..3 {
         shape[i] = (hi_i[i] - lo_i[i]).round().max(1.0) as usize;
         if shape[i] > MAX_CELLS {
-            // ponytail: a span wider than MAX_CELLS recenters on the
-            // midpoint and drops out-of-window dose rather than coarsening
-            // the voxel — the GPU texture budget fixes the side.
-            // f64: same-sign f32 extremes overflow a plain (lo + hi) / 2.
-            let mid = (lo_i[i] as f64 + hi_i[i] as f64) * 0.5;
-            lo_i[i] = (mid - MAX_CELLS as f64 / 2.0).floor() as f32;
-            shape[i] = MAX_CELLS;
+            // ponytail: a span wider than MAX_CELLS drops out-of-window dose
+            // rather than coarsening the voxel — the GPU texture budget
+            // fixes the side. x/y recenter on the midpoint (symmetric scan
+            // fields); z anchors the entrance surface and crops the deep
+            // margin — dose_frame errors when even the beam's own depth
+            // extent cannot fit.
+            if i == 2 {
+                // z runs negative with depth and the entrance surface is the
+                // high end (z1 = 0): anchor hi and let the deep end rise.
+                // Cropping the entrance side instead would delete the
+                // build-up region and the Bragg curve's shape with it.
+                lo_i[i] = hi_i[i] - MAX_CELLS as f32;
+                shape[i] = MAX_CELLS;
+            } else {
+                // f64: same-sign f32 extremes overflow a plain (lo + hi) / 2.
+                let mid = (lo_i[i] as f64 + hi_i[i] as f64) * 0.5;
+                lo_i[i] = (mid - MAX_CELLS as f64 / 2.0).floor() as f32;
+                shape[i] = MAX_CELLS;
+            }
         }
     }
     // Recentering an extreme span can still leave a non-finite lo corner -
@@ -273,7 +290,7 @@ pub fn dose_frame(
     k_mu: f32,
     gap_mm: f32,
     margin_sigma: f32,
-) -> DoseFrame {
+) -> Result<DoseFrame, String> {
     let (kernel, spots) = prepare(
         medium,
         pencils,
@@ -304,15 +321,31 @@ pub fn dose_frame(
     } else {
         2.0
     };
+    // The lattice may crop depth past beam stop (zeros either way), but it
+    // must never truncate the beam itself: a window ending upstream of the
+    // distal beam end silently deletes nonzero dose — the Bragg peak with
+    // it. voxel_mm/phantom combinations that cannot represent the beam
+    // (e.g. 0.25 mm voxels over a deep high-energy or thick-phantom span)
+    // fail loudly with the actionable fix instead.
+    let deepest = spots
+        .iter()
+        .filter(|spot| spot.z0.is_finite())
+        .map(|spot| spot.z0)
+        .fold(f32::MAX, f32::min);
+    if deepest != f32::MAX && shape[2] == MAX_CELLS && origin[2] > deepest + voxel * 0.5 {
+        return Err(format!(
+            "the dose lattice cannot hold this beam at {voxel} mm voxels —              the depth span exceeds the {MAX_CELLS}-cell budget and the distal              beam end would be silently truncated. Coarsen the voxels or              reduce the phantom thickness."
+        ));
+    }
     let focus = focus_index(&kernel, &spots, origin, shape, voxel, dose_mode);
     let visits = visit_count(&spots, origin, shape, voxel, dose_mode);
-    DoseFrame {
+    Ok(DoseFrame {
         origin,
         shape,
         voxel,
         focus,
         visits,
-    }
+    })
 }
 
 /// Same deposit as [`analytic_volume`]. `grid` is `(origin, shape, voxel)` when several
@@ -1545,13 +1578,80 @@ mod tests {
             2.0e-8,
             10.0,
             0.0,
-        );
+        )
+        .unwrap();
         assert!((frame.focus[0] as i32 - ix as i32).abs() <= 2);
         assert!((frame.focus[1] as i32 - iy as i32).abs() <= 2);
         assert!(
             (frame.focus[2] as i32 - iz as i32).abs() <= 4,
             "focus z {} peak {iz}",
             frame.focus[2]
+        );
+    }
+
+    #[test]
+    fn a_requested_phantom_thickness_is_the_exact_grid_depth() {
+        // A 100 MeV beam stops in ~100 mm of water — but a user who specifies
+        // a 300 mm phantom means exactly that (shoot-through depth is
+        // information nothing else can supply, and the MC engine transports
+        // the full depth). The lattice must span the phantom, not crop to
+        // the beam's natural stopping depth.
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 100.0,
+            amount: 0.1,
+        };
+        let volume = analytic_volume(
+            WATER,
+            &[pencil],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            300.0,
+            1.0,
+            2.0e-8,
+            10.0,
+        );
+        let depth = volume.shape[2] as f32 * volume.axis(2);
+        assert!(
+            depth >= 299.0,
+            "300 mm phantom produced {depth} mm of depth (shape {:?})",
+            volume.shape
+        );
+    }
+
+    #[test]
+    fn a_beam_the_lattice_cannot_hold_errors_instead_of_truncating() {
+        // 230 MeV ranges past 300 mm in water — at 0.25 mm voxels the
+        // essential surface-to-beam-end span is ~1200 cells, over the
+        // 512-cell texture budget. Cropping would silently delete the Bragg
+        // peak; the frame must fail loudly with the actionable fix instead.
+        let result = dose_frame(
+            WATER,
+            &[Pencil {
+                x: 0.0,
+                y: 0.0,
+                sx: 3.0,
+                sy: 3.0,
+                energy: 230.0,
+                amount: 0.1,
+            }],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            300.0,
+            0.25,
+            2.0e-8,
+            10.0,
+            0.0,
+        );
+        let message = result.expect_err("an unrepresentable beam must not deposit silently");
+        assert!(
+            message.contains("voxels"),
+            "error must name the actionable fix: {message}"
         );
     }
 
@@ -1706,7 +1806,8 @@ mod tests {
             2.0e-8,
             10.0,
             0.0,
-        );
+        )
+        .unwrap();
         assert!(frame.planes_only(), "visits {}", frame.visits);
     }
 
@@ -1839,7 +1940,8 @@ mod tests {
             2e-8,
             10.0,
             0.0,
-        );
+        )
+        .unwrap();
         let five = dose_frame(
             WATER,
             &[pencil],
@@ -1851,7 +1953,8 @@ mod tests {
             2e-8,
             10.0,
             5.0,
-        );
+        )
+        .unwrap();
         assert_eq!(bare.shape[0], five.shape[0]);
         assert_eq!(bare.shape[1], five.shape[1]);
         assert!(five.shape[2] <= bare.shape[2]);
@@ -1867,7 +1970,8 @@ mod tests {
             2e-8,
             10.0,
             1.0,
-        );
+        )
+        .unwrap();
         assert!(
             tight.shape[2] < five.shape[2],
             "{} vs {}",
