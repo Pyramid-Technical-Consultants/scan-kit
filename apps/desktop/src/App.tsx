@@ -606,7 +606,7 @@ export default function App() {
       });
     invoke<string | null>("scan_kit_last_main_tab")
       .then((saved) => {
-        if (active && saved != null && isLauncherView(saved)) {
+        if (active && saved != null && isLauncherView(saved) && !tabInteraction.current) {
           setTab(saved);
         }
       })
@@ -752,10 +752,14 @@ export default function App() {
   // tab could persist after the newer one. Chained, enqueue order is click
   // order and the last write to land is always the latest tab.
   const tabChain = useRef<Promise<unknown>>(Promise.resolve());
+  // Set on any user tab click — startup hydration landing after it must not
+  // revert the user's choice back to the saved tab.
+  const tabInteraction = useRef(false);
   const selectTab = useCallback((next: string) => {
     if (!isLauncherView(next)) {
       return;
     }
+    tabInteraction.current = true;
     setTab(next);
     const run = tabChain.current.then(() => invoke("scan_kit_set_last_main_tab", { tab: next }));
     tabChain.current = run.catch(() => undefined);

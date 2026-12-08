@@ -149,7 +149,10 @@ export function PhantomSynthesis() {
     const selectedDir = await open({
       directory: true,
       title: "Folder for the synthetic study",
-      defaultPath: parentDir(writtenDir ?? catalog?.save_dir ?? null),
+      // writtenDir already holds the parent of the written study — applying
+      // parentDir to it again climbs to the grandparent. save_dir is the
+      // full study folder, so only it needs the step up.
+      defaultPath: writtenDir ?? parentDir(catalog?.save_dir ?? null),
     }).catch((reason: unknown) => {
       notifyError(reason);
       return null;
