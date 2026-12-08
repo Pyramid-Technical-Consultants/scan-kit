@@ -41,7 +41,12 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: v
     if (hi == 0xFFFFFFFFu && lo >= 0x80000000u) { q = f32(bitcast<i32>(lo)); }
     let b = q * P.scale;
     if (P.mode == 2) {
-        dose_out[i] = (dose_sum[i] + b) * P.gain;
+        // Published dose clamps at zero like MCsquare's postprocessing:
+        // straggling noise is signed, but dose is physical — negative noise
+        // in low-flux voxels must not publish as negative dose. The signed
+        // accumulation itself is untouched, so the energy ledger still
+        // closes and the noise stays statistically unbiased internally.
+        dose_out[i] = max((dose_sum[i] + b) * P.gain, 0.0);
         return;
     }
     tally[2u * i] = 0u;
@@ -49,7 +54,7 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nwg: v
     let s = dose_sum[i] + b;
     dose_sum[i] = s;
     dose_sq[i] += b * b;
-    if (P.mode == 1) { dose_out[i] = s * P.gain; }
+    if (P.mode == 1) { dose_out[i] = max(s * P.gain, 0.0); }
 }
 
 var<workgroup> red_s: array<f32, 256>;
@@ -130,6 +135,15 @@ pub(crate) fn hold_gpu() -> std::sync::MutexGuard<'static, ()> {
 }
 
 const QUANTUM_MEV: f64 = 1e-4;
+
+/// Highest valid proton energy (MeV) for the nuclear-interaction model.
+/// The cross-section tables stop at 250 MeV and the shader mirrors
+/// MCsquare's wrap-to-zero quirk above it, so past this energy every
+/// nuclear interaction silently vanishes and the dose redistributes
+/// spatially. Energies are Gaussian-sampled, so validation uses a
+/// 6-sigma margin: the residual tail beyond it is ~1e-9 of histories.
+const NUCLEAR_CEILING_MEV: f64 = 249.0;
+
 const MEV_TO_J: f64 = 1.602176634e-13;
 
 struct Launch {
@@ -414,6 +428,11 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
                 "spot {i} energy spread out of range"
             )));
         }
+        if f64::from(energy) + 6.0 * spread >= NUCLEAR_CEILING_MEV {
+            return Err(ComputeError::Message(format!(
+                "spot {i} energy reaches past {NUCLEAR_CEILING_MEV} MeV within its spread —                  the nuclear-interaction tables end there and transport would silently                  run without nuclear physics"
+            )));
+        }
         spots.extend([
             x / 10.0,
             y / 10.0,
@@ -584,6 +603,11 @@ fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
                 return Err(ComputeError::Message(
                     "spot energy outside the table range".into(),
                 ));
+            }
+            if f64::from(record[2]) + 6.0 * f64::from(record[3]).max(0.0) >= NUCLEAR_CEILING_MEV {
+                return Err(ComputeError::Message(format!(
+                    "spot energy reaches past {NUCLEAR_CEILING_MEV} MeV within its spread -                      the nuclear-interaction tables end there and transport would silently                      run without nuclear physics"
+                )));
             }
             let beam = record[6];
             if beam < 0.0 || beam.fract() != 0.0 || beam as usize >= request.beams.len() / 16 {
@@ -1460,7 +1484,9 @@ impl Live {
                 let words = &region[i * 16..i * 16 + 16];
                 let den = pack_i64(u32_le(words, 2), u32_le(words, 3));
                 if den > 0 {
-                    let num = pack_i64(u32_le(words, 0), u32_le(words, 1));
+                    // MCsquare clamps the LET numerator at zero for the same
+                    // reason: signed noise is not negative physics.
+                    let num = pack_i64(u32_le(words, 0), u32_le(words, 1)).max(0);
                     *slot = (num as f64 / den as f64) as f32;
                 }
             }
@@ -2346,6 +2372,44 @@ mod tests {
         bad.spots[4] = 2.0;
         assert!(patient_launch(&bad).is_err());
         assert!(patient_launch(&request()).is_ok());
+    }
+
+    #[test]
+    fn slab_launch_rejects_energy_beyond_the_nuclear_tables() {
+        // The nuclear cross-section tables end at 250 MeV and the shader
+        // wraps the index to zero past 249 — transport there silently runs
+        // without nuclear physics. Energies sample as mean + sigma*gauss,
+        // so the gate is spread-aware.
+        // A nominal 300 MeV beam is invalid however narrow.
+        let err = slab_launch(&SlabRequest {
+            energy: vec![300.0],
+            spread_pct: 0.0,
+            ..slab(1)
+        })
+        .err()
+        .expect("300 MeV must be rejected");
+        assert!(err.to_string().contains("nuclear"), "{err}");
+        // 240 MeV at 1% spread reaches 254.4 MeV at +6 sigma — rejected.
+        assert!(slab_launch(&SlabRequest {
+            energy: vec![240.0],
+            spread_pct: 1.0,
+            ..slab(1)
+        })
+        .is_err());
+        // Clinical beams pass: 230 MeV at 1% reaches only 243.8.
+        assert!(slab_launch(&SlabRequest {
+            energy: vec![230.0],
+            spread_pct: 1.0,
+            ..slab(1)
+        })
+        .is_ok());
+        // A monoenergetic 248.9 MeV beam stays inside the valid domain.
+        assert!(slab_launch(&SlabRequest {
+            energy: vec![248.9],
+            spread_pct: 0.0,
+            ..slab(1)
+        })
+        .is_ok());
     }
 
     #[test]

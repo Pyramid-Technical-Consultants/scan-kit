@@ -44,6 +44,7 @@ type Enables = { start: boolean; pause: boolean; stop: boolean; reset: boolean }
 type RunnerView = {
   connected: boolean;
   state: string;
+  combined_state?: string;
   subtitle: string;
   progress: number | null;
   point_progress: number | null;
@@ -332,7 +333,11 @@ export function PlanRunner() {
       const midRun = ["dosing", "active", "running", "paused", "stopping"].some((word) =>
         state.includes(word),
       );
-      const unknown = state === "" || state === "—" || state === "unknown";
+      // The artifact labels itself from the map manager's combined state —
+      // judge the capture's honesty by the same source it will be written
+      // from, not the controller state the live display happens to show.
+      const combined = (view.combined_state ?? "").trim().toLowerCase();
+      const unknown = combined === "" || combined === "unknown";
       if (view.connected && midRun) {
         notify(
           `The run still appears to be in progress (${view.state}). The capture is downloading anyway — double-check the recovered data before relying on it.`,

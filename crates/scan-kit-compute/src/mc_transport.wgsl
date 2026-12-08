@@ -427,7 +427,11 @@ fn dist_to_interface(x: vec3f, d: vec3f) -> f32 {
     let o = vec3f(P.ox, P.oy, P.oz);
     let v = vec3f(P.vx, P.vy, P.vz);
     let face = (floor((x - o) / v) + select(vec3f(0.0), vec3f(1.0), d > vec3f(0.0))) * v + o;
-    let dd = select(abs((face - x) / d), vec3f(1e30), abs(d) < vec3f(1e-12));
+    // WGSL finite-math: divide only by a nonzero substitute — selecting the
+    // sentinel AFTER dividing by zero is indeterminate on some implementations.
+    let tiny_d = abs(d) < vec3f(1e-12);
+    let safe_d = select(d, vec3f(1.0), tiny_d);
+    let dd = select(abs((face - x) / safe_d), vec3f(1e30), tiny_d);
     var s = dd.x;
     var u = abs(d.x);
     if (dd.y < s) { s = dd.y; u = abs(d.y); }
@@ -984,8 +988,13 @@ fn into_patient(pp: ptr<function, Particle>, b: i32) -> bool {
     let lo = vec3f(P.ox, P.oy, P.oz);
     let hi = lo + vec3f(P.vx * f32(P.nx), P.vy * f32(P.ny), P.vz * f32(P.nz));
     if (voxel_index(p.x) < 0) {
-        // Slab method: first entry of the ray into the CT box.
-        let inv = 1.0 / p.d;
+        // Slab method: first entry of the ray into the CT box. Exactly
+        // axis-aligned directions are normal (gantry-0 beams) — substitute a
+        // tiny nonzero component so no infinity or NaN ever forms; the
+        // min/max pairing is sign-agnostic, so any nonzero value classifies
+        // the parallel axis correctly.
+        let tiny_d = abs(p.d) < vec3f(1e-12);
+        let inv = 1.0 / select(p.d, vec3f(1e-30), tiny_d);
         let t0 = (lo - p.x) * inv;
         let t1 = (hi - p.x) * inv;
         let tn = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));

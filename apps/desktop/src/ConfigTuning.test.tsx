@@ -163,7 +163,7 @@ it("previews a tune, then applies it after confirmation", async () => {
   await act(async () => {
     root = createRoot(host);
     root.render(
-      <ConfigTuning folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
     );
   });
   expect(document.body.textContent).toContain("Fit spot-size factors");
@@ -251,7 +251,7 @@ it("coalesces superseded previews instead of piling up backend jobs", async () =
   await act(async () => {
     local = createRoot(host);
     local.render(
-      <ConfigTuning folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
     );
   });
   const chamber = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("IC 1 X"));
@@ -267,6 +267,7 @@ it("coalesces superseded previews instead of piling up backend jobs", async () =
   await act(async () => {
     local?.render(
       <ConfigTuning
+        active
         folder="C:/data"
         sessions={[
           { id: "sess", note: "" },
@@ -304,6 +305,7 @@ it("diffs the loaded config against each selected session", async () => {
     root = createRoot(host);
     root.render(
       <ConfigTuning
+        active
         folder="C:/data"
         sessions={[{ id: "sess", note: "" }, { id: "other", note: "" }]}
         selectedIds={["sess", "other"]}
@@ -346,7 +348,7 @@ it("prunes exclusions when the selection set changes", async () => {
   ];
   await act(async () => {
     root = createRoot(host);
-    root.render(<ConfigTuning folder="C:/data" sessions={sessions} selectedIds={["sess", "other"]} />);
+    root.render(<ConfigTuning active folder="C:/data" sessions={sessions} selectedIds={["sess", "other"]} />);
   });
   const otherBox = () => document.querySelector("[aria-label='Include other']");
   expect(otherBox()?.getAttribute("aria-checked")).toBe("true");
@@ -356,11 +358,11 @@ it("prunes exclusions when the selection set changes", async () => {
   });
   expect(otherBox()?.getAttribute("aria-checked")).toBe("false");
   await act(async () => {
-    root?.render(<ConfigTuning folder="C:/data" sessions={sessions} selectedIds={["sess"]} />);
+    root?.render(<ConfigTuning active folder="C:/data" sessions={sessions} selectedIds={["sess"]} />);
   });
   // Re-selecting it must not revive the stale exclusion.
   await act(async () => {
-    root?.render(<ConfigTuning folder="C:/data" sessions={sessions} selectedIds={["sess", "other"]} />);
+    root?.render(<ConfigTuning active folder="C:/data" sessions={sessions} selectedIds={["sess", "other"]} />);
   });
   expect(otherBox()?.getAttribute("aria-checked")).toBe("true");
 });

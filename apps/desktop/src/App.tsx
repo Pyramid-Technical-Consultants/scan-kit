@@ -295,6 +295,8 @@ export default function App() {
   const [checks, setChecks] = useState<CheckPaint | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [tab, setTab] = useState<LauncherView>("Data Analysis");
+  // Flipped by any user tab click — startup hydration must not revert it.
+  const [tabInteracted, setTabInteracted] = useState(false);
   const [analysis, setAnalysis] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<SessionMenu | null>(null);
   const [trashConfirm, setTrashConfirm] = useState<{
@@ -604,17 +606,6 @@ export default function App() {
           logError(error);
         }
       });
-    invoke<string | null>("scan_kit_last_main_tab")
-      .then((saved) => {
-        if (active && saved != null && isLauncherView(saved)) {
-          setTab(saved);
-        }
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          logError(error);
-        }
-      });
     invoke<string[]>("scan_kit_data_dirs")
       .then(async (roots) => {
         if (!active) {
@@ -756,6 +747,7 @@ export default function App() {
     if (!isLauncherView(next)) {
       return;
     }
+    setTabInteracted(true);
     setTab(next);
     const run = tabChain.current.then(() => invoke("scan_kit_set_last_main_tab", { tab: next }));
     tabChain.current = run.catch(() => undefined);
@@ -763,6 +755,30 @@ export default function App() {
       notifyError(error);
     });
   }, []);
+
+  // Its own effect: a user click flips tabInteracted, the cleanup cancels
+  // the in-flight read, and the re-run returns early — the saved tab never
+  // reverts a choice the user already made.
+  useEffect(() => {
+    if (tabInteracted) {
+      return;
+    }
+    let active = true;
+    invoke<string | null>("scan_kit_last_main_tab")
+      .then((saved) => {
+        if (active && saved != null && isLauncherView(saved)) {
+          setTab(saved);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          logError(error);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [tabInteracted]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -1075,15 +1091,22 @@ export default function App() {
     });
   }, [openLocation, openAnalysis, selectTab, commitSelection, rows]);
 
-  const writeNote = useCallback(async (sessionId: string, library: string, note: string) => {
+  const writeNote = useCallback(async (sessionId: string, library: string, note: string, folderId?: string) => {
     // session_id is not unique across locations - the note must commit to
-    // the copy the user clicked, not the first catalog match.
+    // the copy the user clicked, not the first catalog match. The display
+    // key itself is a presentation artifact: writing it as an id upserts a
+    // NULL-storage ghost row no trash can remove, so without stable identity
+    // the write must fail loudly rather than land nowhere.
     const row = rows.find((item) => item.session_id === sessionId && item.library === library);
     const path = row?.library ?? library;
     if (path == null) {
       return;
     }
-    await invoke("scan_kit_set_note", { path, sessionId: row?.folder_id ?? sessionId, note });
+    const stableId = folderId ?? row?.folder_id;
+    if (stableId == null) {
+      throw new Error("The session's identity changed while editing — the note was not written. Try again.");
+    }
+    await invoke("scan_kit_set_note", { path, sessionId: stableId, note });
     setRows((current) =>
       current.map((item) =>
         item.session_id === sessionId && item.library === library ? { ...item, note } : item,
@@ -1105,7 +1128,7 @@ export default function App() {
       setUndo((stack) => [...stack, edit]);
       setRedo([]);
       const run = noteChain.current.then(() =>
-        writeNote(edit.sessionId, edit.library, edit.after),
+        writeNote(edit.sessionId, edit.library, edit.after, edit.folderId),
       );
       noteChain.current = run.catch(() => undefined);
       return run
@@ -1158,7 +1181,7 @@ export default function App() {
     const key = `${edit.library}\0${edit.sessionId}`;
     pendingNotes.current.set(key, note);
     const run = noteChain.current.then(() =>
-      writeNote(edit.sessionId, edit.library, note),
+      writeNote(edit.sessionId, edit.library, note, edit.folderId),
     );
     noteChain.current = run.catch(() => undefined);
     try {
@@ -1459,9 +1482,33 @@ export default function App() {
                   );
                 }}
                 onTune={() => {
-                  if (!sessionMenu.rowIds.every((id) => selectedIds.includes(id))) {
-                    commitSelection(toggleListedSessions(selectedIds, sessionMenu.rowIds));
+                  // Config Tuning anchors on the FIRST selected session, and
+                  // this menu is row-specific — the clicked rows must lead
+                  // the selection or the tab opens a different session's
+                  // config under the clicked row's label. Toggle ordering
+                  // appends behind an existing first row (and does nothing
+                  // when the rows are already selected), so neither form of
+                  // it can anchor correctly.
+                  const clicked = sessionMenu.rowIds.filter((id) => id !== "");
+                  const leading: string[] = [];
+                  for (const id of clicked) {
+                    if (!leading.includes(id)) {
+                      leading.push(id);
+                    }
                   }
+                  let capped = false;
+                  const ids = [...leading];
+                  for (const id of selectedIds) {
+                    if (ids.includes(id)) {
+                      continue;
+                    }
+                    if (ids.length >= MAX_SELECTED) {
+                      capped = true;
+                      break;
+                    }
+                    ids.push(id);
+                  }
+                  commitSelection({ ids, capped });
                   selectTab("Configuration Tuning");
                 }}
                 onToggleRows={() => {
@@ -1488,9 +1535,11 @@ export default function App() {
         </TabsContent>
         <TabsContent value="Configuration Tuning" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <ConfigTuning
+            active={tab === "Configuration Tuning"}
             folder={folder ?? ""}
             sessions={selectedIds.map((id) => ({
               id,
+              folderId: rows.find((row) => row.session_id === id)?.folder_id,
               note: rows.find((row) => row.session_id === id)?.note ?? "",
             }))}
             selectedIds={selectedIds}

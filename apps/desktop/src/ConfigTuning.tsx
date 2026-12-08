@@ -148,9 +148,11 @@ export function ConfigTuning({
   folder,
   sessions,
   selectedIds,
+  active,
 }: {
   folder: string;
   sessions: readonly SessionListItem[];
+  active: boolean;
   selectedIds: string[];
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -199,6 +201,13 @@ export function ConfigTuning({
   const previewDrag = useRef(PREVIEW_RATIO);
   const [previewFrac, setPreviewFrac] = useState(PREVIEW_RATIO);
   const [excluded, setExcluded] = useState<string[]>([]);
+  // Exclusions key on stable identity: display ids reshuffle when duplicate
+  // sessions are discovered, and a key change must not silently re-include
+  // a session the user excluded.
+  const stableKeys = useMemo(
+    () => new Map(sessions.map((item) => [item.id, item.folderId ?? item.id])),
+    [sessions],
+  );
   const tones = useMemo(() => toneColors(), []);
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -209,15 +218,17 @@ export function ConfigTuning({
   const workflow = catalog?.workflows.find((item) => item.id === workflowId) ?? catalog?.workflows[0];
   const picksSessions = workflow?.sessions === true;
   const sessionIds = useMemo(
-    () => selectedIds.filter((id) => !excluded.includes(id)),
-    [excluded, selectedIds],
+    () => selectedIds.filter((id) => !excluded.includes(stableKeys.get(id) ?? id)),
+    [excluded, selectedIds, stableKeys],
   );
   // An exclusion of a no-longer-selected session must not linger — the view
   // is kept mounted, so a re-selected id would arrive still excluded.
   const [prevSelectedIds, setPrevSelectedIds] = useState(selectedIds);
   if (prevSelectedIds !== selectedIds) {
     setPrevSelectedIds(selectedIds);
-    setExcluded((current) => current.filter((id) => selectedIds.includes(id)));
+    setExcluded((current) =>
+      current.filter((key) => selectedIds.some((id) => (stableKeys.get(id) ?? id) === key)),
+    );
   }
   // Only the anchor decides which config opens — the array identity
   // changes on every exclusion click and would re-fire the open.
@@ -295,6 +306,14 @@ export function ConfigTuning({
   }, []);
 
   useEffect(() => {
+    // The tab is permanently mounted — reacting to library selection while
+    // hidden meant context-less discard confirms, error toasts for sessions
+    // without configs, and the remembered folder silently replaced. Only a
+    // visible tab responds; activation itself re-runs the effect with the
+    // then-current anchor.
+    if (!active) {
+      return;
+    }
     const seq = ++openSeq.current;
     let cancel = false;
     // Open the config for a session actually in the run — an excluded
@@ -340,7 +359,7 @@ export function ConfigTuning({
     return () => {
       cancel = true;
     };
-  }, [folder, anchorId]);
+  }, [active, folder, anchorId]);
 
   useEffect(() => {
     const mine = previewGen.current + 1;
@@ -604,7 +623,11 @@ export function ConfigTuning({
       return;
     }
     savingRef.current = true;
+    // Arm the visual busy with the ref, not after the dialog: the file
+    // select and Browse already key on it, and a save IS in progress.
+    setBusy(true);
     const edits = editSeq.current;
+    const opensAtDialog = openSeq.current;
     const selected = await open({
       directory: true,
       multiple: false,
@@ -616,6 +639,18 @@ export function ConfigTuning({
     });
     if (typeof selected !== "string") {
       savingRef.current = false;
+      setBusy(false);
+      return;
+    }
+    // The captured configDir/file/xml/form are the write input — a browse or
+    // file change landing while the dialog was open means this save would
+    // write the OLD context and the post-write seq check would then suppress
+    // every notification, leaving a destructive tree copy silent. Abort
+    // before writing, loudly — never after.
+    if (openSeq.current !== opensAtDialog || editSeq.current !== edits) {
+      notify("The file changed while the save dialog was open — review and save again.");
+      savingRef.current = false;
+      setBusy(false);
       return;
     }
     // A loadFile already in flight would resolve under the new configDir and
@@ -918,11 +953,12 @@ export function ConfigTuning({
           {picksSessions ? (
             <SessionList
               sessions={sessions}
-              isChecked={(id) => !excluded.includes(id)}
+              isChecked={(id) => !excluded.includes(stableKeys.get(id) ?? id)}
               onCheckedChange={(id, checked) =>
-                setExcluded((current) =>
-                  checked ? current.filter((item) => item !== id) : [...current, id],
-                )
+                setExcluded((current) => {
+                  const key = stableKeys.get(id) ?? id;
+                  return checked ? current.filter((item) => item !== key) : [...current, key];
+                })
               }
             />
           ) : null}
