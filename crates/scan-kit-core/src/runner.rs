@@ -334,6 +334,7 @@ pub fn runner_view(status: &Value, connected: bool, has_plan: bool) -> Value {
     json!({
         "connected": connected,
         "state": if state.is_empty() { "—".into() } else { state.to_ascii_uppercase() },
+        "combined_state": io_text(combined),
         "subtitle": if subtitle.is_empty() { parts.join("  ·  ") } else { subtitle.into() },
         "progress": progress_percent(&status[PROGRESS]),
         "point_progress": progress_percent(&status[POINT_PROGRESS]),
