@@ -2394,6 +2394,67 @@ mod tests {
     }
 
     #[test]
+    fn slab_at_300_mev_transports_and_closes_the_ledger() {
+        // The extended nuclear tables' whole point: a 300 MeV beam must
+        // transport with nuclear physics, finite dose everywhere, and a
+        // closing energy ledger. 10 cm of water does not contain the Bragg
+        // peak (~52 cm range) — this checks the extended-domain chain end to
+        // end, not the peak shape.
+        let _gpu = super::hold_gpu();
+        let request = SlabRequest {
+            medium: "water".into(),
+            x: vec![0.0],
+            y: vec![0.0],
+            sx: vec![2.0],
+            sy: vec![2.0],
+            energy: vec![300.0],
+            protons: vec![1.0e6],
+            histories: 2_000,
+            seed: 1,
+            spread_pct: 1.0,
+            wet_mm: 0.0,
+            depth_mm: 100.0,
+            voxel_mm: 1.0,
+            origin: [-12.0, -12.0, -100.0],
+            shape: [24, 24, 100],
+        };
+        match run_mc(&McJob::Slab(request)) {
+            Err(ComputeError::NoAdapter) => {
+                eprintln!("skipped: no GPU adapter");
+            }
+            Err(err) => panic!("{err}"),
+            Ok(result) => {
+                let volume = &result.volume;
+                let mut any_nan = false;
+                let mut total = 0.0f32;
+                for z in 0..volume.shape[2] {
+                    for y in 0..volume.shape[1] {
+                        for x in 0..volume.shape[0] {
+                            let d = volume.get(x, y, z);
+                            any_nan |= !d.is_finite();
+                            total += d;
+                        }
+                    }
+                }
+                assert!(!any_nan, "non-finite dose in the extended domain");
+                assert!(total > 0.0, "no dose deposited at 300 MeV");
+                // Dose must reach the distal end — a 300 MeV beam shoots
+                // through 10 cm of water.
+                let distal = volume.get(12, 12, 0);
+                assert!(distal > 0.0, "no distal dose — transport died early");
+                let incident = result.ledger[0];
+                let accounted: f32 = result.ledger[1..].iter().sum();
+                assert!(incident > 0.0);
+                assert!(
+                    (incident - accounted).abs() / incident < 0.15,
+                    "ledger {incident} vs accounted {accounted} {:?}",
+                    result.ledger
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shader_table_offsets_match_the_packed_layout() {
         // The transport WGSL bakes the table-region offsets as constants. A
         // regenerated npz shifts every region after the media block — if the
