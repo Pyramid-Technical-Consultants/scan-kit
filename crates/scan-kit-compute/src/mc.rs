@@ -2430,6 +2430,7 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
     fn slab_launch_rejects_negative_spread() {
         // A negative sigma is not zero spread: the Gaussian is symmetric, so
         // the shader would transport the same magnitude tail the gate never
@@ -2444,7 +2445,6 @@ mod tests {
         assert!(err.to_string().contains("negative"), "{err}");
     }
 
-    #[test]
     #[test]
     fn slab_launch_rejects_non_finite_scalars() {
         // The .max() floors pass +inf through and origin goes unchecked.
