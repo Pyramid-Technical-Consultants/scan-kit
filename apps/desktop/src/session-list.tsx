@@ -2,7 +2,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { sessionColor } from "@/session-colors";
 
-export type SessionListItem = { id: string; note: string; folderId?: string };
+export type SessionListItem = { id: string; note: string; folderId?: string; library?: string };
 
 /** Colored session checkboxes. The note stays on the id's line and ellipsizes. */
 export function SessionList({

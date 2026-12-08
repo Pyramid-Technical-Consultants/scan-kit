@@ -1,7 +1,7 @@
 import { CompactSelection, type GridSelection } from "@glideapps/glide-data-grid";
 import { expect, it } from "vitest";
 
-import { selectedSessionIds, selectWholeRows } from "./grid-selection";
+import { anchorOrdering, selectedSessionIds, selectWholeRows } from "./grid-selection";
 
 function selection(
   cell: readonly [number, number],
@@ -47,4 +47,28 @@ it("leaves a selection that is already full width alone", () => {
     columns: CompactSelection.empty(),
     rows: CompactSelection.empty(),
   });
+});
+
+it("caps an over-cap highlight at the limit and reports it", () => {
+  const result = anchorOrdering(["a", "b", "c", "d", "e", "f", "g"], [], 5);
+  expect(result.ids).toEqual(["a", "b", "c", "d", "e"]);
+  expect(result.capped).toBe(true);
+});
+
+it("leads with clicked rows and follows with prior selections within the cap", () => {
+  const result = anchorOrdering(["b"], ["a", "b", "c"], 5);
+  expect(result.ids).toEqual(["b", "a", "c"]);
+  expect(result.capped).toBe(false);
+});
+
+it("fills remaining room with prior selections and caps overflow", () => {
+  const result = anchorOrdering(["x", "y"], ["x", "p", "q", "r", "s", "t"], 5);
+  expect(result.ids).toEqual(["x", "y", "p", "q", "r"]);
+  expect(result.capped).toBe(true);
+});
+
+it("drops duplicate and empty clicked ids before counting", () => {
+  const result = anchorOrdering(["a", "", "a", "b"], [], 5);
+  expect(result.ids).toEqual(["a", "b"]);
+  expect(result.capped).toBe(false);
 });

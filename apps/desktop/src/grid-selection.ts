@@ -63,3 +63,38 @@ export function selectWholeRows(selection: GridSelection, columnCount: number): 
     },
   };
 }
+
+/**
+ * Selection order for a row-specific action that anchors on the first id (e.g.
+ * Open in Config Tuning): the action's own rows lead, prior selections follow,
+ * and the total never exceeds `cap` — an unbounded highlight would otherwise
+ * break the downstream MAX_SELECTED invariant.
+ */
+export function anchorOrdering(
+  clickedIds: readonly string[],
+  selectedIds: readonly string[],
+  cap: number,
+): { ids: string[]; capped: boolean } {
+  const ids: string[] = [];
+  for (const id of clickedIds) {
+    if (id === "" || ids.includes(id)) {
+      continue;
+    }
+    if (ids.length >= cap) {
+      return { ids, capped: true };
+    }
+    ids.push(id);
+  }
+  let capped = false;
+  for (const id of selectedIds) {
+    if (ids.includes(id)) {
+      continue;
+    }
+    if (ids.length >= cap) {
+      capped = true;
+      break;
+    }
+    ids.push(id);
+  }
+  return { ids, capped };
+}

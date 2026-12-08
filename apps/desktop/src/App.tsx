@@ -58,6 +58,7 @@ import {
   nextSessionSelection,
   toggleListedSessions,
 } from "@/session-checks";
+import { anchorOrdering } from "@/grid-selection";
 import {
   checkPaint,
   compareRows,
@@ -1485,30 +1486,8 @@ export default function App() {
                   // Config Tuning anchors on the FIRST selected session, and
                   // this menu is row-specific — the clicked rows must lead
                   // the selection or the tab opens a different session's
-                  // config under the clicked row's label. Toggle ordering
-                  // appends behind an existing first row (and does nothing
-                  // when the rows are already selected), so neither form of
-                  // it can anchor correctly.
-                  const clicked = sessionMenu.rowIds.filter((id) => id !== "");
-                  const leading: string[] = [];
-                  for (const id of clicked) {
-                    if (!leading.includes(id)) {
-                      leading.push(id);
-                    }
-                  }
-                  let capped = false;
-                  const ids = [...leading];
-                  for (const id of selectedIds) {
-                    if (ids.includes(id)) {
-                      continue;
-                    }
-                    if (ids.length >= MAX_SELECTED) {
-                      capped = true;
-                      break;
-                    }
-                    ids.push(id);
-                  }
-                  commitSelection({ ids, capped });
+                  // config under the clicked row's label.
+                  commitSelection(anchorOrdering(sessionMenu.rowIds, selectedIds, MAX_SELECTED));
                   selectTab("Configuration Tuning");
                 }}
                 onToggleRows={() => {
@@ -1540,6 +1519,7 @@ export default function App() {
             sessions={selectedIds.map((id) => ({
               id,
               folderId: rows.find((row) => row.session_id === id)?.folder_id,
+              library: rows.find((row) => row.session_id === id)?.library,
               note: rows.find((row) => row.session_id === id)?.note ?? "",
             }))}
             selectedIds={selectedIds}
