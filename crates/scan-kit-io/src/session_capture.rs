@@ -727,7 +727,7 @@ pub fn capture(
         ),
     )?;
     count += 1;
-    count += write_termination(dir, &session_id, status, &spots, &slices)?;
+    count += write_termination(dir, &session_id, status, &spots, &slices, &mut warnings)?;
     count += write_session_meta(dir, &session_id, status, &devices)?;
     count += fetch_aux(rci_host, &devices, dir, &mut warnings, keep)?;
     // The aux phase runs ~13 GETs per device after the last recheck - the
@@ -1560,6 +1560,7 @@ fn write_termination(
     status: &Map<String, Value>,
     spots: &[(&CaptureDevice, Sheet)],
     slices: &[(&CaptureDevice, Sheet)],
+    warnings: &mut Vec<String>,
 ) -> Result<usize, String> {
     let ic_sheet = |ic: &str| -> Option<&Sheet> {
         spots
@@ -1599,7 +1600,17 @@ fn write_termination(
     let clock_seconds = rci_slice.and_then(|sheet| {
         let index = sheet.column("timestamp")?;
         let header = sheet.header.get(index)?;
-        tables::unit_seconds(tables::header_unit(header).unwrap_or("ms"))
+        let unit = tables::header_unit(header).unwrap_or("ms");
+        let factor = tables::unit_seconds(unit);
+        if factor.is_none() {
+            // Omission must not be silent in a compliance artifact — the
+            // reader cannot otherwise tell "no timing rows" from "a unit
+            // we could not convert".
+            warnings.push(format!(
+                "timing omitted from termination_summary.txt — unsupported timestamp unit {unit:?}"
+            ));
+        }
+        factor
     });
     let ticks = rci_slice
         .map(|sheet| column_values(sheet, "timestamp"))
@@ -1998,7 +2009,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sk_eunknown_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let status = Map::new();
-        write_termination(&dir, "sess", &status, &[], &[]).unwrap();
+        write_termination(&dir, "sess", &status, &[], &[], &mut Vec::new()).unwrap();
         let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
         let line = text
             .lines()
@@ -2043,7 +2054,7 @@ mod tests {
             ));
             let slices = vec![(&dev, sheet)];
             let status = Map::new();
-            write_termination(&dir, "sess", &status, &[], &slices).unwrap();
+            write_termination(&dir, "sess", &status, &[], &slices, &mut Vec::new()).unwrap();
             let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
             let beam_line = text
                 .lines()
@@ -2063,6 +2074,29 @@ mod tests {
                 2.0 * expect
             );
         }
+    }
+
+    #[test]
+    fn an_unconvertible_timestamp_unit_warns_instead_of_vanishing() {
+        // The timing lines are correctly omitted for a unit we cannot
+        // convert — but silence in a compliance artifact is its own defect:
+        // the reader cannot tell "no timing rows" from "dropped timing".
+        let dir = std::env::temp_dir().join(format!("sk_clock_warn_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dev = device("RCI");
+        let sheet = sheet(&"timestamp(ticks),c_beamI
+0,1
+1,1
+2,0
+".to_string());
+        let slices = vec![(&dev, sheet)];
+        let status = Map::new();
+        let mut warnings = Vec::new();
+        write_termination(&dir, "sess", &status, &[], &slices, &mut warnings).unwrap();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("ticks")),
+            "omission must be announced: {warnings:?}"
+        );
     }
 
     #[test]
@@ -2088,7 +2122,7 @@ mod tests {
         );
         let spots = vec![(&dev, sheet)];
         let status = Map::new();
-        write_termination(&dir, "sess", &status, &spots, &[]).unwrap();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
         let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
         let target_line = text
             .lines()
@@ -2119,7 +2153,7 @@ mod tests {
         );
         let spots = vec![(&dev, sheet)];
         let status = Map::new();
-        write_termination(&dir, "sess", &status, &spots, &[]).unwrap();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
         let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
         let dose_line = text
             .lines()
