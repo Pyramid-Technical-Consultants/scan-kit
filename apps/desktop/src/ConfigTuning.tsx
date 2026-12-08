@@ -204,8 +204,17 @@ export function ConfigTuning({
   // Exclusions key on stable identity: display ids reshuffle when duplicate
   // sessions are discovered, and a key change must not silently re-include
   // a session the user excluded.
+  // The composite matters: folder_id is unique only within one library, so
+  // two libraries holding a same-named session must not collapse into one
+  // exclusion key.
   const stableKeys = useMemo(
-    () => new Map(sessions.map((item) => [item.id, item.folderId ?? item.id])),
+    () =>
+      new Map(
+        sessions.map((item) => [
+          item.id,
+          item.folderId == null ? item.id : `${item.library ?? ""}\u0000${item.folderId}`,
+        ]),
+      ),
     [sessions],
   );
   const tones = useMemo(() => toneColors(), []);
@@ -362,6 +371,12 @@ export function ConfigTuning({
   }, [active, folder, anchorId]);
 
   useEffect(() => {
+    // Same visibility rule as the open effect: a hidden tab must not spend
+    // backend compute or raise context-less error toasts. Activation re-runs
+    // the preview with the then-current inputs.
+    if (!active) {
+      return;
+    }
     const mine = previewGen.current + 1;
     previewGen.current = mine;
     if (previewRequest == null) {
@@ -440,7 +455,7 @@ export function ConfigTuning({
       cancel = true;
       window.clearTimeout(timer);
     };
-  }, [previewRequest, previewRedo]);
+  }, [active, previewRequest, previewRedo]);
 
   function clearEditor() {
     setXml("");
@@ -687,8 +702,13 @@ export function ConfigTuning({
         files: [{ rel: file, xml: nextXml }],
       });
       // Same guard after the awaits — an edit landing during apply/save must
-      // not have its dirty flag cleared by the older snapshot.
+      // not have its dirty flag cleared by the older snapshot. The copy has
+      // already committed at this point, so say so: silence would read as
+      // either success or nothing happening, and both are wrong.
       if (seq !== openSeq.current || editSeq.current !== edits) {
+        notify(
+          "Configuration copied, but a change made during the save is not in it — review the saved folder and save again.",
+        );
         return;
       }
       setConfigDir(selected);
@@ -785,6 +805,7 @@ export function ConfigTuning({
                 variant="outline"
                 size="sm"
                 pressed={hideUnused}
+                disabled={busy}
                 aria-label="Hide unused map2map XML"
                 title="Hide unused map2map XML"
                 onPressedChange={(next) => void toggleHide(next)}
