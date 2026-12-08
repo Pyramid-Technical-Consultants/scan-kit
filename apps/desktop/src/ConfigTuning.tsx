@@ -604,7 +604,11 @@ export function ConfigTuning({
       return;
     }
     savingRef.current = true;
+    // Arm the visual busy with the ref, not after the dialog: the file
+    // select and Browse already key on it, and a save IS in progress.
+    setBusy(true);
     const edits = editSeq.current;
+    const opensAtDialog = openSeq.current;
     const selected = await open({
       directory: true,
       multiple: false,
@@ -616,6 +620,18 @@ export function ConfigTuning({
     });
     if (typeof selected !== "string") {
       savingRef.current = false;
+      setBusy(false);
+      return;
+    }
+    // The captured configDir/file/xml/form are the write input — a browse or
+    // file change landing while the dialog was open means this save would
+    // write the OLD context and the post-write seq check would then suppress
+    // every notification, leaving a destructive tree copy silent. Abort
+    // before writing, loudly — never after.
+    if (openSeq.current !== opensAtDialog || editSeq.current !== edits) {
+      notify("The file changed while the save dialog was open — review and save again.");
+      savingRef.current = false;
+      setBusy(false);
       return;
     }
     // A loadFile already in flight would resolve under the new configDir and
