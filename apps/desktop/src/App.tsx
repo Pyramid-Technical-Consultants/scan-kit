@@ -1519,6 +1519,7 @@ export default function App() {
         </TabsContent>
         <TabsContent value="Configuration Tuning" keepMounted className="flex min-h-0 flex-col overflow-hidden">
           <ConfigTuning
+            active={tab === "Configuration Tuning"}
             folder={folder ?? ""}
             sessions={selectedIds.map((id) => ({
               id,

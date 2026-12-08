@@ -148,9 +148,11 @@ export function ConfigTuning({
   folder,
   sessions,
   selectedIds,
+  active,
 }: {
   folder: string;
   sessions: readonly SessionListItem[];
+  active: boolean;
   selectedIds: string[];
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -295,6 +297,14 @@ export function ConfigTuning({
   }, []);
 
   useEffect(() => {
+    // The tab is permanently mounted — reacting to library selection while
+    // hidden meant context-less discard confirms, error toasts for sessions
+    // without configs, and the remembered folder silently replaced. Only a
+    // visible tab responds; activation itself re-runs the effect with the
+    // then-current anchor.
+    if (!active) {
+      return;
+    }
     const seq = ++openSeq.current;
     let cancel = false;
     // Open the config for a session actually in the run — an excluded
@@ -340,7 +350,7 @@ export function ConfigTuning({
     return () => {
       cancel = true;
     };
-  }, [folder, anchorId]);
+  }, [active, folder, anchorId]);
 
   useEffect(() => {
     const mine = previewGen.current + 1;
