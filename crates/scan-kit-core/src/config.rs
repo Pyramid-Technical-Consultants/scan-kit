@@ -394,8 +394,12 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
 fn split_id(id: &str) -> Result<(Vec<usize>, String), String> {
     let (path, which) = if let Some((path, attr)) = id.split_once('@') {
         (path, format!("@{attr}"))
-    } else if let Some((path, _)) = id.split_once("#text") {
+    } else if let Some(path) = id.strip_suffix("#text") {
         (path, "#text".to_owned())
+    } else if id.contains("#text") {
+        // #text is a suffix, not a prefix: 0#textjunk or 0#text#row are
+        // malformed, not text writes.
+        return Err(format!("bad field id {id}"));
     } else if let Some((path, _)) = id.split_once('#') {
         (path, String::new())
     } else {
@@ -1041,5 +1045,11 @@ mod tests {
         assert!(err.contains("bad field id"), "{err}");
         let err = write_field(&mut root, "0#bogus", "x").unwrap_err();
         assert!(err.contains("bad field id"), "{err}");
+        // #text is an exact suffix — prefix-permissive parsing used to treat
+        // these as text writes.
+        for malformed in ["0#textjunk", "0#text#row", "0#text#text"] {
+            let err = write_field(&mut root, malformed, "x").unwrap_err();
+            assert!(err.contains("bad field id"), "{malformed}: {err}");
+        }
     }
 }
