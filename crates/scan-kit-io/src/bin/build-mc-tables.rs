@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use scan_kit_io::npz;
 
 const N_AVO: f64 = 6.0221415e23;
-const INTERP_BINS: usize = 250; // ceil(250 / INTERP_BIN), INTERP_BIN = 1 MeV
+const INTERP_BINS: usize = 330; // ceil(330 / INTERP_BIN), INTERP_BIN = 1 MeV — extended tables, see docs/software/nuclear-data-extension.md
 const PSTAR_BIN: f64 = 0.5;
 const ICRU_ANGLES: [f64; 13] = [
     0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 90.0, 110.0, 130.0, 150.0, 180.0,
@@ -541,7 +541,15 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let root = Root::find()?;
-    let materials = root.mcsquare.join("Materials");
+    // The extended tree mirrors Materials with the ICRU nuclear files continued
+    // to 330 MeV (extend-mc-nuclear); prefer it when present so the pack carries
+    // the extended physics.
+    let extended = root.mcsquare.parent().unwrap().join("mcsquare-extended/Materials");
+    let materials = if extended.join("Water").is_dir() {
+        extended
+    } else {
+        root.mcsquare.join("Materials")
+    };
     let ids = material_ids(&materials)?;
     let media = media(&root, &ids)?;
 

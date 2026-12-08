@@ -137,12 +137,13 @@ pub(crate) fn hold_gpu() -> std::sync::MutexGuard<'static, ()> {
 const QUANTUM_MEV: f64 = 1e-4;
 
 /// Highest valid proton energy (MeV) for the nuclear-interaction model.
-/// The cross-section tables stop at 250 MeV and the shader mirrors
+/// The cross-section tables stop at 330 MeV (extended — see
+/// docs/software/nuclear-data-extension.md) and the shader mirrors
 /// MCsquare's wrap-to-zero quirk above it, so past this energy every
-/// nuclear interaction silently vanishes and the dose redistributes
+/// past the table edge the nuclear index clamps — the gate keeps physics honest
 /// spatially. Energies are Gaussian-sampled, so validation uses a
 /// 6-sigma margin: the residual tail beyond it is ~1e-9 of histories.
-const NUCLEAR_CEILING_MEV: f64 = 249.0;
+const NUCLEAR_CEILING_MEV: f64 = 329.0;
 
 const MEV_TO_J: f64 = 1.602176634e-13;
 
@@ -2393,37 +2394,71 @@ mod tests {
     }
 
     #[test]
+    fn shader_table_offsets_match_the_packed_layout() {
+        // The transport WGSL bakes the table-region offsets as constants. A
+        // regenerated npz shifts every region after the media block — if the
+        // constants drift the transport reads garbage with no error, so pin
+        // them against the packed layout here.
+        let tables = mc_tables();
+        let wgsl_const = |name: &str| -> i32 {
+            let needle = format!("const {name}: i32 = ");
+            let at = TRANSPORT.find(&needle).unwrap_or_else(|| panic!("{name} missing from the shader"));
+            TRANSPORT[at + needle.len()..]
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} not an i32"))
+        };
+        for (name, offset) in tables.float_offsets.iter().chain(tables.int_offsets.iter()) {
+            assert_eq!(
+                wgsl_const(name),
+                *offset,
+                "{name}: shader constant disagrees with the packed npz layout — regenerate the tables or fix the shader"
+            );
+        }
+        // The media stride and table sizes bake in too.
+        let width = 6i32;
+        let stop_bins = 801i32;
+        let nuc_bins = 330i32;
+        assert_eq!(wgsl_const("M_STOP"), 3 + width);
+        assert_eq!(wgsl_const("M_NUC"), 3 + width + stop_bins);
+        assert_eq!(wgsl_const("M_STRIDE"), 3 + width + stop_bins + nuc_bins);
+        assert_eq!(wgsl_const("NUC_BINS"), nuc_bins);
+    }
+
+    #[test]
     fn slab_launch_rejects_energy_beyond_the_nuclear_tables() {
-        // The nuclear cross-section tables end at 250 MeV and the shader
-        // wraps the index to zero past 249 — transport there silently runs
-        // without nuclear physics. Energies sample as mean + sigma*gauss,
-        // so the gate is spread-aware.
-        // A nominal 300 MeV beam is invalid however narrow.
+        // The nuclear cross-section tables end at 330 MeV (extended — see
+        // docs/software/nuclear-data-extension.md). Energies sample as
+        // mean + sigma*gauss, so the gate is spread-aware.
+        // A nominal 340 MeV beam is invalid however narrow.
         let err = slab_launch(&SlabRequest {
-            energy: vec![300.0],
+            energy: vec![340.0],
             spread_pct: 0.0,
             ..slab(1)
         })
         .err()
-        .expect("300 MeV must be rejected");
+        .expect("340 MeV must be rejected");
         assert!(err.to_string().contains("nuclear"), "{err}");
-        // 240 MeV at 1% spread reaches 254.4 MeV at +6 sigma — rejected.
+        // 320 MeV at 1% spread reaches 339.2 MeV at +6 sigma — rejected.
         assert!(slab_launch(&SlabRequest {
-            energy: vec![240.0],
+            energy: vec![320.0],
             spread_pct: 1.0,
             ..slab(1)
         })
         .is_err());
-        // Clinical beams pass: 230 MeV at 1% reaches only 243.8.
+        // The 300 MeV design target passes: at 1% reaches only 318.
         assert!(slab_launch(&SlabRequest {
-            energy: vec![230.0],
+            energy: vec![300.0],
             spread_pct: 1.0,
             ..slab(1)
         })
         .is_ok());
-        // A monoenergetic 248.9 MeV beam stays inside the valid domain.
+        // A monoenergetic 328.9 MeV beam stays inside the valid domain.
         assert!(slab_launch(&SlabRequest {
-            energy: vec![248.9],
+            energy: vec![328.9],
             spread_pct: 0.0,
             ..slab(1)
         })
