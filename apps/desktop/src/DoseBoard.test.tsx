@@ -4,6 +4,13 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { DoseBoard } from "./DoseBoard";
 
+const freed: unknown[] = [];
+vi.mock("@/plot-host", () => ({
+  freePlotter: (plot: unknown) => {
+    freed.push(plot);
+  },
+}));
+
 let root: Root | null = null;
 
 afterEach(() => {
@@ -89,6 +96,77 @@ it("tries a canvas again after its plot failed to open", async () => {
         callback([], {} as ResizeObserver);
       }
     });
+    expect(ready.sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  } finally {
+    globalThis.ResizeObserver = realObserver;
+    rectSpy.mockRestore();
+  }
+});
+
+
+it("frees a plot whose initial setup traps so the retry opens fresh", async () => {
+  const resized: ResizeObserverCallback[] = [];
+  const realObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback: ResizeObserverCallback) {
+      resized.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => new DOMRect(0, 0, 200, 100));
+  // The first plot traps in its initial resize — a fatal wasm error. It must
+  // be freed and never assigned to the slot, so the retry acquires a fresh
+  // plot instead of resurrecting the zombie.
+  const trapped = {
+    solo: () => undefined,
+    resize: () => {
+      throw new Error("unreachable executed");
+    },
+  };
+  const healthy = { solo: () => undefined, resize: () => undefined };
+  let acquisitions = 0;
+  const plots = { current: [null, null, null, null, null, null] };
+  const ready: number[] = [];
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <DoseBoard
+          shown
+          controls={[]}
+          resolved={{}}
+          plots={plots}
+          acquire={async () => {
+            acquisitions += 1;
+            return (acquisitions <= 6 ? trapped : healthy) as never;
+          }}
+          release={() => undefined}
+          onChange={() => undefined}
+          onAction={() => undefined}
+          onReady={(panel) => ready.push(panel)}
+          onInput={() => undefined}
+          onError={() => undefined}
+          renderChoice={() => null}
+        />,
+      );
+    });
+    expect(freed.length).toBeGreaterThan(0);
+    expect(freed).toContain(trapped);
+    expect(plots.current.every((slot) => slot == null)).toBe(true);
+    expect(ready).toEqual([]);
+    const before = acquisitions;
+    await act(async () => {
+      for (const callback of resized) {
+        callback([], {} as ResizeObserver);
+      }
+    });
+    expect(acquisitions).toBeGreaterThan(before);
     expect(ready.sort()).toEqual([0, 1, 2, 3, 4, 5]);
   } finally {
     globalThis.ResizeObserver = realObserver;
