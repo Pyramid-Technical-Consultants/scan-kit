@@ -13,7 +13,7 @@ use scan_kit_io::{calibration::CtCalibration, BeamModel};
 
 use crate::cases::{PatientCase, CROP_FRAC, CROP_MARGIN, EV_PER_G_TO_GY, SEED};
 use crate::mcsquare::{
-    crop_box, crop_vol, materials_dir, mhd_spacing, pyfloat, read_mhd, repo_root, write_mhd,
+    crop_box, crop_vol, materials_dir_extended, mhd_spacing, pyfloat, read_mhd, repo_root, write_mhd,
     write_text, TempDir,
 };
 
@@ -387,7 +387,7 @@ pub fn run_mcsquare_patient(
     let done = Command::new(exe)
         .arg("config.txt")
         .current_dir(work)
-        .env("MCsquare_Materials_Dir", materials_dir())
+        .env("MCsquare_Materials_Dir", materials_dir_extended())
         .output()
         .map_err(|err| err.to_string())?;
     let out = work.join("Outputs");

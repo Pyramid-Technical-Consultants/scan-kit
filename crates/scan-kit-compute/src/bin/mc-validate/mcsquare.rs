@@ -411,7 +411,7 @@ pub fn run_mcsquare(
     let done = Command::new(exe)
         .arg("config.txt")
         .current_dir(work)
-        .env("MCsquare_Materials_Dir", materials_dir())
+        .env("MCsquare_Materials_Dir", materials_dir_extended())
         .output()
         .map_err(|err| err.to_string())?;
     let dose_path = work.join("Outputs/Dose.mhd");

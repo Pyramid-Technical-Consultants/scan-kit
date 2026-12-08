@@ -487,7 +487,7 @@ fn icru_mixture(el: &Element, e: f64) -> f64 {
     total
 }
 
-/// MCsquare `Interp_Nuclear_Cross_section` on 1 MeV bins 0..249.
+/// MCsquare `Interp_Nuclear_Cross_section` on 1 MeV bins 0..INTERP_BINS-1.
 fn interp_total(props: &Props, elements: &BTreeMap<String, Element>) -> Vec<f64> {
     (0..INTERP_BINS)
         .map(|j| {

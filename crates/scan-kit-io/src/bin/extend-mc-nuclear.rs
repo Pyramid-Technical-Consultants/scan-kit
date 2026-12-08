@@ -18,7 +18,13 @@ use std::fs;
 use std::path::Path;
 
 /// Extension grid points past the 250 MeV data boundary (MeV).
-const EXTEND_TO: [f64; 3] = [270.0, 300.0, 330.0];
+/// 5 MeV spacing — the original grid cadence near the boundary, so both
+/// implementations' row-sampling interpolation behaves the same way in the
+/// extension as it does in the measured region.
+const EXTEND_TO: [f64; 16] = [
+    255.0, 260.0, 265.0, 270.0, 275.0, 280.0, 285.0, 290.0, 295.0, 300.0, 305.0, 310.0, 315.0,
+    320.0, 325.0, 330.0,
+];
 /// Recoil energy fraction never extrapolates below this floor.
 const RECOIL_FLOOR: f64 = 0.005;
 

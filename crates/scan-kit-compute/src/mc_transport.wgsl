@@ -1,19 +1,19 @@
 const M_BASE: i32 = 0;
 const F_EA: i32 = 35340;
 const F_ELE: i32 = 35348;
-const F_ELS: i32 = 35663;
-const F_ELC: i32 = 35978;
-const F_INE: i32 = 47318;
-const F_INS: i32 = 47641;
-const F_INM: i32 = 47964;
-const F_INR: i32 = 48933;
-const F_SE: i32 = 49256;
-const F_SD: i32 = 86279;
-const F_SDD: i32 = 123302;
+const F_ELS: i32 = 35754;
+const F_ELC: i32 = 36160;
+const F_INE: i32 = 50776;
+const F_INS: i32 = 51190;
+const F_INM: i32 = 51604;
+const F_INR: i32 = 52846;
+const F_SE: i32 = 53260;
+const F_SD: i32 = 101476;
+const F_SDD: i32 = 149692;
 const I_M: i32 = 0;
 const I_EL: i32 = 248;
 const I_RS: i32 = 288;
-const I_RN: i32 = 1257;
+const I_RN: i32 = 1530;
 const M_STRIDE: i32 = 1140;
 const M_RHO: i32 = 0;
 const M_NEL: i32 = 1;
@@ -756,7 +756,7 @@ fn nuclear(m: i32, p: ptr<function, Particle>, alive: ptr<function, bool>, lost:
             // MCsquare quirk: no proton-proton elastic below 10 MeV.
             if (E > 10.0) { cs += f * pp_sigma(E); }
             if (r <= cs) { return elastic_pp(p); }
-        } else if (E > 7.0 && E < 249.0) {
+        } else if (E > 7.0 && E < f32(NUC_BINS - 1)) {
             let base = I[I_EL + 5 * e + 1];
             let ie = bsearch(E, F_ELE + base, I[I_EL + 5 * e + 2]);
             cs += f * lerp(E, F[F_ELE + base + ie], F[F_ELE + base + ie + 1], F[F_ELS + base + ie], F[F_ELS + base + ie + 1]);
