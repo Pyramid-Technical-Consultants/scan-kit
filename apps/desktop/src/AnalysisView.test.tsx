@@ -9,7 +9,7 @@ import { logLines } from "./debug-log";
 import { PageLoad } from "./page-load";
 import { sessionColor } from "./session-colors";
 
-const { followPlot, paintPlot, plotBrick, plotFail, plotFrames, plotGate, plotInits, plotRecords } = vi.hoisted(() => {
+const { followPlot, paintPlot, plotBrick, plotTrap, plotFail, plotFrames, plotGate, plotInits, plotRecords } = vi.hoisted(() => {
   let ready: Promise<void> = Promise.resolve();
   let release: () => void = () => {};
   return {
@@ -32,6 +32,7 @@ const { followPlot, paintPlot, plotBrick, plotFail, plotFrames, plotGate, plotIn
     }[],
     plotFail: { at: 0, loads: 0 },
     plotBrick: { on: false },
+    plotTrap: { doseAction: false, doseCursor: false, resize: false },
     plotGate: {
       wait: () => ready,
       hold: () => {
@@ -273,16 +274,29 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
           }
           record.renders += 1;
         },
-        resize: () => undefined,
+        resize: () => {
+          if (plotTrap.resize) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+        },
         set_chrome: () => undefined,
         hover: () => null,
         frames: () => plotFrames(),
-        dose_action: () => undefined,
+        dose_action: () => {
+          if (plotTrap.doseAction) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+        },
         set_line: () => true,
         solo: (panel: number) => {
           record.panel = panel;
         },
-        dose_cursor: () => record.cursor,
+        dose_cursor: () => {
+          if (plotTrap.doseCursor) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+          return record.cursor;
+        },
         set_dose_cursor: (x: number, y: number, z: number) => {
           record.cursor = [x, y, z];
         },
@@ -325,6 +339,9 @@ afterEach(() => {
   plotFail.at = 0;
   plotFail.loads = 0;
   plotBrick.on = false;
+  plotTrap.doseAction = false;
+  plotTrap.doseCursor = false;
+  plotTrap.resize = false;
   plotFrames.mockReset();
   plotFrames.mockReturnValue("[]");
   plotGate.reset();
@@ -1197,6 +1214,143 @@ it("serializes plot starts across analysis remounts", async () => {
   }
 });
 
+it("retires a dose cell whose dose action or cursor traps instead of throwing uncaught", async () => {
+  const box = { width: 0, height: 0 };
+  const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: box.width,
+        bottom: box.height,
+        width: box.width,
+        height: box.height,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect,
+  );
+  const previousRatio = window.devicePixelRatio;
+  Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+  const queued: ResizeObserverCallback[] = [];
+  const PreviousObserver = globalThis.ResizeObserver;
+  class RecordingObserver {
+    constructor(callback: ResizeObserverCallback) {
+      queued.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = RecordingObserver as unknown as typeof ResizeObserver;
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command !== "scan_kit_poll") {
+      throw new Error(command);
+    }
+    const header = {
+      title: "Volumetric",
+      controls: [
+        { id: "cell0", label: "View", group: "Cell", options: ["Axial", "3D"], value: "Axial" },
+        { id: "cell1", label: "View", group: "Cell", options: ["Coronal", "3D"], value: "Coronal" },
+        { id: "cell2", label: "View", group: "Cell", options: ["Sagittal", "3D"], value: "Sagittal" },
+        { id: "cell3", label: "View", group: "Cell", options: ["Axial", "3D"], value: "3D" },
+        { id: "plot0", label: "Plot", group: "Plot", options: ["Depth Dose", "DVH"], value: "Depth Dose" },
+        { id: "plot1", label: "Plot", group: "Plot", options: ["Lateral Profile", "DVH"], value: "Lateral Profile" },
+      ],
+      table: null,
+      samples: [],
+      panels: [{}],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(header));
+    const bytes = new Uint8Array(4 + json.length);
+    new DataView(bytes.buffer).setUint32(0, json.length, true);
+    bytes.set(json, 4);
+    return pollFrame(bytes);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    box.width = 400;
+    box.height = 300;
+    await act(async () => {
+      for (const callback of queued) {
+        callback([], {} as ResizeObserver);
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(plotRecords).toHaveLength(6);
+
+    // A fatal trap out of dose_action retires the cell instead of escaping
+    // the click handler uncaught.
+    plotTrap.doseAction = true;
+    const rotate = host.querySelector("[aria-label='Rotate 90 degrees']");
+    expect(rotate).not.toBeNull();
+    await act(async () => {
+      rotate?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+    const crashesBefore =
+      logLines().filter((line) => line.includes("unsafe aliasing")).length;
+    plotTrap.doseAction = false;
+
+    // A fatal trap out of dose_cursor during cursor sync retires the dragging
+    // cell — the pointer handler does not throw uncaught either.
+    plotTrap.doseCursor = true;
+    const canvas = host.querySelectorAll("canvas")[1];
+    await act(async () => {
+      canvas?.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: 20, clientY: 20 }),
+      );
+      canvas?.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 1,
+          clientX: 28,
+          clientY: 24,
+          movementX: 8,
+          movementY: 4,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const crashes = logLines().filter((line) => line.includes("unsafe aliasing")).length;
+    expect(crashes).toBeGreaterThan(crashesBefore);
+  } finally {
+    rectSpy.mockRestore();
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: previousRatio });
+    globalThis.ResizeObserver = PreviousObserver;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
 it("retires a trapped plot instead of hammering it every frame", async () => {
   const host = document.createElement("div");
   document.body.append(host);
@@ -1240,6 +1394,57 @@ it("retires a trapped plot instead of hammering it every frame", async () => {
     expect(retired).toBeLessThanOrEqual(before + 1);
   } finally {
     restoreBox();
+  }
+});
+
+it("retires a plot whose resize traps instead of throwing out of the observer", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  const queued: ResizeObserverCallback[] = [];
+  const PreviousObserver = globalThis.ResizeObserver;
+  class RecordingObserver {
+    constructor(callback: ResizeObserverCallback) {
+      queued.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = RecordingObserver as unknown as typeof ResizeObserver;
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="bins"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(plotRecords.length).toBeGreaterThan(0);
+    expect(queued.length).toBeGreaterThan(0);
+    // A fatal trap out of resize must retire the plot and report — not escape
+    // the ResizeObserver callback uncaught.
+    plotTrap.resize = true;
+    await act(async () => {
+      for (const callback of queued) {
+        callback([], {} as ResizeObserver);
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(logLines().join("\n")).toContain("unsafe aliasing");
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+  } finally {
+    plotTrap.resize = false;
+    restoreBox();
+    globalThis.ResizeObserver = PreviousObserver;
   }
 });
 

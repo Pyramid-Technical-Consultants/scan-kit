@@ -25,6 +25,9 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
     }
     try {
       plot.render();
+      // A clean render proves the instance recovered — clear the overlay a
+      // previous trap left up.
+      setRuntimeError(null);
     } catch (reason) {
       if (isPlotFatal(reason)) {
         plotter.current = null;
@@ -126,6 +129,9 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
     }
     try {
       plot.load(bytes);
+      // fitCanvas schedules a render — and a clean render clears any stale
+      // overlay itself, so a load that renders healthy cannot leave the old
+      // error up.
       fitCanvas();
     } catch (reason) {
       if (isPlotFatal(reason)) {
