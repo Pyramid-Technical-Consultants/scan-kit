@@ -42,6 +42,12 @@ pub(crate) trait Fs {
         };
         Ok(Some(bytes.into_iter().take(max).collect()))
     }
+
+    /// List with the count of entries dropped as unparseable. Only FTP can
+    /// drop a LIST line — every other connector either parses or errors.
+    fn list_with_dropped(&mut self, path: &str) -> Result<(Vec<Item>, usize), String> {
+        Ok((self.list(path)?, 0))
+    }
 }
 
 /// ponytail: a session deeper than this is not fully copied. Raise the constant.
@@ -875,10 +881,10 @@ mod net {
 
     impl FtpFs {
         fn list_strict(&mut self, path: &str) -> Result<Vec<Item>, String> {
-            self.list_inner(path, true)
+            self.list_inner(path, true).map(|(items, _)| items)
         }
 
-        fn list_inner(&mut self, path: &str, strict: bool) -> Result<Vec<Item>, String> {
+        fn list_inner(&mut self, path: &str, strict: bool) -> Result<(Vec<Item>, usize), String> {
             // ftp.list() streams the data channel uncapped — a peer feeding
             // an endless LIST exhausts memory like an uncapped body.
             let lines = match &mut self.client {
@@ -886,85 +892,100 @@ mod net {
                 FtpClient::Tls(ftp) => list_bounded(ftp, path),
             }
             .map_err(map_ftp)?;
-            let mut items = Vec::new();
-            let mut failed = 0usize;
-            for line in &lines {
-                // A unix LIST reply can open with a "total N" banner — not
-                // an entry, and not a parse failure either: strict copies
-                // and empty dirs ("total 0") must not error on it.
-                if line.starts_with("total ")
-                    && line[6..].trim().bytes().all(|b| b.is_ascii_digit())
-                {
-                    continue;
-                }
-                // File::try_from's mlsx fallback accepts almost any string as
-                // a name - a banner or "total N" line would become a phantom
-                // entry whose read then fails mid-copy. Only feed the parser
-                // lines shaped like a posix `ls -l` or DOS LIST row.
-                let bytes = line.as_bytes();
-                let posix = bytes.len() >= 10
-                    && matches!(bytes[0], b'-' | b'b' | b'c' | b'd' | b'l' | b'p' | b's')
-                    && bytes[1..10].iter().all(|b| {
-                        matches!(b, b'r' | b'w' | b'x' | b's' | b'S' | b't' | b'T' | b'-')
-                    });
-                let dos = line.len() >= 8
-                    && line.bytes().take(8).enumerate().all(|(i, b)| match i {
-                        2 | 5 => b == b'-',
-                        _ => b.is_ascii_digit(),
-                    });
-                if !posix && !dos {
-                    failed += 1;
-                    continue;
-                }
-                let Ok(file) = suppaftp::list::File::try_from(line.as_str()) else {
-                    failed += 1;
-                    continue;
-                };
-                if file.is_symlink() {
-                    continue;
-                }
-                // Leading/trailing spaces are legal in FTP names — trimming
-                // would silently rename the entry the server reported.
-                let name = file.name();
-                if name.is_empty() || name == "." || name == ".." {
-                    continue;
-                }
-                items.push(Item {
-                    name: name.to_owned(),
-                    dir: file.is_directory(),
-                    size: file.size() as u64,
-                    mtime_ns: file
-                        .modified()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|span| i64::try_from(span.as_nanos()).unwrap_or(i64::MAX))
-                        .unwrap_or(0),
+            parse_ftp_list(&lines, path, strict)
+        }
+    }
+
+    /// Parse the lines of one LIST reply into entries plus the count of
+    /// lines that would not parse. Non-strict callers tolerate a partial
+    /// reply but must see the drop count — a dropped line is a live entry
+    /// hidden from whatever the listing feeds.
+    pub(crate) fn parse_ftp_list(
+        lines: &[String],
+        path: &str,
+        strict: bool,
+    ) -> Result<(Vec<Item>, usize), String> {
+        let mut items = Vec::new();
+        let mut failed = 0usize;
+        for line in lines {
+            // A unix LIST reply can open with a "total N" banner — not
+            // an entry, and not a parse failure either: strict copies
+            // and empty dirs ("total 0") must not error on it.
+            if line.starts_with("total ") && line[6..].trim().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            // File::try_from's mlsx fallback accepts almost any string as
+            // a name - a banner or "total N" line would become a phantom
+            // entry whose read then fails mid-copy. Only feed the parser
+            // lines shaped like a posix `ls -l` or DOS LIST row.
+            let bytes = line.as_bytes();
+            let posix = bytes.len() >= 10
+                && matches!(bytes[0], b'-' | b'b' | b'c' | b'd' | b'l' | b'p' | b's')
+                && bytes[1..10]
+                    .iter()
+                    .all(|b| matches!(b, b'r' | b'w' | b'x' | b's' | b'S' | b't' | b'T' | b'-'));
+            let dos = line.len() >= 8
+                && line.bytes().take(8).enumerate().all(|(i, b)| match i {
+                    2 | 5 => b == b'-',
+                    _ => b.is_ascii_digit(),
                 });
+            if !posix && !dos {
+                failed += 1;
+                continue;
             }
-            // Every line unparseable means the whole reply format went
-            // unrecognized - an empty Vec would read as an empty directory
-            // and let discovery prune every session row blind.
-            if !lines.is_empty() && failed == lines.len() {
-                return Err(format!("unparseable LIST reply for {path}"));
+            let Ok(file) = suppaftp::list::File::try_from(line.as_str()) else {
+                failed += 1;
+                continue;
+            };
+            if file.is_symlink() {
+                continue;
             }
-            // A copy stamps its result as complete — a single dropped line
-            // there is data loss, where discovery can tolerate it.
-            if strict && failed > 0 {
-                return Err(format!(
+            // Leading/trailing spaces are legal in FTP names — trimming
+            // would silently rename the entry the server reported.
+            let name = file.name();
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            items.push(Item {
+                name: name.to_owned(),
+                dir: file.is_directory(),
+                size: file.size() as u64,
+                mtime_ns: file
+                    .modified()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|span| i64::try_from(span.as_nanos()).unwrap_or(i64::MAX))
+                    .unwrap_or(0),
+            });
+        }
+        // Every line unparseable means the whole reply format went
+        // unrecognized - an empty Vec would read as an empty directory
+        // and let discovery prune every session row blind.
+        if !lines.is_empty() && failed == lines.len() {
+            return Err(format!("unparseable LIST reply for {path}"));
+        }
+        // A copy stamps its result as complete — a single dropped line
+        // there is data loss, where discovery marks the walk partial so
+        // delete_missing will not prune live rows.
+        if strict && failed > 0 {
+            return Err(format!(
                     "{failed} unparseable LIST line(s) for {path} - refusing to copy an incomplete listing"
                 ));
-            }
-            if items.len() > MAX_LIST_ENTRIES {
-                return Err(format!(
-                    "{path} lists {} entries - more than {MAX_LIST_ENTRIES}",
-                    items.len()
-                ));
-            }
-            Ok(items)
         }
+        if items.len() > MAX_LIST_ENTRIES {
+            return Err(format!(
+                "{path} lists {} entries - more than {MAX_LIST_ENTRIES}",
+                items.len()
+            ));
+        }
+        Ok((items, failed))
     }
 
     impl Fs for FtpFs {
         fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
+            self.list_inner(path, false).map(|(items, _)| items)
+        }
+
+        fn list_with_dropped(&mut self, path: &str) -> Result<(Vec<Item>, usize), String> {
             self.list_inner(path, false)
         }
 
@@ -1080,7 +1101,10 @@ mod net {
             }
             let stat = self.stat(path)?.ok_or_else(|| format!("missing {path}"))?;
             if stat.dir {
-                for item in self.list(path)? {
+                // A dropped LIST line would skip a live child and rmdir
+                // would then fail or, worse, the skip would go unnoticed —
+                // strict parsing fails loudly instead.
+                for item in self.list_strict(path)? {
                     // A hostile or buggy server can return names holding path
                     // separators — splicing one in deletes outside the tree.
                     if unsafe_remote_name(&item.name) {
@@ -1196,7 +1220,7 @@ mod net {
             .collect())
     }
 
-    fn stat_from_list(fs: &mut FtpFs, path: &str) -> Result<Option<Stat>, String> {
+    fn stat_from_list(fs: &mut dyn Fs, path: &str) -> Result<Option<Stat>, String> {
         let path = path.trim_end_matches('/');
         if path.is_empty() {
             return Ok(Some(Stat {
@@ -1220,18 +1244,21 @@ mod net {
                 _ => return Err(err),
             },
         };
-        for item in items {
-            // Case-folding servers (IIS FTP) may list a different case
-            // than the request sent.
-            if item.name == name || item.name.eq_ignore_ascii_case(name) {
-                return Ok(Some(Stat {
-                    dir: item.dir,
-                    size: item.size,
-                    mtime_ns: item.mtime_ns,
-                }));
-            }
-        }
-        Ok(None)
+        // Case-folding servers (IIS FTP) may list a different case
+        // than the request sent — but an exact match anywhere in the
+        // listing must win over an earlier entry that differs only by
+        // case, or a case-sensitive server's same-named sibling stats
+        // the wrong file.
+        let matched = items.iter().find(|item| item.name == name).or_else(|| {
+            items
+                .iter()
+                .find(|item| item.name.eq_ignore_ascii_case(name))
+        });
+        Ok(matched.map(|item| Stat {
+            dir: item.dir,
+            size: item.size,
+            mtime_ns: item.mtime_ns,
+        }))
     }
 
     /// `None` for a symlink — not a plain file this connector may read.
@@ -1694,6 +1721,90 @@ mod net {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        struct ListFs {
+            items: Vec<Item>,
+        }
+
+        impl Fs for ListFs {
+            fn list(&mut self, _path: &str) -> Result<Vec<Item>, String> {
+                Ok(self
+                    .items
+                    .iter()
+                    .map(|item| Item {
+                        name: item.name.clone(),
+                        dir: item.dir,
+                        size: item.size,
+                        mtime_ns: item.mtime_ns,
+                    })
+                    .collect())
+            }
+
+            fn read(&mut self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+
+            fn stat(&mut self, _path: &str) -> Result<Option<Stat>, String> {
+                Ok(None)
+            }
+
+            fn copy_to(&mut self, _path: &str, _dest: &Path) -> Result<(), String> {
+                Err("unused".into())
+            }
+
+            fn remove(&mut self, _path: &str) -> Result<(), String> {
+                Err("unused".into())
+            }
+        }
+
+        fn listed(name: &str, size: u64) -> Item {
+            Item {
+                name: name.to_owned(),
+                dir: false,
+                size,
+                mtime_ns: 0,
+            }
+        }
+
+        #[test]
+        fn stat_from_list_prefers_the_exact_case_over_an_earlier_variant() {
+            // A case-sensitive server can hold both `Sess` and `sess` — the
+            // single-pass icase match used to stat `Sess` for `sess`.
+            let mut fs = ListFs {
+                items: vec![listed("Sess", 100), listed("sess", 200)],
+            };
+            let exact = stat_from_list(&mut fs, "/root/sess").unwrap().unwrap();
+            assert_eq!(exact.size, 200);
+            // No exact spelling anywhere: the case-insensitive fallback
+            // still serves case-folding servers.
+            let folded = stat_from_list(&mut fs, "/root/SESS").unwrap().unwrap();
+            assert_eq!(folded.size, 100);
+            assert!(stat_from_list(&mut fs, "/root/absent").unwrap().is_none());
+        }
+
+        #[test]
+        fn parse_ftp_list_counts_dropped_lines_and_strict_refuses_them() {
+            let lines = vec![
+                "total 2".to_owned(),
+                "-rw-r--r-- 1 user group 1234 Nov 5 13:46 example.txt".to_owned(),
+                "drwxr-xr-x 2 user group 4096 Nov 5 13:46 subdir".to_owned(),
+                "this line is not a listing entry at all".to_owned(),
+            ];
+            let (items, failed) = parse_ftp_list(&lines, "/x", false).unwrap();
+            // The banner is neither an entry nor a failure; the noise line
+            // is one drop out of four.
+            assert_eq!(failed, 1);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].name, "example.txt");
+            assert!(!items[0].dir);
+            assert_eq!(items[0].size, 1234);
+            assert!(items[1].dir);
+            assert!(parse_ftp_list(&lines, "/x", true).is_err());
+            // Every line noise is an unrecognized reply format, not an
+            // empty directory.
+            let noise = vec!["noise".to_owned(), "more noise".to_owned()];
+            assert!(parse_ftp_list(&noise, "/x", false).is_err());
+        }
 
         #[test]
         fn listing_facts_and_base64_cover_the_helpers() {
