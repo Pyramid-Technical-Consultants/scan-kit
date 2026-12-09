@@ -8,6 +8,11 @@ const NPZ: &[u8] = include_bytes!("../../../assets/mc_materials.npz");
 
 #[derive(Clone, Debug)]
 pub struct McTables {
+    /// Offset of each region in `floats`/`ints`, keyed by the shader constant
+    /// name — the transport WGSL bakes these by hand, and a regenerated npz
+    /// must not drift from them silently.
+    pub float_offsets: Vec<(&'static str, i32)>,
+    pub int_offsets: Vec<(&'static str, i32)>,
     pub floats: Vec<f32>,
     pub ints: Vec<i32>,
     pub media: Vec<String>,
@@ -71,7 +76,7 @@ fn pack() -> Result<McTables, String> {
     // with a different layout must fail here, not misalign every table read.
     if width != 6
         || stop_bins != 801
-        || nuc_bins != 250
+        || nuc_bins != 330
         || media.first().map(|name| name.as_str()) != Some("water")
     {
         return Err("material table layout doesn't match the shader's baked offsets".into());
@@ -156,7 +161,44 @@ fn pack() -> Result<McTables, String> {
     let spr = (0..nm)
         .map(|row| (stop[row * stop_bins + bin] / water) as f32)
         .collect();
+    // Region layout, in the order pack() concatenates the float tables — each
+    // shader constant marks where its region starts. count() is the flat
+    // element count, so 2-D tables (el_cdf, in_mult, sec_cDD) size correctly.
+    let mut float_offsets = vec![("F_EA", (nm * stride) as i32)];
+    let mut cursor = nm * stride;
+    for (name, key) in [
+        ("F_ELE", "e_A"),
+        ("F_ELS", "el_E"),
+        ("F_ELC", "el_sigma"),
+        ("F_INE", "el_cdf"),
+        ("F_INS", "in_E"),
+        ("F_INM", "in_sigma"),
+        ("F_INR", "in_mult"),
+        ("F_SE", "in_recoil"),
+        ("F_SD", "sec_E"),
+        ("F_SDD", "sec_cD"),
+    ] {
+        cursor += files.get(key).ok_or(key)?.count()?;
+        float_offsets.push((name, cursor as i32));
+    }
+    let i_el = nm * (2 + width);
+    let int_offsets = vec![
+        ("I_EL", i_el as i32),
+        ("I_RS", (i_el + ne * 5) as i32),
+        (
+            "I_RN",
+            (i_el
+                + ne * 5
+                + files
+                    .get("in_rows_start")
+                    .ok_or("in_rows_start")?
+                    .i32s()?
+                    .len()) as i32,
+        ),
+    ];
     Ok(McTables {
+        float_offsets,
+        int_offsets,
         floats,
         ints,
         media,
@@ -240,8 +282,12 @@ mod tests {
             assert!(tables.media.iter().any(|media| media == name), "{name}");
         }
         assert!((tables.floats[0] - 1.0).abs() < 0.05);
-        assert_eq!(tables.floats.len(), 562_452);
-        assert_eq!(tables.ints.len(), 2_100);
+        // Canary sizes for the tables extended to 330 MeV — they change
+        // legitimately when extend-mc-nuclear / build-mc-tables regenerate
+        // the npz, and the shader constants must move with them (the
+        // scan-kit-compute guard test recomputes the layout dynamically).
+        assert_eq!(tables.floats.len(), 776_500);
+        assert_eq!(tables.ints.len(), 2_772);
         assert_eq!(tables.ids.len(), tables.media.len());
         assert!((tables.spr[0] - 1.0).abs() < 1e-3);
     }

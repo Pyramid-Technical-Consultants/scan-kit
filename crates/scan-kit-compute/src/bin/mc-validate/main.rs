@@ -392,7 +392,26 @@ fn main_slab(args: &Args) -> Result<i32, String> {
             run_gpu(case, (histories * case.scale).min(u32::MAX as f64) as u64)?;
         let seconds = t0.elapsed().as_secs_f64();
         let rho = medium_rho(case.medium)?;
-        let diff = compare(&gold.summary, &summary(&vol, nz, ny, nx, case, rho));
+        let gpu_summary = summary(&vol, nz, ny, nx, case, rho);
+        if let Ok(dump) = std::env::var("MC_VALIDATE_DUMP_IDD") {
+            // Diagnostic: per-depth IDD of golden vs GPU, one "z golden gpu ratio" row per mm.
+            let mut out = String::new();
+            for (z, (g, g2)) in gold
+                .summary
+                .idd
+                .iter()
+                .zip(gpu_summary.idd.iter())
+                .enumerate()
+            {
+                out.push_str(&format!(
+                    "{z} {g:.6e} {g2:.6e} {:.4}\n",
+                    if *g > 0.0 { g2 / g } else { 0.0 }
+                ));
+            }
+            let path = format!("{}_{}.idd.txt", dump, case.name);
+            let _ = std::fs::write(&path, out);
+        }
+        let diff = compare(&gold.summary, &gpu_summary);
         let (lo, hi) = gold.crop;
         let core = crop_vol(&vol, ny, nx, lo, hi);
         let gamma = gamma_rate(

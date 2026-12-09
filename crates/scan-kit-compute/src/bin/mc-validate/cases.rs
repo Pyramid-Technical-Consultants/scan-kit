@@ -277,6 +277,16 @@ pub fn cases() -> Vec<Case> {
     out.push(slow("aluminum", 100.0, 4.0, 0));
     out.push(slow("copper", 100.0, 4.0, 0));
     out.push(slow("water", 150.0, 4.0, 30));
+    // The extended nuclear domain (docs/software/nuclear-data-extension.md):
+    // 260/280/300 MeV straddle the old ICRU boundary and reach the design
+    // target. Goldens need the scalar-collapse MCsquare build patched to
+    // 330 MeV — see ai-scratch/energy-ext/plan.md.
+    out.push(slow("water", 240.0, 3.0, 0));
+    out.push(slow("water", 250.0, 3.0, 0));
+    out.push(slow("water", 255.0, 3.0, 0));
+    out.push(slow("water", 260.0, 3.0, 0));
+    out.push(slow("water", 280.0, 3.0, 0));
+    out.push(slow("water", 300.0, 3.0, 0));
     out.push(field());
     out
 }

@@ -30,7 +30,32 @@ pub fn golden_dir() -> PathBuf {
 }
 
 pub fn materials_dir() -> PathBuf {
-    repo_root().join("third_party/MCsquare/Materials")
+    let path = repo_root().join("third_party/MCsquare/Materials");
+    // repo_root() canonicalizes, which on Windows produces a `\?\`
+    // verbatim path — the MSVC CRT's fopen in the MCsquare binary can't
+    // open those. Strip the prefix; the path is far below the length limit
+    // that needs it.
+    if let Some(text) = path.to_str() {
+        if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+/// Materials tree for golden generation: the extended mirror when present,
+/// so high-energy cases simulate the same physics the GPU tables carry.
+pub fn materials_dir_extended() -> PathBuf {
+    let extended = repo_root().join("third_party/mcsquare-extended/Materials");
+    if extended.join("list.dat").is_file() {
+        if let Some(text) = extended.to_str() {
+            if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+                return PathBuf::from(stripped);
+            }
+        }
+        return extended;
+    }
+    materials_dir()
 }
 
 /// A unique work dir under the system temp, removed on drop.
@@ -88,7 +113,7 @@ pub fn mcsquare_exe() -> Result<PathBuf, String> {
 pub fn mcsquare_version(exe: &Path) -> String {
     let out = Command::new(exe)
         .arg("-v")
-        .env("MCsquare_Materials_Dir", materials_dir())
+        .env("MCsquare_Materials_Dir", materials_dir_extended())
         .output();
     match out {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
@@ -102,7 +127,7 @@ pub fn mcsquare_version(exe: &Path) -> String {
 }
 
 fn material_label(name: &str) -> Result<i64, String> {
-    let list = fs::read_to_string(materials_dir().join("list.dat"))
+    let list = fs::read_to_string(materials_dir_extended().join("list.dat"))
         .map_err(|err| format!("list.dat: {err}"))?;
     for line in list.lines() {
         let body = line.split('#').next().unwrap_or("");
@@ -386,7 +411,7 @@ pub fn run_mcsquare(
     let done = Command::new(exe)
         .arg("config.txt")
         .current_dir(work)
-        .env("MCsquare_Materials_Dir", materials_dir())
+        .env("MCsquare_Materials_Dir", materials_dir_extended())
         .output()
         .map_err(|err| err.to_string())?;
     let dose_path = work.join("Outputs/Dose.mhd");

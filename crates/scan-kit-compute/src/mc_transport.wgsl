@@ -1,20 +1,20 @@
 const M_BASE: i32 = 0;
-const F_EA: i32 = 32860;
-const F_ELE: i32 = 32868;
-const F_ELS: i32 = 33162;
-const F_ELC: i32 = 33456;
-const F_INE: i32 = 44040;
-const F_INS: i32 = 44342;
-const F_INM: i32 = 44644;
-const F_INR: i32 = 45550;
-const F_SE: i32 = 45852;
-const F_SD: i32 = 80292;
-const F_SDD: i32 = 114732;
+const F_EA: i32 = 35340;
+const F_ELE: i32 = 35348;
+const F_ELS: i32 = 35754;
+const F_ELC: i32 = 36160;
+const F_INE: i32 = 50776;
+const F_INS: i32 = 51190;
+const F_INM: i32 = 51604;
+const F_INR: i32 = 52846;
+const F_SE: i32 = 53260;
+const F_SD: i32 = 101476;
+const F_SDD: i32 = 149692;
 const I_M: i32 = 0;
 const I_EL: i32 = 248;
 const I_RS: i32 = 288;
-const I_RN: i32 = 1194;
-const M_STRIDE: i32 = 1060;
+const I_RN: i32 = 1530;
+const M_STRIDE: i32 = 1140;
 const M_RHO: i32 = 0;
 const M_NEL: i32 = 1;
 const M_X0: i32 = 2;
@@ -23,7 +23,7 @@ const M_STOP: i32 = 9;
 const M_NUC: i32 = 810;
 const I_MSTRIDE: i32 = 8;
 const STOP_BINS: i32 = 801;
-const NUC_BINS: i32 = 250;
+const NUC_BINS: i32 = 330;
 const TYPE_ICRU: i32 = 1;
 const TYPE_PP: i32 = 2;
 const WATER_MEDIUM: i32 = 0;
@@ -473,8 +473,9 @@ fn sigma_nuc(mb: i32, T: f32, rho: f32) -> f32 {
     var i = i32(floor(T / UMEV));
     let T1 = f32(i) * UMEV;
     let T2 = f32(i + 1) * UMEV;
-    // MCsquare quirk: tables stop at 250 MeV and the index wraps to 0 above 249.
-    if (i >= 249) { i = 0; }
+    // The tables end at 330 MeV; the host gate keeps transported energies
+    // inside them, and this clamp is the defense-in-depth — never wrap.
+    i = min(i, NUC_BINS - 2);
     return lerp(T, T1, T2, F[mb + M_NUC + i], F[mb + M_NUC + i + 1]) * rho;
 }
 
@@ -724,8 +725,9 @@ fn nuclear(m: i32, p: ptr<function, Particle>, alive: ptr<function, bool>, lost:
     let ncomp = I[I_M + I_MSTRIDE * m + 1];
     let E = (*p).T / UMEV;
     if (mtype == TYPE_ICRU) {
-        // MCsquare quirk: no ICRU nuclear interactions below 7 or above 249 MeV.
-        if (!(E > 7.0 && E < 249.0)) { return 0.0; }
+        // ICRU nuclear interactions run from 7 MeV to the table edge — the
+        // extended tables reach 330 MeV (docs/software/nuclear-data-extension.md).
+        if (!(E > 7.0 && E < f32(NUC_BINS - 1))) { return 0.0; }
         let e = I[I_M + I_MSTRIDE * m + 2];
         let r = urand();
         let i = i32(floor(E));
@@ -754,7 +756,7 @@ fn nuclear(m: i32, p: ptr<function, Particle>, alive: ptr<function, bool>, lost:
             // MCsquare quirk: no proton-proton elastic below 10 MeV.
             if (E > 10.0) { cs += f * pp_sigma(E); }
             if (r <= cs) { return elastic_pp(p); }
-        } else if (E > 7.0 && E < 249.0) {
+        } else if (E > 7.0 && E < f32(NUC_BINS - 1)) {
             let base = I[I_EL + 5 * e + 1];
             let ie = bsearch(E, F_ELE + base, I[I_EL + 5 * e + 2]);
             cs += f * lerp(E, F[F_ELE + base + ie], F[F_ELE + base + ie + 1], F[F_ELS + base + ie], F[F_ELS + base + ie + 1]);
