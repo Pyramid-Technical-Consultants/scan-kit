@@ -46,38 +46,46 @@ impl BeamModel {
     /// A BDL `.txt` on disk — the validator's `third_party/MCsquare/BDL` files.
     pub fn read(path: &Path) -> Result<BeamModel, String> {
         let text = std::fs::read_to_string(path).map_err(|err| format!("{path:?}: {err}"))?;
-        let model = BeamModel::parse(&text)?;
-        if model.rows.len() < 2 {
-            return Err(format!(
-                "{path:?} has fewer than 2 energy rows — not a usable BDL file"
-            ));
+        BeamModel::parse_validated(&text).map_err(|err| format!("{path:?}: {err}"))
+    }
+
+    /// Parse plus the physics invariants every dose path must enforce. `parse`
+    /// itself stays structural so tests and diagnostics can inspect partial
+    /// tables; execution paths use this entry point.
+    pub(crate) fn parse_validated(text: &str) -> Result<BeamModel, String> {
+        let model = BeamModel::parse(text)?;
+        model.validate_invariants()?;
+        Ok(model)
+    }
+
+    fn validate_invariants(&self) -> Result<(), String> {
+        if self.rows.len() < 2 {
+            return Err("the BDL file has fewer than 2 energy rows — not a usable BDL file".into());
         }
-        if !model.rows.windows(2).all(|pair| pair[1][0] > pair[0][0]) {
-            return Err(format!("{path:?} energy rows must be strictly increasing"));
+        if !self.rows.windows(2).all(|pair| pair[1][0] > pair[0][0]) {
+            return Err("BDL energy rows must be strictly increasing".into());
         }
-        if !model.rows.iter().flatten().all(|value| value.is_finite()) {
-            return Err(format!("{path:?} energy rows must be finite"));
+        if !self.rows.iter().flatten().all(|value| value.is_finite()) {
+            return Err("BDL energy rows must be finite".into());
         }
         // The weight pair divides w1/(w1+w2) and ProtonsMU scales every
         // transport — a 0/0 or non-positive value must fail here, not as a
         // NaN record downstream.
-        if model
+        if self
             .rows
             .iter()
             .any(|row| row[3] <= 0.0 || row[4] < 0.0 || row[11] < 0.0 || row[4] + row[11] <= 0.0)
         {
-            return Err(format!(
-                "{path:?} has a non-positive ProtonsMU or weight pair"
-            ));
+            return Err("the BDL file has a non-positive ProtonsMU or weight pair".into());
         }
         // `<= 0.0` alone misses NaN — a literal "NaN" distance must fail too.
-        if [model.nozzle, model.smx, model.smy]
+        if [self.nozzle, self.smx, self.smy]
             .iter()
             .any(|distance| !distance.is_finite() || *distance <= 0.0)
         {
-            return Err(format!("{path:?} is missing nozzle/SMX/SMY distances"));
+            return Err("the BDL file is missing nozzle/SMX/SMY distances".into());
         }
-        Ok(model)
+        Ok(())
     }
 
     pub(crate) fn parse(text: &str) -> Result<BeamModel, String> {
@@ -87,6 +95,7 @@ impl BeamModel {
         let mut shifter_material = 0;
         let mut shifter_density = 0.0;
         let mut shifter_wet = 0.0;
+        let mut shifter_blocks = 0usize;
         let mut rows = Vec::new();
         let mut lines = text.lines();
         let mut pending: Option<&str> = None;
@@ -99,6 +108,12 @@ impl BeamModel {
             } else if head == "SMY to Isocenter distance" {
                 smy = number(lines.next().unwrap_or(""));
             } else if head == "Range Shifter parameters" {
+                shifter_blocks += 1;
+                if shifter_blocks > 1 {
+                    return Err(
+                        "more than one Range Shifter parameters block is ambiguous".to_owned()
+                    );
+                }
                 for line in lines.by_ref() {
                     let trimmed = line.trim();
                     // A comment inside the block is part of it; a blank
@@ -114,9 +129,21 @@ impl BeamModel {
                     let (key, value) = line.split_once('=').unwrap_or(("", ""));
                     let value = value.split('#').next().unwrap_or("").trim();
                     match key.trim() {
-                        "RS_material" => shifter_material = value.parse().unwrap_or(0),
-                        "RS_density" => shifter_density = value.parse().unwrap_or(0.0),
-                        "RS_WET" => shifter_wet = value.parse().unwrap_or(0.0),
+                        "RS_material" => {
+                            shifter_material = value
+                                .parse()
+                                .map_err(|_| format!("malformed RS_material value {value:?}"))?;
+                        }
+                        "RS_density" => {
+                            shifter_density = value
+                                .parse()
+                                .map_err(|_| format!("malformed RS_density value {value:?}"))?;
+                        }
+                        "RS_WET" => {
+                            shifter_wet = value
+                                .parse()
+                                .map_err(|_| format!("malformed RS_WET value {value:?}"))?;
+                        }
                         _ => {}
                     }
                 }
@@ -662,6 +689,35 @@ h
         let model = BeamModel::parse(&text).expect("parses");
         assert_eq!(model.shifter_density, 2.5);
         assert_eq!(model.rows.len(), 2);
+    }
+
+    #[test]
+    fn malformed_or_repeated_range_shifter_blocks_are_errors() {
+        // A present RS numeric that does not parse must not become the same
+        // zero the shader reads as "no range shifter".
+        let malformed = "Range Shifter parameters
+RS_material = 1
+RS_density = 1.0
+RS_WET = bogus
+";
+        let err = BeamModel::parse(malformed).err().unwrap();
+        assert!(err.contains("RS_WET"), "{err}");
+
+        // MCsquare can carry several ID-keyed shifter blocks. Until scan-kit
+        // can select by RS_ID, a second block is ambiguous rather than a
+        // silent overwrite of the first.
+        let repeated = "Range Shifter parameters
+RS_material = 1
+RS_density = 1.0
+RS_WET = 40
+
+Range Shifter parameters
+RS_material = 1
+RS_density = 1.0
+RS_WET = 50
+";
+        let err = BeamModel::parse(repeated).err().unwrap();
+        assert!(err.contains("more than one Range Shifter"), "{err}");
     }
 
     #[test]

@@ -172,7 +172,14 @@ pub(crate) fn discover_remote(
             },
             root_name,
         );
-    } else if let Some(exam) = remote_exam(&mut *fs, &remote.path, root_name, canonical, keep)? {
+    } else if let Some(exam) = remote_exam(
+        &mut *fs,
+        &remote.path,
+        root_name,
+        canonical,
+        &mut walk_failed,
+        keep,
+    )? {
         discover::add_exam(&mut exams, &mut skipped, exam, root_name);
     } else {
         walk_remote(
@@ -828,7 +835,7 @@ fn walk_remote(
         let child = join_path(path, name);
         let child_rel = join_rel(rel, name);
         let url = join_rel(library_url, &encode_path(&child_rel));
-        match remote_exam(fs, &child, name, &url, keep) {
+        match remote_exam(fs, &child, name, &url, walk_failed, keep) {
             Ok(Some(exam)) => {
                 discover::add_exam(exams, skipped, exam, &child_rel);
                 continue;
@@ -867,12 +874,20 @@ fn remote_exam(
     path: &str,
     folder_name: &str,
     storage_url: &str,
+    walk_failed: &mut bool,
     keep: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Option<discover::ExamHit>, String> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut count = 0i64;
-    for item in fs.list(path)? {
+    let (items, dropped) = fs.list_with_dropped(path)?;
+    // A dropped line can be the session-bearing child that would veto exam
+    // classification. Use every valid entry, but never trust the exam verdict.
+    let mut uncertain = dropped > 0;
+    if uncertain {
+        *walk_failed = true;
+    }
+    for item in items {
         if item.name.is_empty()
             || item.name == "."
             || item.name == ".."
@@ -908,9 +923,18 @@ fn remote_exam(
     // walk must keep descending or the nested sessions disappear.
     for name in &dirs {
         let child = join_path(path, name);
-        if remote_holds_session(fs, &child, 0, keep)? {
+        let mut holder_uncertain = false;
+        let holds = remote_holds_session(fs, &child, 0, keep, &mut holder_uncertain)?;
+        if holder_uncertain {
+            *walk_failed = true;
+            uncertain = true;
+        }
+        if holds {
             return Ok(None);
         }
+    }
+    if uncertain {
+        return Ok(None);
     }
     if !keep(0, 0) {
         return Err("cancelled".into());
@@ -955,6 +979,7 @@ fn remote_holds_session(
     path: &str,
     depth: u32,
     keep: &mut dyn FnMut(u64, u64) -> bool,
+    uncertain: &mut bool,
 ) -> Result<bool, String> {
     if depth >= NEST_DEPTH {
         return Ok(false);
@@ -965,7 +990,13 @@ fn remote_holds_session(
     if is_file(fs, &join_path(path, "input_map.csv"))? {
         return Ok(true);
     }
-    for item in fs.list(path)? {
+    let (items, dropped) = fs.list_with_dropped(path)?;
+    if dropped > 0 {
+        // The valid entries still get walked below, but a missing child can
+        // no longer certify that this subtree holds no session.
+        *uncertain = true;
+    }
+    for item in items {
         if item.dir
             && !item.name.is_empty()
             && item.name != "."
@@ -973,7 +1004,7 @@ fn remote_holds_session(
             && !crate::remote::unsafe_remote_name(&item.name)
         {
             let child = join_path(path, &item.name);
-            if remote_holds_session(fs, &child, depth + 1, keep)? {
+            if remote_holds_session(fs, &child, depth + 1, keep, uncertain)? {
                 return Ok(true);
             }
         }
@@ -2749,6 +2780,135 @@ mod tests {
         assert!(
             entries.iter().any(|entry| entry.session_id == "sess"),
             "the valid session is still discovered: {entries:?}"
+        );
+    }
+
+    struct DropExamFs {
+        dicom: Vec<u8>,
+        container: bool,
+        drop_once: Vec<String>,
+        dropped: Vec<String>,
+    }
+
+    impl DropExamFs {
+        fn new(dicom: Vec<u8>, container: bool, drop_once: &[&str]) -> Self {
+            Self {
+                dicom,
+                container,
+                drop_once: drop_once.iter().map(|path| (*path).to_owned()).collect(),
+                dropped: Vec::new(),
+            }
+        }
+    }
+
+    impl crate::remote::Fs for DropExamFs {
+        fn list(&mut self, path: &str) -> Result<Vec<crate::remote::Item>, String> {
+            let item = |name: &str, dir: bool| crate::remote::Item {
+                name: name.to_owned(),
+                dir,
+                size: 0,
+                mtime_ns: 0,
+            };
+            Ok(match path.trim_end_matches('/') {
+                "/lib" => vec![item("exam", true)],
+                "/lib/exam" if self.container => {
+                    vec![item("image.dcm", false), item("container", true)]
+                }
+                "/lib/exam" => vec![item("image.dcm", false)],
+                _ => Vec::new(),
+            })
+        }
+
+        fn list_with_dropped(
+            &mut self,
+            path: &str,
+        ) -> Result<(Vec<crate::remote::Item>, usize), String> {
+            let items = self.list(path)?;
+            let key = path.trim_end_matches('/').to_owned();
+            let drop = self.drop_once.contains(&key) && !self.dropped.contains(&key);
+            if drop {
+                self.dropped.push(key);
+                return Ok((items, 1));
+            }
+            Ok((items, 0))
+        }
+
+        fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok((path.trim_end_matches('/') == "/lib/exam/image.dcm").then(|| self.dicom.clone()))
+        }
+
+        fn stat(&mut self, _path: &str) -> Result<Option<crate::remote::Stat>, String> {
+            Ok(None)
+        }
+
+        fn copy_to(&mut self, _path: &str, _dest: &Path) -> Result<(), String> {
+            Err("unused".into())
+        }
+
+        fn remove(&mut self, _path: &str) -> Result<(), String> {
+            Err("unused".into())
+        }
+    }
+
+    fn dicom_bytes(test: &str) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!(
+            "scan-kit-remote-exam-{test}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("image.dcm");
+        scan_kit_dicom::write_header(&file, "1.2.840.10008.5.1.4.1.1.2", "CT", "1.2.3", "1.2.4")
+            .unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    fn walk_drop_fs(fs: &mut DropExamFs) -> (Vec<discover::ExamHit>, bool) {
+        let mut entries = Vec::new();
+        let mut skipped = Vec::new();
+        let mut archives = Vec::new();
+        let mut exams = Vec::new();
+        let mut walk_failed = false;
+        let mut keep = |_: u64, _: u64| true;
+        walk_remote(
+            fs,
+            "sftp://u@h/lib",
+            "/lib",
+            "",
+            0,
+            &mut entries,
+            &mut skipped,
+            &mut archives,
+            &mut exams,
+            &mut walk_failed,
+            &mut keep,
+        )
+        .unwrap();
+        (exams, walk_failed)
+    }
+
+    #[test]
+    fn a_dropped_exam_listing_line_blocks_exam_classification() {
+        // The missing LIST line may be the session-bearing child. With the
+        // folder's completeness unknown it must descend, not become an exam.
+        let mut fs = DropExamFs::new(dicom_bytes("root"), false, &["/lib/exam"]);
+        let (exams, walk_failed) = walk_drop_fs(&mut fs);
+        assert!(exams.is_empty(), "an uncertain folder is not an exam");
+        assert!(walk_failed, "the dropped line must mark the walk partial");
+    }
+
+    #[test]
+    fn a_dropped_holder_listing_line_blocks_exam_classification() {
+        // Here the exam folder's own listing is complete; the uncertainty is
+        // one level down in the child checked for nested sessions.
+        let mut fs = DropExamFs::new(dicom_bytes("holder"), true, &["/lib/exam/container"]);
+        let (exams, walk_failed) = walk_drop_fs(&mut fs);
+        assert!(exams.is_empty(), "an uncertain holder is not an exam");
+        assert!(
+            walk_failed,
+            "the dropped holder line must mark the walk partial"
         );
     }
 

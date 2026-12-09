@@ -185,7 +185,7 @@ pub fn patient_inputs(
         None => {
             let text_src = super::beam::bdl_text(bdl);
             (
-                BeamModel::parse(text_src).expect("bundled BDL text parses"),
+                BeamModel::parse_validated(text_src).expect("bundled BDL text validates"),
                 super::beam::bdl_name(bdl).to_owned(),
                 digest16(text_src.as_bytes()),
             )
@@ -193,13 +193,8 @@ pub fn patient_inputs(
         Some(file) => {
             let text_src = std::fs::read_to_string(&file)
                 .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
-            let model = BeamModel::parse(&text_src)
+            let model = BeamModel::parse_validated(&text_src)
                 .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
-            if model.rows.len() < 2 {
-                return Err(format!(
-                    "the beam model {shown:?} has fewer than 2 energy rows"
-                ));
-            }
             let label = registered_hit
                 .filter(|(_, f)| *f == file)
                 .map(|(label, _)| label.clone())
@@ -2675,6 +2670,55 @@ mod tests {
         assert!(one_beam("99").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
+    // [req:SK-SFTW-040]
+    #[test]
+    fn a_custom_beam_model_with_zero_protons_per_mu_is_rejected() {
+        // A bare-path BDL must pass the same physics invariants as the
+        // registered-file path; zero ProtonsMU otherwise yields silent zero dose.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-bad-bdl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        scan_kit_dicom::write_water_study(&root).unwrap();
+        let row = |energy: &str| format!("{energy} 1 1 0 1 0 0 0 0 0 0 1 0 0 0 0 0 0");
+        let text = format!(
+            "Nozzle exit to Isocenter distance
+100
+SMX to Isocenter distance
+50
+SMY to Isocenter distance
+50
+Beam parameters
+2
+h
+{}
+{}
+",
+            row("100"),
+            row("200")
+        );
+        let file = root.join("bad-bdl.txt");
+        std::fs::write(&file, text).unwrap();
+        let err = match super::patient_inputs(
+            &root,
+            &[],
+            &serde_json::json!({
+                "study": root.to_string_lossy(),
+                "bdl": file.to_string_lossy(),
+            }),
+        ) {
+            Ok(_) => panic!("a zero-ProtonsMU custom BDL must not run"),
+            Err(err) => err,
+        };
+        assert!(err.contains("ProtonsMU"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_failed_transport_propagates_instead_of_painting_zeros() {
         let root = std::env::temp_dir().join(format!(

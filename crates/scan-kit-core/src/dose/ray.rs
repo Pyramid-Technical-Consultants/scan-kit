@@ -284,7 +284,6 @@ fn accumulate_z(values: &[f32], shape: [usize; 3], z0: usize, z1: usize) -> ZPar
         for z in z0..z1 {
             for y in 0..ny {
                 let base = nx * (y + ny * z);
-                let mut along_x = 0.0f32;
                 let mut signed_x = 0.0f32;
                 for x in 0..nx {
                     let value = values[base + x];
@@ -296,10 +295,9 @@ fn accumulate_z(values: &[f32], shape: [usize; 3], z0: usize, z1: usize) -> ZPar
                         abs_peak = mag;
                         peak_at = [x, y, z];
                     }
-                    along_x += mag;
                     signed_x += value;
-                    y_sum[x + nx * (z - z0)] += mag;
-                    z_sum[x + nx * y] += mag;
+                    y_sum[x + nx * (z - z0)] += value;
+                    z_sum[x + nx * y] += value;
                     axial[x + nx * y] += value;
                     coronal[x + nx * (z - z0)] += value;
                     if mag > 0.0 {
@@ -312,7 +310,7 @@ fn accumulate_z(values: &[f32], shape: [usize; 3], z0: usize, z1: usize) -> ZPar
                         peak = value;
                     }
                 }
-                x_best = x_best.max(along_x);
+                x_best = x_best.max(signed_x.abs());
                 sagittal[y + ny * (z - z0)] = signed_x;
             }
         }
@@ -370,7 +368,6 @@ fn scan_axes_serial(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> Vol
         for z in 0..nz {
             for y in 0..ny {
                 let base = nx * (y + ny * z);
-                let mut along_x = 0.0f32;
                 let mut signed_x = 0.0f32;
                 for x in 0..nx {
                     let value = values[base + x];
@@ -382,10 +379,9 @@ fn scan_axes_serial(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> Vol
                         abs_peak = mag;
                         peak_at = [x, y, z];
                     }
-                    along_x += mag;
                     signed_x += value;
-                    y_sum[x + nx * z] += mag;
-                    z_sum[x + nx * y] += mag;
+                    y_sum[x + nx * z] += value;
+                    z_sum[x + nx * y] += value;
                     axial[x + nx * y] += value;
                     coronal[x + nx * z] += value;
                     if mag > 0.0 {
@@ -397,7 +393,7 @@ fn scan_axes_serial(values: &[f32], shape: [usize; 3], spacing: [f32; 3]) -> Vol
                         peak = value;
                     }
                 }
-                x_best = x_best.max(along_x);
+                x_best = x_best.max(signed_x.abs());
                 sagittal[y + ny * z] = signed_x;
             }
         }
@@ -433,8 +429,12 @@ fn finish_scan(
     peak_at: [usize; 3],
 ) -> VolumeScan {
     let spacing = spacing.map(|mm| mm.max(1e-6));
-    let y_best = y_sum.into_iter().fold(0.0f32, f32::max);
-    let z_best = z_sum.into_iter().fold(0.0f32, f32::max);
+    let y_best = y_sum
+        .into_iter()
+        .fold(0.0f32, |best, sum| best.max(sum.abs()));
+    let z_best = z_sum
+        .into_iter()
+        .fold(0.0f32, |best, sum| best.max(sum.abs()));
     // Axial sums through Z, coronal through Y, sagittal through X.
     for sample in &mut axial {
         *sample *= spacing[2];
@@ -703,8 +703,11 @@ fn march(
     // coarsen the step rather than truncating the march short of the back
     // face. Positions, integration, fog and brick hops are all per-step, so
     // one coarsened length keeps them physically consistent.
-    let step = step.max(dist / MAX_STEPS as f32);
-    let nstep = ((dist / step).ceil() as usize).clamp(1, MAX_STEPS);
+    let coarse = step.max(dist / MAX_STEPS as f32);
+    let nstep = ((dist / coarse).ceil() as usize).clamp(1, MAX_STEPS);
+    // ceil() chooses the sample count; the samples then tile the chord
+    // exactly. Charging each full coarse step would integrate past the exit.
+    let step = dist / nstep as f32;
     let entry = add(eye, scale(dir, t0));
     let step_v = scale(dir, step);
     let typical = view.hi.abs().max(view.lo.abs()).max(1e-6);
@@ -1430,6 +1433,20 @@ mod tests {
     }
 
     #[test]
+    fn an_oblique_integrate_ray_tiles_exactly_to_the_exit() {
+        // The center ray at azimuth 45° crosses the unit cube on its XY face
+        // diagonal. Fixed full-length steps must not charge past the exit.
+        let volume = Volume {
+            origin: [0.0, 0.0, 0.0],
+            shape: [1, 1, 1],
+            spacing: [1.0; 3],
+            values: vec![1.0],
+        };
+        let shown = ray_value(&volume, 45.0_f32.to_radians(), 0.0, 0, 0, 0.5, 0.5);
+        assert!((shown - 2.0_f32.sqrt()).abs() < 0.02, "{shown}");
+    }
+
+    #[test]
     fn maximum_of_a_uniform_field_is_the_voxel() {
         let volume = Volume {
             origin: [0.0, 0.0, 0.0],
@@ -1447,6 +1464,23 @@ mod tests {
             0.5,
         );
         assert!((shown - 3.0).abs() < 1e-3, "{shown}");
+    }
+
+    #[test]
+    fn line_scale_uses_the_signed_sum_of_each_complete_line() {
+        // A checkerboard difference volume cancels along every complete x, y,
+        // and z line. Summing |voxel| before the line ends would fabricate
+        // contrast that the signed line integral does not have.
+        let mut values = vec![0.0f32; 8];
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    values[x + 2 * (y + 2 * z)] = if (x + y + z) % 2 == 0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        let scan = scan_spacing(&values, [2, 2, 2], [1.0; 3]);
+        assert!(scan.line_scale <= 1.0e-5, "{}", scan.line_scale);
     }
 
     #[test]

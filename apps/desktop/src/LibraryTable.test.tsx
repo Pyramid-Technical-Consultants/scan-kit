@@ -235,6 +235,51 @@ it("draws checks and forwards clicks, notes, and the menu", async () => {
   expect(header).toBe(1);
 });
 
+it("consumes the note capture when an outside-click edit commits", async () => {
+  const commits: Array<{ before: string; after: string }> = [];
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(
+      <LibraryTable
+        rows={[row("s1", { note: "original" })]}
+        order={[0]}
+        displayIds={["s1"]}
+        sort={{ key: "session_id", direction: "asc" }}
+        theme={{} as Theme}
+        width={640}
+        height={240}
+        checks={paint}
+        selectedIds={[]}
+        folder="library"
+        gridSelection={selection}
+        onGridSelectionChange={() => {}}
+        onSort={() => {}}
+        onRowCheck={() => {}}
+        onHeaderCheck={() => {}}
+        onCommitNote={(edit) => { commits.push({ before: edit.before, after: edit.after }); return Promise.resolve(true); }}
+        onOpenMenu={() => {}}
+        pendingNotes={{ current: new Map() }}
+      />,
+    );
+  });
+  // An overlay activation followed by an outside-click commit is one edit.
+  await act(async () => {
+    editor?.onCellActivated([9, 0]);
+    editor?.onCellEdited([9, 0], { kind: "text", data: "next" });
+  });
+  // A later paste lands without activation. It must chain from the pending
+  // committed text, not re-use the stale activation capture as `before`.
+  await act(async () => {
+    editor?.onCellEdited([9, 0], { kind: "text", data: "paste" });
+  });
+  expect(commits).toEqual([
+    { before: "original", after: "next" },
+    { before: "next", after: "paste" },
+  ]);
+});
+
 it("a retyped note commits after the undo write updates the shared pending map", async () => {
   const notes: string[] = [];
   const host = document.createElement("div");

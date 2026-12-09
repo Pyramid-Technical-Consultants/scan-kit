@@ -310,10 +310,12 @@ export function LibraryTable({
       // The activation capture only covers the cell that was activated —
       // a bulk paste fires per target cell without activating each, so a
       // mismatched cell must fall back to its own row, not the capture.
-      const edit =
-        noteEdit.current?.cell[0] === col && noteEdit.current.cell[1] === rowIndex
-          ? noteEdit.current
-          : null;
+      // An activation capture is single-use. Outside-click commits do not
+      // necessarily reactivate the cell, so leaving it here lets a later
+      // paste inherit a stale `before` (breaking undo) or a stale session.
+      const captured = noteEdit.current;
+      noteEdit.current = null;
+      const edit = captured?.cell[0] === col && captured.cell[1] === rowIndex ? captured : null;
       // A bulk paste skips activation — without the pending lookup a paste
       // landing mid-write captures the stale row text as `before`, and undo
       // reverts past the in-flight edit.
