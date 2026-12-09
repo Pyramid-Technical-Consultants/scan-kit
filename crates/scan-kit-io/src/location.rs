@@ -2825,8 +2825,7 @@ mod tests {
         ) -> Result<(Vec<crate::remote::Item>, usize), String> {
             let items = self.list(path)?;
             let key = path.trim_end_matches('/').to_owned();
-            let drop = self.drop_once.contains(&key)
-                && !self.dropped.contains(&key);
+            let drop = self.drop_once.contains(&key) && !self.dropped.contains(&key);
             if drop {
                 self.dropped.push(key);
                 return Ok((items, 1));
