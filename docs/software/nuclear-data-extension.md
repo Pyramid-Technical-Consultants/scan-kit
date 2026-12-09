@@ -66,8 +66,8 @@ different physics program, not an extension of this one.
 The extrapolated reaction cross-sections were compared against the Tripathi96
 parameterization — the model Geant4 itself implements (`G4TripathiCrossSection`),
 fitted to measurements across the full energy range up to GeV and independent of
-ICRU 63. Comparison script: `ai-scratch/energy-ext/tripathi_compare.py` (scratch,
-regenerable).
+ICRU 63. Comparison script: `validation/tripathi_compare.py` (rerunnable against the
+extended materials tree).
 
 Result across C, N, O, Al, P, Ca, Cu at 200/250/270/300/330 MeV: the ICRU/Tripathi
 ratio is **constant with energy** for every element — carbon 1.00–1.01, nitrogen
