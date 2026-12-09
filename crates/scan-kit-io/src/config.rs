@@ -256,8 +256,24 @@ pub fn save_folder(
             .filter(|rel| !kept.contains(&rel.to_lowercase()))
         {
             if let Ok(stale) = under(dest, rel) {
-                let _ = fs::remove_file(&stale);
-                let _ = fs::remove_file(sidecar_path(&stale));
+                // A deletion that fails leaves the stale file in the tree —
+                // and commit_integrity would then certify it with a fresh
+                // sidecar as part of the saved configuration. Same failure
+                // contract the stale listing carries: refuse the save
+                // instead of silently merging. NotFound is the desired end
+                // state already (a concurrent cleanup), not a failure.
+                for victim in [stale.clone(), sidecar_path(&stale)] {
+                    match fs::remove_file(&victim) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "Could not remove stale {}: {err}",
+                                victim.display()
+                            ))
+                        }
+                    }
+                }
             }
         }
     } else if !dest.exists() {
@@ -1912,6 +1928,27 @@ mod tests {
         save_folder(&dir.join("db.sqlite"), &source, &dest, &files, None).unwrap();
         assert!(!dest.join("nozzle/old.json").exists());
         assert!(!dest.join("gone.xml.md5").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_file_that_cannot_be_deleted_fails_the_save() {
+        // A removal error used to be ignored — the stale file then received
+        // a fresh sidecar certifying it as part of the saved configuration.
+        // The sidecar path as a directory fails remove_file on every
+        // platform (std clears read-only attributes, so a read-only file
+        // is not portable failure injection).
+        let dir = std::env::temp_dir().join(format!("sk_r9_stalelock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("src");
+        let dest = dir.join("dst");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(dest.join("old.xml.md5")).unwrap();
+        std::fs::write(source.join("a.xml"), "<a/>").unwrap();
+        std::fs::write(dest.join("old.xml"), "<old/>").unwrap();
+        std::fs::write(dest.join("old.xml.md5/keep"), "x").unwrap();
+        let files = json!([{ "rel": "a.xml", "xml": "<a/>" }]);
+        assert!(save_folder(&dir.join("db.sqlite"), &source, &dest, &files, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

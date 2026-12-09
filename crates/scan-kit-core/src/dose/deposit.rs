@@ -188,7 +188,12 @@ pub(super) fn dose_grid(
         // like the x/y extents — ceil() can shave the last voxel off an
         // explicitly requested slab depth.
         lo_i[2] = (floor / v).floor();
-        hi_i[2] = hi_i[2].max(lo_i[2] + 1.0);
+        // The phantom physically occupies [floor, 0] regardless of quantity,
+        // but MU/protons spot windows stop at the beam's stopping blob — pin
+        // the shallow end to the entrance plane too or the lattice crops the
+        // margin (and collapses to one z-layer on shoot-through), which the
+        // phantom box and slice panels then present as the phantom itself.
+        hi_i[2] = hi_i[2].max(0.0).max(lo_i[2] + 1.0);
     }
     // A finite-but-extreme coordinate still floors/ceils to +/-inf - bail
     // to the empty grid instead of emitting a non-finite origin.
@@ -1504,6 +1509,49 @@ pub(super) fn scatter_planes(
 mod tests {
     use super::super::{csda_range_mm, Pencil, Quantity, Volume, WATER};
     use super::{analytic_on, analytic_volume, dose_frame, scatter_planes};
+
+    #[test]
+    fn a_fixed_phantom_lattice_spans_the_entrance_for_every_quantity() {
+        // A requested phantom thickness is exact: the physical phantom
+        // occupies [-phantom, 0] regardless of quantity. MU/protons windows
+        // stop at the beam's stopping blob, so without an explicit pin the
+        // lattice cropped the entrance margin — and on shoot-through
+        // collapsed to a single z-layer — while dose mode spanned it.
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: 3.0,
+            sy: 3.0,
+            energy: 60.0, // ~31 mm range in water, stops inside the phantom
+            amount: 0.1,
+        };
+        for quantity in [Quantity::Dose, Quantity::Mu, Quantity::Protons] {
+            let (_, spots) = super::prepare(WATER, &[pencil], quantity, 1.0, 0.0, 1e-6, 10.0);
+            let (origin, shape) = super::dose_grid(&spots, 1.0, Some(-50.0));
+            let shallow = origin[2] + shape[2] as f32;
+            assert!(
+                shallow >= 0.0,
+                "{quantity:?}: lattice shallow end {shallow} misses the entrance; shape {shape:?}"
+            );
+            assert!(
+                origin[2] <= -50.0,
+                "{quantity:?}: lattice deep end {} misses the phantom floor",
+                origin[2]
+            );
+        }
+        // Shoot-through: the beam exits the phantom, so the blob window sits
+        // entirely outside it — the lattice must still cover the phantom.
+        let fast = Pencil {
+            energy: 150.0, // ~157 mm range in a 50 mm phantom
+            ..pencil
+        };
+        let (_, spots) = super::prepare(WATER, &[fast], Quantity::Mu, 1.0, 0.0, 1e-6, 10.0);
+        let (_origin, shape) = super::dose_grid(&spots, 1.0, Some(-50.0));
+        assert!(
+            shape[2] >= 45,
+            "shoot-through lattice collapsed to shape {shape:?}"
+        );
+    }
 
     #[test]
     fn hypot_keeps_finite_extreme_widths_finite() {

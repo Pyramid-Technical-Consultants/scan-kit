@@ -1420,9 +1420,33 @@ fn write_input_map(
             // Same normalization the other export paths apply — a suffixed
             // header would write `spot_no(x)` for a column readers look up
             // as `spot_no`.
+            // Delivery copies always carry the delivered_ prefix: a bare
+            // `layer_id` would either collide with the plan's own column
+            // (duplicate headers no reader can reach) or, for plans without
+            // one, masquerade as the planned column downstream — the
+            // termination summary reads the first case-insensitive match
+            // as the plan of record. Column resolution in this codebase is
+            // case-insensitive, so collisions must be too, and a reused
+            // export can already carry delivered_* names — uniquify against
+            // both existing and freshly generated headers.
+            let mut taken: std::collections::HashSet<String> = sheet
+                .header
+                .iter()
+                .map(|existing| existing.to_ascii_lowercase())
+                .collect();
             let names: Vec<String> = extra
                 .iter()
-                .map(|i| base_name(&spot.header[*i]).to_owned())
+                .map(|i| {
+                    let base = format!("delivered_{}", base_name(&spot.header[*i]));
+                    let mut candidate = base.clone();
+                    let mut suffix = 2;
+                    while taken.contains(&candidate.to_ascii_lowercase()) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    taken.insert(candidate.to_ascii_lowercase());
+                    candidate
+                })
                 .collect();
             // Pad short rows first — flexible parsing leaves them under the
             // header length, and pushing the new cells there would land them
@@ -1532,13 +1556,20 @@ fn column_values(sheet: &Sheet, name: &str) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-/// `input_map.csv` headers come from the plan CSV (`ENERGY`) or the device
-/// control table (`energy`); match either.
-fn column_icase(sheet: &Sheet, name: &str) -> Vec<f64> {
-    let index = sheet
+/// First header position matching `name` case-insensitively. `input_map.csv`
+/// headers come from the plan CSV (`ENERGY`) or the device control table
+/// (`energy`); match either. First-position matters for the layer count:
+/// the plan's column always precedes the appended RCI delivery columns, so
+/// the first match is the plan's.
+fn column_index_icase(sheet: &Sheet, name: &str) -> Option<usize> {
+    sheet
         .header
         .iter()
-        .position(|cell| base_name(cell.trim()).eq_ignore_ascii_case(name));
+        .position(|cell| base_name(cell.trim()).eq_ignore_ascii_case(name))
+}
+
+fn column_icase(sheet: &Sheet, name: &str) -> Vec<f64> {
+    let index = column_index_icase(sheet, name);
     index
         .map(|i| {
             sheet
@@ -1700,9 +1731,8 @@ fn write_termination(
             Some(targets.iter().map(|v| *v as f64).sum::<f64>() * scale)
         });
 
-    let layers_of = |sheet: &Sheet| -> usize {
-        sheet
-            .column("layer_id")
+    let layers_of_at = |sheet: &Sheet, index: Option<usize>| -> usize {
+        index
             .map(|index| {
                 sheet
                     .rows
@@ -1722,11 +1752,19 @@ fn write_termination(
             })
             .unwrap_or_default()
     };
+    let layers_of = |sheet: &Sheet| layers_of_at(sheet, sheet.column("layer_id"));
+    // The archived input_map's plan column may be an uppercase authored
+    // `LAYER_ID` — the device tables write lowercase, plans do what they
+    // want. Without this a partially delivered uppercase plan reports
+    // `Layer delivery: n/n` because the exact-match lookup misses and the
+    // summary substitutes delivered as planned.
+    let layers_of_icase =
+        |sheet: &Sheet| layers_of_at(sheet, column_index_icase(sheet, "layer_id"));
     let delivered_layers = rci_spot.map(layers_of).unwrap_or_default();
     let planned_layers = input_map
         .as_ref()
-        .filter(|sheet| sheet.column("layer_id").is_some())
-        .map(layers_of)
+        .filter(|sheet| column_index_icase(sheet, "layer_id").is_some())
+        .map(layers_of_icase)
         .filter(|count| *count > 0);
     let delivered_spots = rci_spot.map(|sheet| sheet.rows.len()).unwrap_or_default();
     let planned_spots = status
@@ -1808,12 +1846,22 @@ fn write_termination(
         text.push_str(&format!("Beam on time: {} seconds\n", num_text(beam)));
     }
     if delivered_layers > 0 {
-        let planned = planned_layers.unwrap_or(delivered_layers);
-        text.push_str(&format!("Layer delivery: {delivered_layers}/{planned}\n"));
+        // Substituting delivered as planned printed n/n — a partially
+        // delivered plan with no layer column would read as complete.
+        match planned_layers {
+            Some(planned) => {
+                text.push_str(&format!("Layer delivery: {delivered_layers}/{planned}\n"))
+            }
+            None => text.push_str(&format!("Layer delivery: {delivered_layers}/?\n")),
+        }
     }
     if delivered_spots > 0 {
-        let planned = planned_spots.unwrap_or(delivered_spots);
-        text.push_str(&format!("Spot delivery: {delivered_spots}/{planned}\n"));
+        match planned_spots {
+            Some(planned) => {
+                text.push_str(&format!("Spot delivery: {delivered_spots}/{planned}\n"))
+            }
+            None => text.push_str(&format!("Spot delivery: {delivered_spots}/?\n")),
+        }
     }
     if let (Some(lo), Some(hi)) = (
         energies.iter().copied().reduce(f64::min),
@@ -1987,6 +2035,42 @@ mod tests {
             host: String::new(),
             config_target: String::new(),
         }
+    }
+
+    #[test]
+    fn uppercase_plan_layer_id_does_not_fake_complete_delivery() {
+        // A plan authored with uppercase LAYER_ID over two layers, delivered
+        // only through layer 1: the exact-case lookup missed the plan column
+        // and the summary substituted delivered as planned, printing
+        // "Layer delivery: 1/1" on an interrupted two-layer delivery.
+        let dir = std::env::temp_dir().join(format!("sk_layercase_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "ENERGY,LAYER_ID,CHARGE_REQ
+100,1,5
+100,1,5
+150,2,5
+150,2,5
+",
+        )
+        .unwrap();
+        let dev = device("RCI");
+        let delivered = sheet(
+            "spot_no,layer_id
+1,1
+2,1
+",
+        );
+        let spots = vec![(&dev, delivered)];
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Layer delivery"))
+            .unwrap_or("");
+        assert_eq!(line, "Layer delivery: 1/2", "misreported: {line}");
     }
 
     #[test]
@@ -2348,6 +2432,99 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
         assert!(written.contains('7'), "snapshot row missing: {written}");
         assert!(!written.contains("100"), "edited file leaked in: {written}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_plan_without_layer_id_does_not_fake_complete_delivery() {
+        // No plan layer column exists at all — substituting delivered as
+        // planned would print n/n for an interrupted delivery.
+        let dir = std::env::temp_dir().join(format!("sk_nolayer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "ENERGY,X_POSITION,Y_POSITION,CHARGE_REQ
+100,1,1,5
+",
+        )
+        .unwrap();
+        let dev = device("RCI");
+        let delivered = sheet(
+            "spot_no,layer_id
+1,0
+",
+        );
+        let spots = vec![(&dev, delivered)];
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Layer delivery"))
+            .unwrap_or("");
+        assert_eq!(line, "Layer delivery: 1/?", "faked completion: {line}");
+    }
+
+    #[test]
+    fn a_reused_input_map_plan_does_not_duplicate_reserved_headers() {
+        // A prior export reused as the next plan already carries spot_no /
+        // layer_id / beam_off — re-appending those names would write
+        // duplicate headers whose delivered copy no reader can reach.
+        let tmp = std::env::temp_dir().join(format!(
+            "scan-kit-inputmap-dup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let uploaded = b"energy,spot_no,layer_id,beam_off
+70,1,0,0
+70,2,0,0
+";
+        let rci = sheet(
+            "spot_no,layer_id,beam_off
+1,0,0
+2,0,0
+",
+        );
+        let dir = tmp.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_input_map(
+            "127.0.0.1:1",
+            None,
+            Some(uploaded),
+            Some(&rci),
+            &dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        let header = written.lines().next().unwrap_or("");
+        let spot_no_count = header.split(',').filter(|name| *name == "spot_no").count();
+        assert_eq!(spot_no_count, 1, "duplicate reserved header: {header}");
+        assert!(header.contains("delivered_spot_no"), "{header}");
+        assert!(header.contains("delivered_layer_id"), "{header}");
+        // Second generation: that export reused as the next plan already
+        // carries delivered_spot_no — the fresh copy must uniquify rather
+        // than duplicate it, and a case-variant plan header (SPOT_NO) is a
+        // collision because column resolution here is case-insensitive.
+        let reused = written.as_bytes();
+        write_input_map(
+            "127.0.0.1:1",
+            None,
+            Some(reused),
+            Some(&rci),
+            &dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let second = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        let header2 = second.lines().next().unwrap_or("");
+        let dups = |name: &str| header2.split(',').filter(|cell| *cell == name).count();
+        assert_eq!(dups("delivered_spot_no"), 1, "{header2}");
+        assert_eq!(dups("delivered_spot_no_2"), 1, "{header2}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

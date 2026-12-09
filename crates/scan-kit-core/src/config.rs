@@ -375,6 +375,19 @@ fn write_table(root: &mut Elem, node: &Value) -> Result<(), String> {
                 child.name
             ));
         }
+        // zip truncates — a cell count drift would silently drop edits or
+        // leave stale attribute values while the apply reports success. The
+        // read side emits exactly one cell per column, so anything else is a
+        // malformed payload, same class as the row-count check above. null
+        // already encodes "leave this cell" — length is not the preserve
+        // channel.
+        if cells.len() != columns.len() {
+            return Err(format!(
+                "table row {index} carries {} cells for {} columns",
+                cells.len(),
+                columns.len()
+            ));
+        }
         for (column, cell) in columns.iter().zip(cells) {
             if cell.is_null() {
                 continue;
@@ -883,6 +896,33 @@ mod tests {
         });
         let mut root = crate::xml_dom::parse_xml(xml).unwrap();
         assert!(write_table(&mut root, &node).is_err());
+    }
+
+    #[test]
+    fn a_table_write_refuses_a_cell_count_drift() {
+        // zip truncates: extra cells would silently drop, missing cells
+        // would leave stale attributes — both while reporting success.
+        let xml = "<t><row a=\"1\" b=\"2\"/></t>";
+        let extra = json!({
+            "id": "#row", "indices": [0],
+            "columns": [{"name": "a"}, {"name": "b"}],
+            "rows": [["9", "8", "7"]],
+        });
+        let mut root = crate::xml_dom::parse_xml(xml).unwrap();
+        assert!(write_table(&mut root, &extra).is_err());
+        let missing = json!({
+            "id": "#row", "indices": [0],
+            "columns": [{"name": "a"}, {"name": "b"}],
+            "rows": [["9"]],
+        });
+        assert!(write_table(&mut root, &missing).is_err());
+        // null inside an exact-length row still means "leave this cell".
+        let exact = json!({
+            "id": "#row", "indices": [0],
+            "columns": [{"name": "a"}, {"name": "b"}],
+            "rows": [["9", null]],
+        });
+        assert!(write_table(&mut root, &exact).is_ok());
     }
 
     #[test]

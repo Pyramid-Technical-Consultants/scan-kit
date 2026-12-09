@@ -432,6 +432,58 @@ pub(crate) fn cached_zips(
     Ok(cache)
 }
 
+/// Tombstone watermark for a root that may not be registered yet — the
+/// scan snapshots this before discovery so a trash landing mid-scan (higher
+/// rowid) is visible in the write transaction. Unregistered libraries have
+/// no trashes by construction.
+pub(crate) fn trash_watermark(conn: &Connection, root: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COALESCE((SELECT MAX(t.id) FROM trash_tombstones t
+          JOIN libraries l ON l.id = t.library_id
+          WHERE l.root_path = ?1), 0)",
+        params![root],
+        |row| row.get(0),
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// Inside the scan's write transaction: session_ids the snapshot must not
+/// resurrect (trashed after the watermark), clearing the tombstones of
+/// sessions the scan legitimately re-discovered (re-imported after a trash
+/// that precedes the watermark).
+pub(crate) fn trash_resurrections(
+    conn: &Connection,
+    lib_id: i64,
+    entries: &[Discovered],
+    watermark: i64,
+) -> Result<HashSet<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, session_id FROM trash_tombstones WHERE library_id = ?1")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map(params![lib_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| err.to_string())?;
+    let discovered: HashSet<&str> = entries.iter().map(|e| e.session_id.as_str()).collect();
+    let mut skip = HashSet::new();
+    let mut clear = Vec::new();
+    for row in rows {
+        let (rowid, session_id) = row.map_err(|err| err.to_string())?;
+        if rowid > watermark {
+            skip.insert(session_id);
+        } else if discovered.contains(session_id.as_str()) {
+            clear.push(rowid);
+        }
+    }
+    drop(stmt);
+    for rowid in clear {
+        conn.execute("DELETE FROM trash_tombstones WHERE id = ?1", params![rowid])
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(skip)
+}
+
 pub(crate) fn sync_entries(
     conn: &Connection,
     lib_id: i64,
@@ -1168,6 +1220,12 @@ fn migrate(conn: &Connection) -> Result<(), String> {
                 note TEXT NOT NULL DEFAULT '',
                 UNIQUE(library_id, session_id)
             );
+            CREATE TABLE IF NOT EXISTS trash_tombstones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                library_id INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                UNIQUE(library_id, session_id)
+            );
             ",
     )
     .map_err(|err| err.to_string())?;
@@ -1727,6 +1785,18 @@ pub fn delete_session(conn: &Connection, lib_id: i64, session_id: &str) -> Resul
     let result = (|| {
         conn.execute(
             "DELETE FROM sessions WHERE library_id = ?1 AND session_id = ?2",
+            params![lib_id, session_id],
+        )
+        .map_err(|err| err.to_string())?;
+        // The row being gone cannot distinguish "never existed" from
+        // "trashed" to a library scan that snapshotted the files before this
+        // commit — the tombstone can. the AUTOINCREMENT id ordering is the
+        // sequence a scan watermarks against — plain rowids can be reused
+        // after a delete, which would reopen the race. ponytail: rows are never swept — one ~40 byte
+        // row per trashed session, so the table grows only with user
+        // actions; a re-imported session's tombstone is cleared on scan.
+        conn.execute(
+            "INSERT OR REPLACE INTO trash_tombstones (library_id, session_id) VALUES (?1, ?2)",
             params![lib_id, session_id],
         )
         .map_err(|err| err.to_string())?;
@@ -2311,6 +2381,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(checked, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_trash_during_the_scan_snapshot_is_not_resurrected() {
+        let path = temp_db("tombstone");
+        let root = path.with_file_name("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_connection(&path).unwrap();
+        let lib_id = prepare_library(&conn, &root.to_string_lossy(), None).unwrap();
+        let root_spec = root.to_string_lossy().into_owned();
+        let entry = Discovered {
+            session_id: "trashme".to_owned(),
+            storage_path: root.join("trashme.zip"),
+            kind: "zip",
+        };
+        sync_entry(&conn, lib_id, &entry, None).unwrap();
+        // The scan snapshots its watermark before discovery; the trash lands
+        // after — its tombstone rowid must sort past the watermark.
+        let mark = trash_watermark(&conn, &root_spec).unwrap();
+        delete_session(&conn, lib_id, "trashme").unwrap();
+        let skip = trash_resurrections(&conn, lib_id, std::slice::from_ref(&entry), mark).unwrap();
+        assert!(skip.contains("trashme"), "mid-scan trash must be filtered");
+        // A scan starting after the trash instead treats a rediscovered
+        // session as a legitimate re-import: no skip, tombstone cleared.
+        let later = trash_watermark(&conn, &root_spec).unwrap();
+        assert!(later > mark);
+        let skip = trash_resurrections(&conn, lib_id, &[entry], later).unwrap();
+        assert!(skip.is_empty());
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM trash_tombstones WHERE library_id = ?1",
+                params![lib_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "a served tombstone is cleared");
         let _ = std::fs::remove_file(&path);
     }
 
