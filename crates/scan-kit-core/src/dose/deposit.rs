@@ -51,6 +51,8 @@ pub(super) fn prepare(
             || !pencil.y.is_finite()
             || !pencil.sx.is_finite()
             || !pencil.sy.is_finite()
+            || pencil.sx < 0.0
+            || pencil.sy < 0.0
         {
             residual.push(0.0);
             kept.push(0.0);
@@ -1550,6 +1552,24 @@ mod tests {
         assert!(
             shape[2] >= 45,
             "shoot-through lattice collapsed to shape {shape:?}"
+        );
+    }
+
+    #[test]
+    fn a_negative_pencil_width_is_not_clamped_into_a_hot_needle() {
+        let pencil = Pencil {
+            x: 0.0,
+            y: 0.0,
+            sx: -3.0,
+            sy: 3.0,
+            energy: 100.0,
+            amount: 0.1,
+        };
+        let (_, spots) = super::prepare(WATER, &[pencil], Quantity::Dose, 1.0, 0.0, 1e-6, 10.0);
+        assert!(
+            spots.is_empty(),
+            "negative width deposited {} pencils",
+            spots.len()
         );
     }
 

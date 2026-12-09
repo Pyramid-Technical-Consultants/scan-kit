@@ -1178,8 +1178,11 @@ fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
     // coarsen the step rather than truncating the march short of the back
     // face, matching the CPU march. Positions, fog, integration and brick
     // hops are all per-step, so the one coarsened length stays consistent.
-    let mstep = max(voxel, dist / 1024.0);
-    let nstep = i32(clamp(ceil(dist / mstep), 1.0, 1024.0));
+    let coarse = max(voxel, dist / 1024.0);
+    let nstep = i32(clamp(ceil(dist / coarse), 1.0, 1024.0));
+    // ceil() chooses the sample count; the samples then tile the chord
+    // exactly, matching the CPU march instead of charging past the exit.
+    let mstep = dist / f32(nstep);
     let entry = eye + dir * t0;
     let mode = u32(u.dose3.x + 0.5);
     let typical = max(u.dose5.z, 0.000001);
@@ -3636,12 +3639,25 @@ impl Plot {
                     let wider = axis_name_width(&panel.y_label) + y_tick_width(&fitted) + 8.0;
                     if wider > left {
                         left = wider;
-                        plot = snap_plot(PlotRect {
-                            x: cell.x + left,
-                            y: cell.y + top,
-                            w: (cell.w - left - right).max(8.0),
-                            h: (cell.h - top - bottom).max(8.0),
-                        });
+                        let slack_w = cell.w - left - right;
+                        let slack_h = cell.h - top - bottom;
+                        plot = if slack_w <= 0.0 || slack_h <= 0.0 {
+                            PlotRect {
+                                x: cell.x,
+                                y: cell.y,
+                                w: 0.0,
+                                h: 0.0,
+                            }
+                        } else {
+                            // The 8 px floor must not spill into the color
+                            // gutter when the recalculated slack is smaller.
+                            snap_plot(PlotRect {
+                                x: cell.x + left,
+                                y: cell.y + top,
+                                w: slack_w,
+                                h: slack_h,
+                            })
+                        };
                     }
                 }
                 if panel.equal && !panel.orbit && plane.is_none() {
@@ -6641,12 +6657,16 @@ fn label_slots(majors: &[f32], lo: f32, hi: f32, bar: &PlotRect) -> Vec<bool> {
 }
 
 fn color_scale(plot: &Plot, cell: &Cell, line_scale: f32) -> Option<ColorScale> {
+    if cell.plot.w <= 0.0 || cell.plot.h <= 0.0 {
+        return None;
+    }
     let plane = cell_plane(plot, cell)?;
     let (mut lo, mut hi, unit) = presented_limits(plot, cell.panel, plane, line_scale)?;
     if hi < lo {
         std::mem::swap(&mut lo, &mut hi);
     }
-    if !lo.is_finite() || !hi.is_finite() || hi - lo < 1e-8 {
+    let span = hi - lo;
+    if !lo.is_finite() || !hi.is_finite() || !span.is_finite() || span < 1e-8 {
         return None;
     }
     let bar = color_bar_rect(cell);
@@ -8365,16 +8385,22 @@ fn grid_with_side(
     side: usize,
 ) -> Vec<PlotRect> {
     let main = count - side;
-    let cols = columns.max(1);
+    // Columns beyond the main panels are meaningless, as in the ordinary
+    // grid. The side weight is always the last input weight, so keep it
+    // beside the clamped grid columns rather than treating it as a grid column.
+    let cols = columns.max(1).min(main.max(1));
     let rows = main.div_ceil(cols).max(1);
     let gap = 12.0f32;
     let margin = 8.0f32;
     let margin_right = 16.0f32;
     let bands = cols + 1;
     let inner_w = width as f32 - margin - margin_right - gap * (bands.saturating_sub(1) as f32);
+    let last = weights.len().saturating_sub(1);
     let weights: Vec<f32> = weights
         .iter()
-        .map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+        .enumerate()
+        .filter(|(index, _)| *index < cols || *index == last)
+        .map(|(_, w)| if w.is_finite() { w.max(0.0) } else { 0.0 })
         .collect();
     let weight_sum = weights.iter().sum::<f32>().max(1.0e-6);
     let mut col_x = Vec::with_capacity(bands);
@@ -12248,6 +12274,45 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_dose_plot_has_no_color_scale() {
+        let scene = dose_scene(4, vec![1.0; 64], 1, 0);
+        let plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(48, 160);
+        assert!(
+            layout[0].plot.w <= 0.0 || layout[0].plot.h <= 0.0,
+            "test needs a dead plot, got {:?}",
+            layout[0].plot
+        );
+        assert!(color_scale(&plot, &layout[0], 0.0).is_none());
+    }
+
+    #[test]
+    fn a_color_scale_with_an_overflowing_span_is_not_drawn() {
+        let mut scene = dose_scene(4, vec![1.0; 64], 1, 0);
+        scene.volume.lo = -3.0e38;
+        scene.volume.hi = 3.0e38;
+        let plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(400, 160);
+        assert!(color_scale(&plot, &layout[0], 0.0).is_none());
+    }
+
+    #[test]
+    fn a_wider_recalculated_y_axis_does_not_resurrect_the_plot() {
+        let mut scene = dose_scene(4, vec![1.0; 64], 1, 0);
+        scene.panels.truncate(1);
+        scene.columns = 1;
+        scene.row_weights.clear();
+        scene.row_splits.clear();
+        scene.panels[0].xmin = 0.0;
+        scene.panels[0].xmax = 1.0;
+        scene.panels[0].ymin = 0.0;
+        scene.panels[0].ymax = 1.0;
+        let plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(77, 5000);
+        assert_eq!(layout[0].plot.w, 0.0, "{:?}", layout[0].plot);
+    }
+
+    #[test]
     fn dose_views_fill_the_cell_and_the_color_axis_is_numbered() {
         let (majors, _, labels, offset) = color_axis_ticks(0.0, 4.0, 6);
         assert!((majors[0]).abs() < 1e-4);
@@ -12539,6 +12604,35 @@ mod tests {
         );
         assert!(side.h > top.h, "{} {}", side.h, top.h);
         assert!(side.x > top.x);
+    }
+
+    #[test]
+    fn an_oversized_side_grid_clamps_columns_but_keeps_the_side_weight() {
+        let mut scene = line_scene();
+        let panel = scene.panels[0].clone();
+        scene.panels.push(panel.clone());
+        scene.panels.push(panel);
+        scene.columns = 20;
+        let mut weights = vec![100.0; 21];
+        weights[0] = 3.0;
+        weights[1] = 1.0;
+        weights[20] = 2.0;
+        scene.column_weights = weights;
+        scene.side = 1;
+        let plot = Plot::new(&scene, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        let layout = plot.layout(100, 300);
+        for cell in &layout {
+            assert!(
+                cell.cell.w.is_finite() && cell.cell.w > 0.0,
+                "{:?}",
+                cell.cell
+            );
+        }
+        let first = layout[0].cell.w;
+        let second = layout[1].cell.w;
+        let side = layout[2].cell.w;
+        assert!((first / second - 3.0).abs() < 0.05, "{first} {second}");
+        assert!((side / second - 2.0).abs() < 0.05, "{side} {second}");
     }
 
     #[test]

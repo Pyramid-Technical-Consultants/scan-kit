@@ -40,6 +40,31 @@ export function catalogShown(
   );
 }
 
+export function catalogInputNumber(text: string): string | number {
+  const number = Number(text);
+  // A controlled input must keep valid-but-noncanonical text ("1.", "1.0")
+  // or React rewrites it mid-typing and the decimal point is lost.
+  return Number.isFinite(number) && text.trim() !== "" && String(number) === text ? number : text;
+}
+
+export function catalogNumericParams(
+  values: Record<string, unknown>,
+  numericKeys: readonly string[],
+): Record<string, unknown> {
+  const copy = { ...values };
+  for (const key of numericKeys) {
+    const value = copy[key];
+    if (typeof value !== "string" || value.trim() === "") {
+      continue;
+    }
+    const number = Number(value);
+    if (Number.isFinite(number)) {
+      copy[key] = number;
+    }
+  }
+  return copy;
+}
+
 const BIN_BUTTONS = ["Auto", "8", "16", "32", "64"];
 
 /** Two or three short labels sit in a joined button row. Bin counts are the one five-item row. */
@@ -214,12 +239,10 @@ export function CatalogField({
         title={param.tooltip}
         value={value == null || (typeof value === "number" && !Number.isFinite(value)) ? "" : String(value)}
         onChange={(event) => {
-          const text = event.target.value;
-          const number = Number(text);
           // Pass partial text through for finiteOnly too — swallowing a
           // keystroke in a controlled input reverts it, so "-", "1e", and
           // clearing the field can never be typed.
-          onChange(Number.isFinite(number) && text.trim() !== "" ? number : text);
+          onChange(catalogInputNumber(event.target.value));
         }}
       />
       {param.suffix != null && param.suffix.length > 0 ? (

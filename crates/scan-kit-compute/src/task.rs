@@ -1554,6 +1554,17 @@ impl Stage for McPlotStage {
         if self.worker.is_none() {
             return false;
         }
+        // A successful MC worker stays alive awaiting extension. Finished
+        // before that means error/panic/stop — retargeting it would store a
+        // target nobody reads, so the caller must build a fresh task.
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+            || locked(&self.shared.error).is_some()
+        {
+            return false;
+        }
         // The reused run still belongs to its own session set — a different
         // session that produces an identical job must get a fresh task.
         if root != self.root || sessions != self.sessions {
@@ -2030,6 +2041,24 @@ impl Stage for CopyStage {
 // hazard no in-process lock can close.
 static EXPORT_PUBLISH: Mutex<()> = Mutex::new(());
 
+/// Acquire the export commit lock without parking a cancelled poll behind a
+/// wedged destination write. Once acquired, the guard has exactly the same
+/// critical-section meaning as the round-10 blocking lock.
+fn acquire_export_publish(cancel: &Cancel) -> Result<std::sync::MutexGuard<'static, ()>, ()> {
+    loop {
+        match EXPORT_PUBLISH.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if cancel.is_cancelled() {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// A `write_dose`/`write_report` task. The patient transport runs through the
 /// same sliced `McRun` the volumetric view uses, so each poll reports history
 /// progress and a cancel lands mid-run instead of after it. No worker thread:
@@ -2093,7 +2122,13 @@ impl ExportStage {
         // export's cleanup deletes the replacement's artifact. The cancel
         // check comes first: a cancelled export reports cancelled even when
         // the inputs never loaded.
-        let _publish = EXPORT_PUBLISH.lock().unwrap_or_else(|err| err.into_inner());
+        let _publish = match acquire_export_publish(cancel) {
+            Ok(guard) => guard,
+            Err(()) => {
+                self.report.phase = Phase::Cancelled;
+                return Poll::Cancelled;
+            }
+        };
         if cancel.is_cancelled() {
             self.report.phase = Phase::Cancelled;
             return Poll::Cancelled;
@@ -2908,6 +2943,49 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_mc_worker_cannot_be_retargeted() {
+        // Successful workers intentionally stay alive for extension; a
+        // finished handle with shared.error is a dead failure, not a reusable run.
+        let root = scratch();
+        write_session(&root, "sess");
+        let sessions = vec!["sess".to_owned()];
+        let options = json!({ "model": "mc", "histories": "1000", "voxel": "4" });
+        let (_scene, jobs) = capture_job(&root, &sessions, &options);
+        assert!(!jobs.is_empty(), "the fixture must capture an MC job");
+        let mut stage = McPlotStage::new(
+            &root,
+            &sessions,
+            &options,
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            &[[0.2, 0.4, 0.8, 1.0]],
+        );
+        stage.jobs = jobs;
+        let shared = Arc::clone(&stage.shared);
+        stage.worker = Some(std::thread::spawn(move || {
+            *locked(&shared.error) = Some("gpu gone".into());
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stage.worker.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "worker did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !stage.retarget(
+                "volumetric",
+                &root,
+                &sessions,
+                &options,
+                &[[0.2, 0.4, 0.8, 1.0]],
+                [0.1, 0.1, 0.1, 1.0],
+                [0.9, 0.9, 0.9, 1.0],
+            ),
+            "a dead worker must be replaced with a fresh task"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_monte_carlo_button_starts_monte_carlo() {
         assert!(wants_mc("volumetric", &json!({ "model": "Monte Carlo" })));
         assert!(wants_mc("volumetric", &json!({ "model": "mc" })));
@@ -3136,6 +3214,52 @@ mod tests {
             }
         });
         assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cancelled_export_does_not_wait_for_a_wedged_publish_lock() {
+        // Export A may sit inside a dead destination write with the publish
+        // mutex held. A pre-cancelled export B must refuse the queue instead
+        // of parking its poll thread behind A forever.
+        let root = scratch();
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dose.dcm");
+        let mut stage = ExportStage::new(
+            true,
+            &root,
+            &["sess".to_owned()],
+            &json!({ "dest": dest.display().to_string() }),
+        );
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let result = McResult {
+            volume: Volume {
+                origin: [0.0; 3],
+                shape: [1, 1, 1],
+                spacing: [1.0; 3],
+                values: vec![0.0],
+            },
+            uncertainty: 0.0,
+            histories: 0,
+            ledger: [0.0; 6],
+            let_d: Vec::new(),
+        };
+        std::thread::scope(|scope| {
+            let guard = EXPORT_PUBLISH.lock().unwrap_or_else(|err| err.into_inner());
+            let worker = scope.spawn(|| stage.finish(result, &cancel));
+            std::thread::sleep(Duration::from_millis(100));
+            let waited_on_lock = !worker.is_finished();
+            // Let the old blocking implementation finish so the assertion
+            // below can fail without deadlocking the test process.
+            drop(guard);
+            let outcome = worker.join().unwrap();
+            assert!(matches!(outcome, Poll::Cancelled), "{outcome:?}");
+            assert!(
+                !waited_on_lock,
+                "a cancelled export must not wait behind the publish lock"
+            );
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 

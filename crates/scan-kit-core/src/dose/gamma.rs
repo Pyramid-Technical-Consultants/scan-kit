@@ -510,7 +510,13 @@ pub(super) fn sample_linear(vol: &[f32], shape: [usize; 3], x: f32, y: f32, z: f
                 let wx = if dx == 0 { 1.0 - tx } else { tx };
                 let wy = if dy == 0 { 1.0 - ty } else { ty };
                 let wz = if dz == 0 { 1.0 - tz } else { tz };
-                acc += value * wx * wy * wz;
+                let weight = wx * wy * wz;
+                // A NaN marks an unscored voxel. At exact centers the other
+                // taps carry no weight, so they must never reach the blend.
+                if weight == 0.0 {
+                    continue;
+                }
+                acc += value * weight;
             }
         }
     }
@@ -520,6 +526,24 @@ pub(super) fn sample_linear(vol: &[f32], shape: [usize; 3], x: f32, y: f32, z: f
 #[cfg(test)]
 mod tests {
     use super::{gamma_index, gamma_offsets, projected_gamma, robust_high, sample_linear, Volume};
+
+    #[test]
+    fn a_zero_weight_nan_tap_does_not_poison_an_exact_sample() {
+        // At an exact voxel center the neighbor tap has zero weight. NaN is
+        // the unscored marker there and must not reach the blend at all.
+        let (gamma, passed, scored) = gamma_index(
+            &[1.0, 0.0],
+            &[1.0, f32::NAN],
+            [2, 1, 1],
+            3.0,
+            2.0,
+            [1.0; 3],
+            0.0,
+        );
+        assert_eq!(scored, 1);
+        assert_eq!(passed, 1);
+        assert_eq!(gamma[0], 0.0, "{gamma:?}");
+    }
 
     // [req:SK-SFTW-006]
     #[test]

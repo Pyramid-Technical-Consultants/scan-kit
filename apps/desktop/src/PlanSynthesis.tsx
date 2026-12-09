@@ -55,7 +55,7 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import { optionIcon } from "@/option-icons";
-import { CatalogField, catalogShown } from "@/CatalogField";
+import { CatalogField, catalogInputNumber, catalogNumericParams, catalogShown } from "@/CatalogField";
 import { ButtonSegmentGroup } from "@/components/button-segment-group";
 import { notifyError, notifySaved } from "@/notify";
 import { usePageLoad } from "@/page-load";
@@ -151,6 +151,13 @@ function defaultsOf(template: Template): Record<string, unknown> {
     values[param.key] = param.default;
   }
   return values;
+}
+
+function numericParams(template: Template, values: Record<string, unknown>): Record<string, unknown> {
+  return catalogNumericParams(
+    values,
+    template.params.filter((param) => param.kind === "float" || param.kind === "int").map((param) => param.key),
+  );
 }
 
 function labelParts(label: string): { name: string; unit?: string } {
@@ -340,7 +347,7 @@ export function PlanSynthesis() {
     try {
       const result = await invoke<PlanResult>("scan_kit_synthesize_plan", {
         template: template.id,
-        params: values,
+        params: numericParams(template, values),
       });
       if (seq === generateSeq.current) {
         setPreview(null);
@@ -412,7 +419,7 @@ export function PlanSynthesis() {
       }
       await invoke("scan_kit_synthesize_plan", {
         template: template.id,
-        params: values,
+        params: numericParams(template, values),
         path: selected,
         csv: plan.csv,
       });
@@ -636,12 +643,10 @@ function NumberInput({
         max={param.maximum}
         step={param.step}
         onChange={(event) => {
-          const text = event.target.value;
-          const number = Number(text);
           // Pass partial text through like CatalogField — "-", "1e", and a
           // cleared field are valid intermediate input, and NaN must never
           // reach params.
-          onChange(param.key, Number.isFinite(number) && text.trim() !== "" ? number : text);
+          onChange(param.key, catalogInputNumber(event.target.value));
         }}
       />
       {prefix == null || prefix.length === 0 ? null : (

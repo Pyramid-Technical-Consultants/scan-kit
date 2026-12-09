@@ -34,7 +34,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { CatalogField, catalogShown } from "@/CatalogField";
+import { CatalogField, catalogNumericParams, catalogShown } from "@/CatalogField";
 import {
   editCell,
   editField,
@@ -267,10 +267,14 @@ export function ConfigTuning({
       return null;
     }
     const formValue = dirty ? form : null;
+    const numericKeys = workflow.params
+      .filter((param) => param.kind === "float" || param.kind === "int")
+      .map((param) => param.key);
+    const params = catalogNumericParams(viewParams, numericKeys);
     return {
       stamp: JSON.stringify({
         workflow: workflow.id,
-        params: viewParams,
+        params,
         sessions: sessionIds.join("|"),
         folder,
         xml,
@@ -284,7 +288,7 @@ export function ConfigTuning({
       form: formValue,
       folder,
       sessionIds,
-      params: viewParams,
+      params,
       configDir,
       file,
     };

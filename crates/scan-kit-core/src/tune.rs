@@ -199,13 +199,19 @@ fn tune_sigma(
     params: &Value,
     session_label: &str,
 ) -> Result<(String, Vec<String>, Vec<String>, Vec<Vec<Value>>, bool), String> {
-    let tolerance = number(params, "sigma_tolerance_percent", 20.0)?.max(0.0);
+    let tolerance = number(params, "sigma_tolerance_percent", 20.0)?;
+    if tolerance < 0.0 {
+        return Err("sigma_tolerance_percent must be at least 0%".into());
+    }
     // At >=100 the band degenerates to [0, inf) - coverage reads 100% green
     // for any sigma and the tune means nothing.
     if tolerance >= 100.0 {
         return Err("sigma tolerance must be below 100%".into());
     }
-    let headroom = number(params, "sigma_lower_headroom_percent", 1.0)?.max(0.0);
+    let headroom = number(params, "sigma_lower_headroom_percent", 1.0)?;
+    if headroom < 0.0 {
+        return Err("sigma_lower_headroom_percent must be at least 0%".into());
+    }
     if headroom >= 100.0 {
         return Err("sigma lower headroom must be below 100%".into());
     }
@@ -643,31 +649,42 @@ fn tune_distance(
             };
         processed += 1;
         let mut wrote = false;
+        // Distance and zero offset are one coupled correction. Validate both
+        // halves before either write so a bad value cannot leave a half-fit.
+        let mut pair_valid = true;
         if !old_sdd.is_finite() {
             warnings.push(format!(
                 "{device}: unreadable source_to_device_distance_mm, left unchanged."
             ));
+            pair_valid = false;
         } else if !(new_sdd.is_finite() && new_sdd > 0.0) {
             // A finite old length times an accepted fit gain can still overflow;
             // format_distance would write the literal text "NaN".
             warnings.push(format!(
                 "{device}: scaled source_to_device_distance_mm is not a finite positive length, left unchanged."
             ));
-        } else if sdd_after != sdd_before {
-            chamber.children[sdd_index].text = sdd_after.clone();
-            wrote = true;
+            pair_valid = false;
         }
         if !old_offset.is_finite() {
             warnings.push(format!(
                 "{device}: unreadable zero_offset_at_iso_mm, left unchanged."
             ));
+            pair_valid = false;
         } else if !new_offset.is_finite() {
             warnings.push(format!(
                 "{device}: scaled zero_offset_at_iso_mm is not finite, left unchanged."
             ));
-        } else if off_after != off_before {
-            chamber.children[offset_index].text = off_after.clone();
-            wrote = true;
+            pair_valid = false;
+        }
+        if pair_valid {
+            if sdd_after != sdd_before {
+                chamber.children[sdd_index].text = sdd_after.clone();
+                wrote = true;
+            }
+            if off_after != off_before {
+                chamber.children[offset_index].text = off_after.clone();
+                wrote = true;
+            }
         }
         if wrote {
             updates += 1;
@@ -1417,12 +1434,14 @@ fn fit_scale(plan: &[f64], measured: &[f64], weights: &[f64]) -> Option<ScaleFit
             .collect();
         let kept_span = kept_plan.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - kept_plan.iter().copied().fold(f64::INFINITY, f64::min);
-        if kept_plan.len() >= 8 && kept_span >= 20.0 {
-            if let Some(refit) = line_fit(&kept_plan, &kept_measured, &kept_weights) {
-                fit = refit;
-                keep = mask;
-            }
+        if kept_plan.len() < 8 || kept_span < 20.0 {
+            // Rejecting outliers must fail closed: keeping the original fit
+            // would re-admit the exact contamination the mask removed.
+            return None;
         }
+        let refit = line_fit(&kept_plan, &kept_measured, &kept_weights)?;
+        fit = refit;
+        keep = mask;
     }
     let n_rejected = keep.iter().filter(|keep| !**keep).count();
     let (gain, bias, stderr) = fit;
@@ -1513,10 +1532,22 @@ fn outlier_mask(residual: &[f64]) -> Option<Vec<bool>> {
         .map(|value| (value - centre).abs())
         .collect();
     let mad = median(&abs);
-    if mad <= 0.0 {
-        return None;
-    }
-    let sigma = 1.4826 * mad;
+    let sigma = if mad > 0.0 {
+        1.4826 * mad
+    } else {
+        // Quantized readouts can collapse MAD to zero. The fallback stays
+        // median-centered; 1.253314 converts mean absolute deviation to sigma.
+        let finite: Vec<f64> = abs
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .collect();
+        let mean_ad = finite.iter().sum::<f64>() / finite.len().max(1) as f64;
+        if mean_ad <= 0.0 {
+            return None;
+        }
+        1.253314 * mean_ad
+    };
     let keep: Vec<bool> = residual
         .iter()
         .map(|value| (value - centre).abs() <= 5.0 * sigma)
@@ -1701,6 +1732,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_offset_blocks_the_coupled_distance_write() {
+        // Distance and zero-offset are one coupled correction. An unreadable
+        // offset must leave the chamber untouched rather than writing only
+        // the source-to-device half of the pair.
+        let xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_X"/>
+              <source_to_device_distance_mm>1000</source_to_device_distance_mm>
+              <zero_offset_at_iso_mm></zero_offset_at_iso_mm>
+            </ion_chamber></devices>
+        "#;
+        let plan: Vec<f64> = [-70.0, -50.0, -30.0, -10.0, 10.0, 30.0, 50.0, 70.0].into();
+        let mut spots = empty_spots();
+        spots.plan_x = plan.clone();
+        spots.measured[0] = plan.iter().map(|x| 1.01 * x).collect();
+        let result = run_tune("ic_distance_tuning", xml, &spots, &json!({}), "s").unwrap();
+        let out = result["xml"].as_str().unwrap();
+        assert!(
+            out.contains("<source_to_device_distance_mm>1000</source_to_device_distance_mm>"),
+            "{out}"
+        );
+        assert!(!out.contains("1010"), "{out}");
+        assert!(result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("zero_offset_at_iso_mm")));
+    }
+
+    #[test]
     fn a_mistyped_number_errors_instead_of_defaulting() {
         assert!(number(&serde_json::json!({"k": "soon"}), "k", 1.0).is_err());
         assert_eq!(number(&serde_json::json!({}), "k", 2.0).unwrap(), 2.0);
@@ -1708,6 +1769,57 @@ mod tests {
             number(&serde_json::json!({"k": null}), "k", 2.0).unwrap(),
             2.0
         );
+    }
+
+    #[test]
+    fn distance_fit_fails_when_outlier_rejection_destroys_spread() {
+        // Twelve rows pass the entry gates, but the four edge rows are
+        // outliers. The eight honest central rows span only 10 mm, so the
+        // original contaminated fit must not survive as a fallback.
+        let plan = vec![
+            -15.0, -10.0, -5.0, -4.0, -3.0, -2.0, 2.0, 3.0, 4.0, 5.0, 10.0, 15.0,
+        ];
+        let offsets = [
+            30.0, 30.0, 0.0, 0.2, -0.2, 0.1, -0.1, 0.2, -0.2, 0.0, 30.0, 30.0,
+        ];
+        let measured: Vec<f64> = plan.iter().zip(offsets).map(|(x, off)| x + off).collect();
+        assert!(fit_scale(&plan, &measured, &[]).is_none());
+    }
+
+    #[test]
+    fn a_zero_mad_still_rejects_gross_distance_outliers() {
+        // Quantized strip readouts often repeat one residual exactly. That
+        // collapses MAD to zero; the mean-deviation fallback must still let
+        // the robust mask reject the gross edge rows.
+        // With MAD exactly zero the fallback scale is itself inflated by
+        // every outlier; at the existing 5-sigma gate one gross edge row is
+        // the strongest rejectable case for eight identical-center rows.
+        let mut residual = vec![0.0; 8];
+        residual.push(100.0);
+        let mask = outlier_mask(&residual).expect("the outlier is still masked");
+        assert!(mask[..8].iter().all(|keep| *keep), "{mask:?}");
+        assert!(!mask[8], "{mask:?}");
+        // No spread at all remains unrejectable — every row is equally good.
+        assert!(outlier_mask(&[0.0; 8]).is_none());
+    }
+
+    #[test]
+    fn a_negative_sigma_tolerance_is_rejected() {
+        let xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_X"/>
+              <beam_sigma_conversions in_units="MEV" out_units="mm" min_energy="70" max_energy="250" K0="5" K1="0" K2="0" K3="0"/>
+            </ion_chamber></devices>
+        "#;
+        let err = run_tune(
+            "sigma_tuning",
+            xml,
+            &empty_spots(),
+            &json!({"sigma_tolerance_percent": -20.0}),
+            "one session",
+        )
+        .expect_err("a negative tolerance violates the schema minimum");
+        assert!(err.contains("sigma_tolerance_percent"), "{err}");
     }
 
     #[test]

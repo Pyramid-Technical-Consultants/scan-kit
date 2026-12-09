@@ -1237,13 +1237,19 @@ mod net {
         };
         // LIST<dir> errors conflate missing and denied in one 550 - probe
         // the parent: genuinely absent is None, anything else is Err.
-        let items = match fs.list(parent) {
-            Ok(items) => items,
+        let (items, dropped) = match fs.list_with_dropped(parent) {
+            Ok(pair) => pair,
             Err(err) => match fs.stat(parent) {
                 Ok(None) => return Ok(None),
                 _ => return Err(err),
             },
         };
+        if dropped > 0 {
+            return Err(format!(
+                "{parent} listing dropped {dropped} entr{} - cannot certify whether {path} exists",
+                if dropped == 1 { "y" } else { "ies" }
+            ));
+        }
         // Case-folding servers (IIS FTP) may list a different case
         // than the request sent — but an exact match anywhere in the
         // listing must win over an earlier entry that differs only by
@@ -1724,6 +1730,7 @@ mod net {
 
         struct ListFs {
             items: Vec<Item>,
+            dropped: usize,
         }
 
         impl Fs for ListFs {
@@ -1738,6 +1745,10 @@ mod net {
                         mtime_ns: item.mtime_ns,
                     })
                     .collect())
+            }
+
+            fn list_with_dropped(&mut self, path: &str) -> Result<(Vec<Item>, usize), String> {
+                Ok((self.list(path)?, self.dropped))
             }
 
             fn read(&mut self, _path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1772,6 +1783,7 @@ mod net {
             // single-pass icase match used to stat `Sess` for `sess`.
             let mut fs = ListFs {
                 items: vec![listed("Sess", 100), listed("sess", 200)],
+                dropped: 0,
             };
             let exact = stat_from_list(&mut fs, "/root/sess").unwrap().unwrap();
             assert_eq!(exact.size, 200);
@@ -1780,6 +1792,20 @@ mod net {
             let folded = stat_from_list(&mut fs, "/root/SESS").unwrap().unwrap();
             assert_eq!(folded.size, 100);
             assert!(stat_from_list(&mut fs, "/root/absent").unwrap().is_none());
+        }
+
+        #[test]
+        fn stat_from_list_errors_when_the_parent_listing_is_partial() {
+            // The target may be the dropped line itself; an incomplete parent
+            // listing cannot certify absence as Ok(None).
+            let mut fs = ListFs {
+                items: Vec::new(),
+                dropped: 1,
+            };
+            let err = stat_from_list(&mut fs, "/root/input_map.csv")
+                .err()
+                .expect("a partial listing cannot certify absence");
+            assert!(err.contains("dropped"), "{err}");
         }
 
         #[test]

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
-import { CatalogField } from "@/CatalogField";
+import { CatalogField, catalogNumericParams } from "@/CatalogField";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -34,6 +34,20 @@ type Catalog = {
 
 const IDLE =
   "Synthetic studies carry no patient data. Open one in Volumetric with Open Study.";
+const NUMERIC_KEYS = [
+  "pixel",
+  "slice",
+  "gantry",
+  "couch",
+  "spot_pitch",
+  "range_shifter_wet",
+  "mu_per_spot",
+  "fractions",
+];
+
+function numericParams(params: Params): Record<string, unknown> {
+  return catalogNumericParams({ ...params }, NUMERIC_KEYS);
+}
 
 export function PhantomSynthesis() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -91,7 +105,7 @@ export function PhantomSynthesis() {
         return;
       }
       setPreviewing(true);
-      void invoke<{ summary: string }>("scan_kit_phantom_preview", { params })
+      void invoke<{ summary: string }>("scan_kit_phantom_preview", { params: numericParams(params) })
         .then((next) => {
           if (!cancel) {
             setSummary(next.summary);
@@ -167,7 +181,7 @@ export function PhantomSynthesis() {
       // freshest params, not the pre-dialog snapshot.
       const written = await invoke<{ status: string; folder: string }>("scan_kit_write_phantom", {
         parent: selectedDir,
-        params: paramsRef.current,
+        params: numericParams(paramsRef.current ?? params),
       });
       setStatus(written.status);
       setWrittenDir(parentDir(written.folder) ?? null);

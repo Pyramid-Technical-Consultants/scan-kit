@@ -429,7 +429,10 @@ fn source_for(headers: &[String], requested: &str) -> Source {
             return Source::Index { index, scale };
         }
     }
-    if let Some(derived) = DERIVED_SUMS.iter().find(|item| item.target == requested) {
+    if let Some(derived) = DERIVED_SUMS
+        .iter()
+        .find(|item| concept_of(requested) == Some(item.target))
+    {
         let mut indexes = Vec::new();
         let mut raws = Vec::new();
         for source in derived.sources {
@@ -661,6 +664,25 @@ mod tests {
         let files = vec![b"r_ic1_x_strip_sum,r_ic1_y_strip_sum\n3e-12,4e-12\n".to_vec()];
         let loaded = project_files(&files, &["ic1_strip_sum".to_owned()]).unwrap();
         assert_eq!(loaded["columns"][0]["values"][0], json!(7.0));
+    }
+
+    #[test]
+    fn derived_strip_sum_aliases_reach_the_same_sum() {
+        let files = vec![b"r_ic1_x_strip_sum,r_ic1_y_strip_sum
+3e-12,4e-12
+"
+        .to_vec()];
+        let requested = vec![
+            "ic1_strip_sum".to_owned(),
+            "ic1_stripsum".to_owned(),
+            "ic1_strip_sum_channel".to_owned(),
+            "IC1_STRIPSUM".to_owned(),
+        ];
+        let loaded = project_files(&files, &requested).unwrap();
+        assert!(loaded["missing"].as_array().unwrap().is_empty());
+        for column in loaded["columns"].as_array().unwrap() {
+            assert_eq!(column["values"][0], json!(7.0), "{column}");
+        }
     }
 
     #[test]

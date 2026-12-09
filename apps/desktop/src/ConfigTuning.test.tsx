@@ -216,6 +216,43 @@ it("previews a tune, then applies it after confirmation", async () => {
   vi.useRealTimers();
 });
 
+it("keeps decimal input text long enough to commit 1.05", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(
+      <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+    );
+  });
+  const input = document.querySelector<HTMLInputElement>("[data-slot=input][type=number]");
+  expect(input).toBeTruthy();
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  const edit = async (value: string) => {
+    await act(async () => {
+      setter.call(input!, value);
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  await edit("");
+  for (const digit of "1.05") {
+    await edit(`${input!.value}${digit}`);
+  }
+  expect(input!.value).toBe("1.05");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(250);
+  });
+  const calls = vi.mocked(invoke).mock.calls.filter((call) => call[0] === "scan_kit_config_tune");
+  expect(calls.length).toBeGreaterThan(0);
+  expect(calls[calls.length - 1]?.[1]).toEqual(
+    expect.objectContaining({
+      params: expect.objectContaining({ sigma_tolerance_percent: 1.05 }),
+    }),
+  );
+  vi.useRealTimers();
+});
+
 it("coalesces superseded previews instead of piling up backend jobs", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   // The first tune invoke stays pending — while it does, a superseding
