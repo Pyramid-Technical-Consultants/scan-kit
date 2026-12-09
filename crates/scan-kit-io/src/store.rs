@@ -438,7 +438,7 @@ pub(crate) fn cached_zips(
 /// no trashes by construction.
 pub(crate) fn trash_watermark(conn: &Connection, root: &str) -> Result<i64, String> {
     conn.query_row(
-        "SELECT COALESCE((SELECT MAX(t.rowid) FROM trash_tombstones t
+        "SELECT COALESCE((SELECT MAX(t.id) FROM trash_tombstones t
           JOIN libraries l ON l.id = t.library_id
           WHERE l.root_path = ?1), 0)",
         params![root],
@@ -458,7 +458,7 @@ pub(crate) fn trash_resurrections(
     watermark: i64,
 ) -> Result<HashSet<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT rowid, session_id FROM trash_tombstones WHERE library_id = ?1")
+        .prepare("SELECT id, session_id FROM trash_tombstones WHERE library_id = ?1")
         .map_err(|err| err.to_string())?;
     let rows = stmt
         .query_map(params![lib_id], |row| {
@@ -478,11 +478,8 @@ pub(crate) fn trash_resurrections(
     }
     drop(stmt);
     for rowid in clear {
-        conn.execute(
-            "DELETE FROM trash_tombstones WHERE rowid = ?1",
-            params![rowid],
-        )
-        .map_err(|err| err.to_string())?;
+        conn.execute("DELETE FROM trash_tombstones WHERE id = ?1", params![rowid])
+            .map_err(|err| err.to_string())?;
     }
     Ok(skip)
 }
@@ -1224,6 +1221,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
                 UNIQUE(library_id, session_id)
             );
             CREATE TABLE IF NOT EXISTS trash_tombstones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 library_id INTEGER NOT NULL,
                 session_id TEXT NOT NULL,
                 UNIQUE(library_id, session_id)
@@ -1792,8 +1790,9 @@ pub fn delete_session(conn: &Connection, lib_id: i64, session_id: &str) -> Resul
         .map_err(|err| err.to_string())?;
         // The row being gone cannot distinguish "never existed" from
         // "trashed" to a library scan that snapshotted the files before this
-        // commit — the tombstone can. rowid ordering is the sequence a scan
-        // watermarks against. ponytail: rows are never swept — one ~40 byte
+        // commit — the tombstone can. the AUTOINCREMENT id ordering is the
+        // sequence a scan watermarks against — plain rowids can be reused
+        // after a delete, which would reopen the race. ponytail: rows are never swept — one ~40 byte
         // row per trashed session, so the table grows only with user
         // actions; a re-imported session's tombstone is cleared on scan.
         conn.execute(

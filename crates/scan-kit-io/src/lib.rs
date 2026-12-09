@@ -1160,7 +1160,7 @@ pub fn index_library(
     // compute them before STORE_LOCK so the write tx below stays short.
     let total = found.entries.len() as u64;
     let is_local = matches!(opened, location::Opened::Local(_));
-    let fingerprints = compute_fingerprints(&found.entries, is_local, total, keep)?;
+    let mut fingerprints = compute_fingerprints(&found.entries, is_local, total, keep)?;
     let mut places = found
         .entries
         .iter()
@@ -1199,9 +1199,21 @@ pub fn index_library(
         // the catalog with its files already gone.
         let resurrecting = store::trash_resurrections(&tx, lib_id, &found.entries, trash_mark)?;
         if !resurrecting.is_empty() {
-            found
-                .entries
-                .retain(|entry| !resurrecting.contains(&entry.session_id));
+            // entries and fingerprints are positional pairs — dropping an
+            // entry without its fingerprint would shift every later session
+            // onto the wrong size/mtime and poison the hydration decisions.
+            let mut index = 0;
+            let mut kept = Vec::new();
+            found.entries.retain(|entry| {
+                let fp = fingerprints[index];
+                index += 1;
+                if resurrecting.contains(&entry.session_id) {
+                    return false;
+                }
+                kept.push(fp);
+                true
+            });
+            fingerprints = kept;
             places.retain(|(session_id, _)| !resurrecting.contains(session_id));
         }
         let ids = places

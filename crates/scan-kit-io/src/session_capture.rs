@@ -1420,21 +1420,32 @@ fn write_input_map(
             // Same normalization the other export paths apply — a suffixed
             // header would write `spot_no(x)` for a column readers look up
             // as `spot_no`.
-            // A prior export reused as the next plan already carries these
-            // columns — appending the same names again would write duplicate
-            // headers that readers resolve to the stale first column, making
-            // the delivered values unreachable. Keep the plan's column (the
-            // input record this file documents) and give the delivery copy
-            // an unambiguous name instead.
+            // Delivery copies always carry the delivered_ prefix: a bare
+            // `layer_id` would either collide with the plan's own column
+            // (duplicate headers no reader can reach) or, for plans without
+            // one, masquerade as the planned column downstream — the
+            // termination summary reads the first case-insensitive match
+            // as the plan of record. Column resolution in this codebase is
+            // case-insensitive, so collisions must be too, and a reused
+            // export can already carry delivered_* names — uniquify against
+            // both existing and freshly generated headers.
+            let mut taken: std::collections::HashSet<String> = sheet
+                .header
+                .iter()
+                .map(|existing| existing.to_ascii_lowercase())
+                .collect();
             let names: Vec<String> = extra
                 .iter()
                 .map(|i| {
-                    let base = base_name(&spot.header[*i]).to_owned();
-                    if sheet.header.iter().any(|existing| existing == &base) {
-                        format!("delivered_{base}")
-                    } else {
-                        base
+                    let base = format!("delivered_{}", base_name(&spot.header[*i]));
+                    let mut candidate = base.clone();
+                    let mut suffix = 2;
+                    while taken.contains(&candidate.to_ascii_lowercase()) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
                     }
+                    taken.insert(candidate.to_ascii_lowercase());
+                    candidate
                 })
                 .collect();
             // Pad short rows first — flexible parsing leaves them under the
@@ -1835,12 +1846,22 @@ fn write_termination(
         text.push_str(&format!("Beam on time: {} seconds\n", num_text(beam)));
     }
     if delivered_layers > 0 {
-        let planned = planned_layers.unwrap_or(delivered_layers);
-        text.push_str(&format!("Layer delivery: {delivered_layers}/{planned}\n"));
+        // Substituting delivered as planned printed n/n — a partially
+        // delivered plan with no layer column would read as complete.
+        match planned_layers {
+            Some(planned) => {
+                text.push_str(&format!("Layer delivery: {delivered_layers}/{planned}\n"))
+            }
+            None => text.push_str(&format!("Layer delivery: {delivered_layers}/?\n")),
+        }
     }
     if delivered_spots > 0 {
-        let planned = planned_spots.unwrap_or(delivered_spots);
-        text.push_str(&format!("Spot delivery: {delivered_spots}/{planned}\n"));
+        match planned_spots {
+            Some(planned) => {
+                text.push_str(&format!("Spot delivery: {delivered_spots}/{planned}\n"))
+            }
+            None => text.push_str(&format!("Spot delivery: {delivered_spots}/?\n")),
+        }
     }
     if let (Some(lo), Some(hi)) = (
         energies.iter().copied().reduce(f64::min),
@@ -2415,6 +2436,36 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_without_layer_id_does_not_fake_complete_delivery() {
+        // No plan layer column exists at all — substituting delivered as
+        // planned would print n/n for an interrupted delivery.
+        let dir = std::env::temp_dir().join(format!("sk_nolayer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "ENERGY,X_POSITION,Y_POSITION,CHARGE_REQ
+100,1,1,5
+",
+        )
+        .unwrap();
+        let dev = device("RCI");
+        let delivered = sheet(
+            "spot_no,layer_id
+1,0
+",
+        );
+        let spots = vec![(&dev, delivered)];
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Layer delivery"))
+            .unwrap_or("");
+        assert_eq!(line, "Layer delivery: 1/?", "faked completion: {line}");
+    }
+
+    #[test]
     fn a_reused_input_map_plan_does_not_duplicate_reserved_headers() {
         // A prior export reused as the next plan already carries spot_no /
         // layer_id / beam_off — re-appending those names would write
@@ -2455,6 +2506,25 @@ mod tests {
         assert_eq!(spot_no_count, 1, "duplicate reserved header: {header}");
         assert!(header.contains("delivered_spot_no"), "{header}");
         assert!(header.contains("delivered_layer_id"), "{header}");
+        // Second generation: that export reused as the next plan already
+        // carries delivered_spot_no — the fresh copy must uniquify rather
+        // than duplicate it, and a case-variant plan header (SPOT_NO) is a
+        // collision because column resolution here is case-insensitive.
+        let reused = written.as_bytes();
+        write_input_map(
+            "127.0.0.1:1",
+            None,
+            Some(reused),
+            Some(&rci),
+            &dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let second = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        let header2 = second.lines().next().unwrap_or("");
+        let dups = |name: &str| header2.split(',').filter(|cell| *cell == name).count();
+        assert_eq!(dups("delivered_spot_no"), 1, "{header2}");
+        assert_eq!(dups("delivered_spot_no_2"), 1, "{header2}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
