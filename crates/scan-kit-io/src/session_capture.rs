@@ -1420,9 +1420,22 @@ fn write_input_map(
             // Same normalization the other export paths apply — a suffixed
             // header would write `spot_no(x)` for a column readers look up
             // as `spot_no`.
+            // A prior export reused as the next plan already carries these
+            // columns — appending the same names again would write duplicate
+            // headers that readers resolve to the stale first column, making
+            // the delivered values unreachable. Keep the plan's column (the
+            // input record this file documents) and give the delivery copy
+            // an unambiguous name instead.
             let names: Vec<String> = extra
                 .iter()
-                .map(|i| base_name(&spot.header[*i]).to_owned())
+                .map(|i| {
+                    let base = base_name(&spot.header[*i]).to_owned();
+                    if sheet.header.iter().any(|existing| existing == &base) {
+                        format!("delivered_{base}")
+                    } else {
+                        base
+                    }
+                })
                 .collect();
             // Pad short rows first — flexible parsing leaves them under the
             // header length, and pushing the new cells there would land them
@@ -1532,13 +1545,20 @@ fn column_values(sheet: &Sheet, name: &str) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-/// `input_map.csv` headers come from the plan CSV (`ENERGY`) or the device
-/// control table (`energy`); match either.
-fn column_icase(sheet: &Sheet, name: &str) -> Vec<f64> {
-    let index = sheet
+/// First header position matching `name` case-insensitively. `input_map.csv`
+/// headers come from the plan CSV (`ENERGY`) or the device control table
+/// (`energy`); match either. First-position matters for the layer count:
+/// the plan's column always precedes the appended RCI delivery columns, so
+/// the first match is the plan's.
+fn column_index_icase(sheet: &Sheet, name: &str) -> Option<usize> {
+    sheet
         .header
         .iter()
-        .position(|cell| base_name(cell.trim()).eq_ignore_ascii_case(name));
+        .position(|cell| base_name(cell.trim()).eq_ignore_ascii_case(name))
+}
+
+fn column_icase(sheet: &Sheet, name: &str) -> Vec<f64> {
+    let index = column_index_icase(sheet, name);
     index
         .map(|i| {
             sheet
@@ -1700,9 +1720,8 @@ fn write_termination(
             Some(targets.iter().map(|v| *v as f64).sum::<f64>() * scale)
         });
 
-    let layers_of = |sheet: &Sheet| -> usize {
-        sheet
-            .column("layer_id")
+    let layers_of_at = |sheet: &Sheet, index: Option<usize>| -> usize {
+        index
             .map(|index| {
                 sheet
                     .rows
@@ -1722,11 +1741,19 @@ fn write_termination(
             })
             .unwrap_or_default()
     };
+    let layers_of = |sheet: &Sheet| layers_of_at(sheet, sheet.column("layer_id"));
+    // The archived input_map's plan column may be an uppercase authored
+    // `LAYER_ID` — the device tables write lowercase, plans do what they
+    // want. Without this a partially delivered uppercase plan reports
+    // `Layer delivery: n/n` because the exact-match lookup misses and the
+    // summary substitutes delivered as planned.
+    let layers_of_icase =
+        |sheet: &Sheet| layers_of_at(sheet, column_index_icase(sheet, "layer_id"));
     let delivered_layers = rci_spot.map(layers_of).unwrap_or_default();
     let planned_layers = input_map
         .as_ref()
-        .filter(|sheet| sheet.column("layer_id").is_some())
-        .map(layers_of)
+        .filter(|sheet| column_index_icase(sheet, "layer_id").is_some())
+        .map(layers_of_icase)
         .filter(|count| *count > 0);
     let delivered_spots = rci_spot.map(|sheet| sheet.rows.len()).unwrap_or_default();
     let planned_spots = status
@@ -1987,6 +2014,42 @@ mod tests {
             host: String::new(),
             config_target: String::new(),
         }
+    }
+
+    #[test]
+    fn uppercase_plan_layer_id_does_not_fake_complete_delivery() {
+        // A plan authored with uppercase LAYER_ID over two layers, delivered
+        // only through layer 1: the exact-case lookup missed the plan column
+        // and the summary substituted delivered as planned, printing
+        // "Layer delivery: 1/1" on an interrupted two-layer delivery.
+        let dir = std::env::temp_dir().join(format!("sk_layercase_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("input_map.csv"),
+            "ENERGY,LAYER_ID,CHARGE_REQ
+100,1,5
+100,1,5
+150,2,5
+150,2,5
+",
+        )
+        .unwrap();
+        let dev = device("RCI");
+        let delivered = sheet(
+            "spot_no,layer_id
+1,1
+2,1
+",
+        );
+        let spots = vec![(&dev, delivered)];
+        let status = Map::new();
+        write_termination(&dir, "sess", &status, &spots, &[], &mut Vec::new()).unwrap();
+        let text = std::fs::read_to_string(dir.join("termination_summary.txt")).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Layer delivery"))
+            .unwrap_or("");
+        assert_eq!(line, "Layer delivery: 1/2", "misreported: {line}");
     }
 
     #[test]
@@ -2348,6 +2411,50 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
         assert!(written.contains('7'), "snapshot row missing: {written}");
         assert!(!written.contains("100"), "edited file leaked in: {written}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_reused_input_map_plan_does_not_duplicate_reserved_headers() {
+        // A prior export reused as the next plan already carries spot_no /
+        // layer_id / beam_off — re-appending those names would write
+        // duplicate headers whose delivered copy no reader can reach.
+        let tmp = std::env::temp_dir().join(format!(
+            "scan-kit-inputmap-dup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let uploaded = b"energy,spot_no,layer_id,beam_off
+70,1,0,0
+70,2,0,0
+";
+        let rci = sheet(
+            "spot_no,layer_id,beam_off
+1,0,0
+2,0,0
+",
+        );
+        let dir = tmp.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_input_map(
+            "127.0.0.1:1",
+            None,
+            Some(uploaded),
+            Some(&rci),
+            &dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        let header = written.lines().next().unwrap_or("");
+        let spot_no_count = header.split(',').filter(|name| *name == "spot_no").count();
+        assert_eq!(spot_no_count, 1, "duplicate reserved header: {header}");
+        assert!(header.contains("delivered_spot_no"), "{header}");
+        assert!(header.contains("delivered_layer_id"), "{header}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

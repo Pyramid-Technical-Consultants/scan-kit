@@ -1133,16 +1133,20 @@ pub fn index_library(
     // A forget_data_dir that lands during the walk must not be resurrected
     // by this index's commit — remember whether the root was registered
     // before the scan started; first-time adds are absent at both reads.
-    let (was_member, zip_cache) = store::locked(|| {
+    let (was_member, zip_cache, trash_mark) = store::locked(|| {
         let member = data_dirs(conn)?.iter().any(|dir| dir == &root);
         let zips = if matches!(opened, location::Opened::Local(_)) {
             store::cached_zips(conn, &root)?
         } else {
             Default::default()
         };
-        Ok((member, zips))
+        // Same snapshot discipline as was_member: a scan_kit_trash_session
+        // that lands during the walk must not be resurrected by this scan's
+        // commit — tombstone rowids past this mark postdate the snapshot.
+        let mark = store::trash_watermark(conn, &root)?;
+        Ok((member, zips, mark))
     })?;
-    let found = match &opened {
+    let mut found = match &opened {
         location::Opened::Local(path) => {
             discover::discover_with_cache(path, &zip_cache, &mut |done, total| {
                 keep(done, total, None)
@@ -1157,7 +1161,7 @@ pub fn index_library(
     let total = found.entries.len() as u64;
     let is_local = matches!(opened, location::Opened::Local(_));
     let fingerprints = compute_fingerprints(&found.entries, is_local, total, keep)?;
-    let places = found
+    let mut places = found
         .entries
         .iter()
         .map(|entry| {
@@ -1189,6 +1193,16 @@ pub fn index_library(
         // re-registered by this commit — roll the whole sync back.
         if was_member && !data_dirs(&tx)?.iter().any(|dir| dir == &root) {
             return Err("cancelled".into());
+        }
+        // A trash committed after the snapshot must win over this scan —
+        // sync_entries would otherwise upsert the trashed session back into
+        // the catalog with its files already gone.
+        let resurrecting = store::trash_resurrections(&tx, lib_id, &found.entries, trash_mark)?;
+        if !resurrecting.is_empty() {
+            found
+                .entries
+                .retain(|entry| !resurrecting.contains(&entry.session_id));
+            places.retain(|(session_id, _)| !resurrecting.contains(session_id));
         }
         let ids = places
             .iter()

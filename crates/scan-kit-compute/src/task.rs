@@ -164,6 +164,20 @@ pub fn start_task(
     scan_kit_io::normalize_options(&mut normalized);
     let options = &normalized;
     let slot = slot_of(view);
+    if matches!(slot, Slot::Export) {
+        // The MCP write tools enforce these in present.rs because an export
+        // dest is a file-write primitive — the desktop start path reaches the
+        // same ExportStage and the same writes, so the contract belongs here
+        // rather than on one surface.
+        if sessions.len() > 5 {
+            return Err("at most five sessions can be selected".into());
+        }
+        let ext = if view == "write_dose" { ".dcm" } else { ".pdf" };
+        let dest = options.get("dest").and_then(Value::as_str).unwrap_or("");
+        if !dest.to_ascii_lowercase().ends_with(ext) || !Path::new(dest).is_absolute() {
+            return Err(format!("dest must be an absolute {ext} path"));
+        }
+    }
     // Take the stage out so the retarget's scene build runs off the driver
     // lock — it does file IO, and every other poll/cancel waits behind it.
     let checked_out = {
@@ -3039,6 +3053,41 @@ mod tests {
     }
 
     #[test]
+    fn export_tasks_validate_dest_and_session_count() {
+        // The MCP write tools enforce the file-write-primitive contract in
+        // present.rs; the desktop start path reaches the same ExportStage,
+        // so start_task applies the same rules to both surfaces.
+        let root = scratch();
+        let study = root.join("missing").display().to_string();
+        let start = |view: &str, dest: &str, sessions: &[String]| {
+            start_task(
+                view,
+                &root,
+                sessions,
+                &json!({ "study": study, "dest": dest }),
+                [0.0; 4],
+                [0.0; 4],
+                &[],
+            )
+        };
+        let absolute = root.join("dose.dcm").display().to_string();
+        // Relative or wrong-extension destinations are rejected before any
+        // transport work — an export dest is a file-write primitive.
+        assert!(start("write_dose", "dose.dcm", &[]).is_err());
+        assert!(start("write_dose", &absolute.replace(".dcm", ".pdf"), &[]).is_err());
+        assert!(start("write_report", &absolute, &[]).is_err());
+        assert!(start("write_dose", "", &[]).is_err());
+        // Six sessions is over the shared cap.
+        let many: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+        let error = start("write_dose", &absolute, &many).unwrap_err();
+        assert!(error.contains("five"), "{error}");
+        // A conforming request still starts — clean up the parked task.
+        let ok = start("write_dose", &absolute, &[]).unwrap();
+        cancel_task(ok["task"].as_u64().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_non_object_options_is_an_error_not_defaults() {
         // Every other boundary rejects the same payload — a scalar bag used
         // to silently render the default scene and report success.
@@ -3075,17 +3124,31 @@ mod tests {
     #[test]
     fn a_second_export_replaces_the_first_and_leaves_the_plot_slot() {
         let root = scratch();
-        let options = json!({
-            "study": root.join("missing").display().to_string(),
-            "dest": root.join("out").display().to_string(),
-        });
-        let first =
-            start_task("write_dose", &root, &[], &options, [0.0; 4], [0.0; 4], &[]).unwrap();
+        let study = root.join("missing").display().to_string();
+        let for_view = |view: &str| {
+            json!({
+                "study": study,
+                "dest": root
+                    .join(if view == "write_dose" { "out.dcm" } else { "out.pdf" })
+                    .display()
+                    .to_string(),
+            })
+        };
+        let first = start_task(
+            "write_dose",
+            &root,
+            &[],
+            &for_view("write_dose"),
+            [0.0; 4],
+            [0.0; 4],
+            &[],
+        )
+        .unwrap();
         let second = start_task(
             "write_report",
             &root,
             &[],
-            &options,
+            &for_view("write_report"),
             [0.0; 4],
             [0.0; 4],
             &[],
