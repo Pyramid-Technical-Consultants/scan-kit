@@ -590,6 +590,17 @@ export function AnalysisView({
     });
   };
 
+  // A trapped wasm instance throws synchronously out of resize, dose_cursor,
+  // set_dose_cursor, and dose_action. Retire a fatal plot and report the rest
+  // instead of throwing uncaught out of the handler.
+  const handleDoseError = (plot: Plotter, reason: unknown) => {
+    if (isPlotFatal(reason)) {
+      retirePlot(plot, reason, { single: plotter, cells: dosePlots });
+    } else {
+      notifyError(messageOf(reason), "analysis");
+    }
+  };
+
   const fitCanvas = () => {
     const node = canvas.current;
     if (node == null) {
@@ -602,7 +613,15 @@ export function AnalysisView({
       node.width = next.width;
       node.height = next.height;
     }
-    plotter.current?.resize(next.width, next.height);
+    const plot = plotter.current;
+    if (plot != null) {
+      try {
+        plot.resize(next.width, next.height);
+      } catch (reason) {
+        handleDoseError(plot, reason);
+        return;
+      }
+    }
     requestDraw();
   };
 
@@ -611,7 +630,13 @@ export function AnalysisView({
     if (source == null) {
       return;
     }
-    const cursor = Array.from(source.dose_cursor());
+    let cursor: number[];
+    try {
+      cursor = Array.from(source.dose_cursor());
+    } catch (reason) {
+      handleDoseError(source, reason);
+      return;
+    }
     let shared = false;
     if (cursor.length === 3) {
       for (let otherIndex = 0; otherIndex < dosePlots.current.length; otherIndex += 1) {
@@ -622,7 +647,14 @@ export function AnalysisView({
         if (other == null) {
           continue;
         }
-        const had = Array.from(other.dose_cursor());
+        let had: number[];
+        try {
+          had = Array.from(other.dose_cursor());
+        } catch (reason) {
+          // A trapped sibling retires itself — the healthy panels still sync.
+          handleDoseError(other, reason);
+          continue;
+        }
         if (
           had.length === 3 &&
           had[0] === cursor[0] &&
@@ -631,7 +663,12 @@ export function AnalysisView({
         ) {
           continue;
         }
-        other.set_dose_cursor(cursor[0] ?? 0, cursor[1] ?? 0, cursor[2] ?? 0);
+        try {
+          other.set_dose_cursor(cursor[0] ?? 0, cursor[1] ?? 0, cursor[2] ?? 0);
+        } catch (reason) {
+          handleDoseError(other, reason);
+          continue;
+        }
         shared = true;
       }
     }
@@ -642,11 +679,7 @@ export function AnalysisView({
     try {
       source.render();
     } catch (reason) {
-      if (isPlotFatal(reason)) {
-        retirePlot(source, reason, { single: plotter, cells: dosePlots });
-      } else {
-        notifyError(messageOf(reason), "analysis");
-      }
+      handleDoseError(source, reason);
     }
   };
 
@@ -1630,7 +1663,16 @@ export function AnalysisView({
             release={releasePlotter}
             onChange={apply}
             onAction={(panel, action) => {
-              dosePlots.current[panel]?.dose_action(panel, action);
+              const plot = dosePlots.current[panel];
+              if (plot == null) {
+                return;
+              }
+              try {
+                plot.dose_action(panel, action);
+              } catch (reason) {
+                handleDoseError(plot, reason);
+                return;
+              }
               afterDoseInput(panel);
             }}
             onReady={(index) => {

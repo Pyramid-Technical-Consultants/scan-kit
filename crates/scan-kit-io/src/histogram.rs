@@ -136,8 +136,9 @@ pub(crate) fn histogram_panel(
             histogram(column, bins)
         };
         // A placeholder column is all-zero counts — its edges must not
-        // stretch the axis to the 0..1 default.
-        if !column.is_empty() {
+        // stretch the axis to the 0..1 default. An all-NaN column is not
+        // empty, but it counts nothing either.
+        if counts.iter().any(|count| *count > 0.0) {
             lo = lo.min(edges.first().copied().unwrap_or(0.0));
             hi = hi.max(edges.last().copied().unwrap_or(1.0));
         }
@@ -302,6 +303,25 @@ mod tests {
             series,
             Series::Guide { xs, .. } if xs.first() == Some(&0.0)
         )));
+    }
+
+    #[test]
+    fn an_all_nan_column_does_not_stretch_the_axis() {
+        // NaN counts nothing: its fallback 0..1 edges used to drag xmin off
+        // the real column's range.
+        let panel = histogram_panel(
+            "X",
+            &[&[10.0, 12.0, 14.0], &[f32::NAN, f32::NAN]],
+            8,
+            false,
+            None,
+            &[],
+        );
+        assert!(
+            panel.xmin >= 10.0 - 1e-6,
+            "xmin {} stretched toward 0",
+            panel.xmin
+        );
     }
 
     #[test]

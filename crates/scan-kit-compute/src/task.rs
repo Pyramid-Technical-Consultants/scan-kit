@@ -2024,6 +2024,12 @@ impl Stage for CopyStage {
     }
 }
 
+// ponytail: one global lock serializes in-process export commits — writes
+// are rare, small, and already one-per-slot, so a keyed guard is not worth
+// the bookkeeping. Cross-process replacements to the same dest remain a
+// hazard no in-process lock can close.
+static EXPORT_PUBLISH: Mutex<()> = Mutex::new(());
+
 /// A `write_dose`/`write_report` task. The patient transport runs through the
 /// same sliced `McRun` the volumetric view uses, so each poll reports history
 /// progress and a cancel lands mid-run instead of after it. No worker thread:
@@ -2081,13 +2087,20 @@ impl ExportStage {
     /// The transport finished: weight the dose, write the file, and keep the
     /// cube so a following view or export opens instantly.
     fn finish(&mut self, result: McResult, cancel: &Cancel) -> Poll<Vec<u8>> {
-        let Some(inputs) = self.inputs.as_ref() else {
-            return self.fail("the export has no patient inputs".into());
-        };
+        // The write, the cancel check after it, and the cleanup of a
+        // cancelled export are one atomic commit under this lock — without
+        // it a replacement export can write dest in the gap and this
+        // export's cleanup deletes the replacement's artifact. The cancel
+        // check comes first: a cancelled export reports cancelled even when
+        // the inputs never loaded.
+        let _publish = EXPORT_PUBLISH.lock().unwrap_or_else(|err| err.into_inner());
         if cancel.is_cancelled() {
             self.report.phase = Phase::Cancelled;
             return Poll::Cancelled;
         }
+        let Some(inputs) = self.inputs.as_ref() else {
+            return self.fail("the export has no patient inputs".into());
+        };
         if let Some(job) = &self.job {
             keep_runs(std::slice::from_ref(job), std::slice::from_ref(&result));
         }
@@ -2124,31 +2137,23 @@ impl ExportStage {
         };
         match outcome {
             Ok(value) => {
-                // Fingerprint what this task just wrote — the cancel delete
-                // below must not remove a replacement export's artifact or
-                // a file that merely shares the path (runner.rs's dest_was
-                // hazard).
-                let sidecar = crate::present::dvh_sidecar(Path::new(&self.dest));
-                let stamp = |path: &Path| {
-                    std::fs::metadata(path)
-                        .ok()
-                        .map(|meta| (meta.len(), meta.modified().ok()))
-                };
-                let wrote_dest = stamp(Path::new(&self.dest));
-                let wrote_side = stamp(&sidecar);
                 if cancel.is_cancelled() {
-                    if wrote_dest.is_some() && stamp(Path::new(&self.dest)) == wrote_dest {
-                        let _ = std::fs::remove_file(&self.dest);
-                    }
-                    if !self.dose && wrote_side.is_some() && stamp(&sidecar) == wrote_side {
+                    // The publish lock has been held since before the write,
+                    // so no other in-process export could have committed dest
+                    // meanwhile — the file there is this export's own
+                    // artifact and the cleanup cannot hit a replacement.
+                    let _ = std::fs::remove_file(&self.dest);
+                    if !self.dose && value.get("dvh_csv").is_some() {
                         // finish_patient_report also commits a *_dvh.csv
                         // sidecar — a cancelled report can't leave it
                         // orphaned to pair with a different later PDF.
+                        let sidecar = crate::present::dvh_sidecar(Path::new(&self.dest));
                         let _ = std::fs::remove_file(&sidecar);
                     }
                     self.report.phase = Phase::Cancelled;
                     return Poll::Cancelled;
                 }
+                drop(_publish);
                 match serde_json::to_vec(&value) {
                     Ok(bytes) => Poll::Ready(bytes),
                     Err(err) => self.fail(err.to_string()),
@@ -3084,6 +3089,53 @@ mod tests {
         // A conforming request still starts — clean up the parked task.
         let ok = start("write_dose", &absolute, &[]).unwrap();
         cancel_task(ok["task"].as_u64().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cancelled_export_leaves_a_replacement_file_at_dest_intact() {
+        // A replacement export's artifact already sits at dest while the
+        // first export waits to publish. The first export's cancel must be
+        // honored inside the publish lock — before the fix there was no
+        // lock, the worker never blocked, and finish returned Failed on the
+        // missing inputs instead of Cancelled.
+        let root = scratch();
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dose.dcm");
+        std::fs::write(&dest, b"replacement").unwrap();
+        let mut stage = ExportStage::new(
+            true,
+            &root,
+            &["sess".to_owned()],
+            &json!({ "dest": dest.display().to_string() }),
+        );
+        let cancel = Cancel::new();
+        let result = McResult {
+            volume: Volume {
+                origin: [0.0; 3],
+                shape: [1, 1, 1],
+                spacing: [1.0; 3],
+                values: vec![0.0],
+            },
+            uncertainty: 0.0,
+            histories: 0,
+            ledger: [0.0; 6],
+            let_d: Vec::new(),
+        };
+        std::thread::scope(|scope| {
+            // Hold the publish lock so the worker provably queues behind it.
+            let guard = EXPORT_PUBLISH.lock().unwrap_or_else(|err| err.into_inner());
+            let worker = scope.spawn(|| stage.finish(result, &cancel));
+            // The replacement commit and the cancel both land while the
+            // worker is blocked.
+            cancel.cancel();
+            drop(guard);
+            match worker.join().unwrap() {
+                Poll::Cancelled => {}
+                other => panic!("expected cancelled, got {other:?}"),
+            }
+        });
+        assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
         let _ = std::fs::remove_dir_all(&root);
     }
 

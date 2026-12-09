@@ -593,6 +593,12 @@ fn spectrum_panel(columns: &[Vec<f32>]) -> Panel {
         }
         if ys.iter().any(|value| value.is_finite()) {
             series.push(stroke(xs, ys, false));
+        } else {
+            // Keep the palette slot — a constant trace has >= 16 finite
+            // samples yet an all-zero/all-NaN log10 PSD, and dropping it
+            // shifts every later session's color. series_span answers
+            // 0.0..1.0 for an all-empty set, so `placed` stays finite.
+            series.push(stroke(Vec::new(), Vec::new(), false));
         }
     }
     let mut panel = if series.is_empty() {
@@ -708,6 +714,34 @@ mod tests {
         assert_eq!(x0, 0.0);
         assert!((x1 - 0.499).abs() < 1e-5, "{x1}");
         assert!(yspan.is_some());
+    }
+
+    #[test]
+    fn a_constant_trace_keeps_its_spectrum_palette_slot() {
+        // A constant column detrends to zero power — every log10 PSD bin is
+        // NaN. The series must still occupy its slot or every later session
+        // shifts one palette color.
+        let varying: Vec<f32> = (0..64).map(|i| (i as f32 * 0.3).sin()).collect();
+        let panel = spectrum_panel(&[vec![1.0; 64], varying]);
+        assert_eq!(panel.series.len(), 2);
+        let Series::Polyline { xs, ys, .. } = &panel.series[0] else {
+            panic!("series 0 is a polyline");
+        };
+        assert!(
+            xs.is_empty() && ys.is_empty(),
+            "series 0 is an empty placeholder"
+        );
+        let Series::Polyline { ys, .. } = &panel.series[1] else {
+            panic!("series 1 is a polyline");
+        };
+        assert!(
+            ys.iter().any(|value| value.is_finite()),
+            "the varying trace draws finite PSD points"
+        );
+        // Every column constant: the axis must stay finite and ordered.
+        let flat = spectrum_panel(&[vec![2.0; 64], vec![3.0; 64]]);
+        assert!(flat.ymin.is_finite() && flat.ymax.is_finite());
+        assert!(flat.ymin < flat.ymax, "{} {}", flat.ymin, flat.ymax);
     }
 
     #[test]

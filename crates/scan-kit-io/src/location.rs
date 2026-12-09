@@ -736,8 +736,8 @@ fn walk_remote(
     let mut files = Vec::new();
     // The library root itself must list; an unreadable child matches the local
     // walk — skip it instead of failing the whole discovery.
-    let items = match fs.list(path) {
-        Ok(items) => items,
+    let (items, dropped) = match fs.list_with_dropped(path) {
+        Ok(pair) => pair,
         Err(err) if depth == 0 => return Err(format!("cannot list {path}: {err}")),
         Err(_) => {
             *walk_failed = true;
@@ -745,6 +745,11 @@ fn walk_remote(
             return Ok(());
         }
     };
+    if dropped > 0 {
+        // A dropped LIST line hides a live entry from this walk — mark
+        // partial so delete_missing cannot prune its catalog row.
+        *walk_failed = true;
+    }
     for item in items {
         // Same guard as copy_sftp_dir: a hostile or buggy server can return
         // a name holding separators — splicing one in walks and later
@@ -1102,8 +1107,9 @@ fn parse_remote(scheme: Scheme, rest: &str) -> Result<Remote, String> {
         path.insert(0, '/');
     }
     // Every downstream guard treats `..` as traversal - refuse the
-    // spelling at parse; `.` and `//` collapse to one canonical.
-    if path.split('/').any(|part| part == "..") {
+    // spelling at parse; `.` and `//` collapse to one canonical. A decoded
+    // backslash is a Windows separator, so it splits the segments too.
+    if path.split(['/', '\\']).any(|part| part == "..") {
         return Err("the URL path holds a .. segment".into());
     }
     let path: String = {
@@ -1712,18 +1718,18 @@ pub(crate) fn session_storage_paths(root: &str, session_id: &str) -> Result<Vec<
             let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
             // Verify a recorded remote spec too — same dead-spec hazard.
             if let Some(place) = recorded(root, session_id) {
-                if let Some(child) = require_remote(&place).ok().and_then(|child| {
+                if let Ok(child) = require_remote(&place) {
                     let clean = child.path.trim_end_matches('/');
                     // A recorded spec carrying .. resolves server-side outside
                     // the root — probing it returns an undeletable out-of-root
                     // spec. The delete path already refuses it; don't collect.
-                    if clean.split('/').any(|part| part == "..") {
-                        None
-                    } else {
-                        fs.stat(clean).ok().flatten().map(|_| place.clone())
+                    // A transient stat error is not absence — swallowing it
+                    // would prune the row while the storage stays.
+                    if !clean.split(['/', '\\']).any(|part| part == "..")
+                        && fs.stat(clean)?.is_some()
+                    {
+                        found.push(place);
                     }
-                }) {
-                    found.push(child);
                 }
             }
             // Probe the library root and the recorded spec's parent —
@@ -1736,7 +1742,7 @@ pub(crate) fn session_storage_paths(root: &str, session_id: &str) -> Result<Vec<
                 if let Ok(child) = require_remote(&place) {
                     let parent_path = child.path.trim_end_matches('/');
                     if let Some((parent, _)) = parent_path.rsplit_once('/') {
-                        let inside = !parent.split('/').any(|part| part == "..")
+                        let inside = !parent.split(['/', '\\']).any(|part| part == "..")
                             && (parent == root_path
                                 || parent
                                     .strip_prefix(root_path)
@@ -2242,6 +2248,10 @@ mod tests {
         // A `..` segment is refused at parse so it can never reach the
         // relative/cache paths to climb.
         assert!(require_remote("sftp://u@h/a/b/../evil").is_err());
+        // A percent-decoded backslash is a Windows separator — the same
+        // traversal spelled with %5C must be refused too.
+        assert!(super::parse_remote(super::Scheme::Sftp, "host/lib/a%5C..%5C..%5Cetc").is_err());
+        assert!(super::parse_remote(super::Scheme::Sftp, "host/lib/%5C..%5Ctarget").is_err());
         // `.` and `//` collapse to one canonical spelling.
         let dotted = require_remote("sftp://u@h/a/./b//c").unwrap();
         assert_eq!(relative_remote(&library.canonical, &dotted), "c");
@@ -2658,6 +2668,124 @@ mod tests {
             panic!("C:// must classify as a local path");
         };
         assert_eq!(path, std::path::PathBuf::from("C:/data"));
+    }
+
+    struct PartialListFs;
+
+    impl crate::remote::Fs for PartialListFs {
+        fn list(&mut self, path: &str) -> Result<Vec<crate::remote::Item>, String> {
+            // The default dropped count is zero — a walk using list() alone
+            // cannot tell a partial listing from a complete one.
+            Ok(if path.trim_end_matches('/') == "/lib" {
+                vec![crate::remote::Item {
+                    name: "sess".to_owned(),
+                    dir: true,
+                    size: 0,
+                    mtime_ns: 0,
+                }]
+            } else {
+                Vec::new()
+            })
+        }
+
+        fn list_with_dropped(
+            &mut self,
+            path: &str,
+        ) -> Result<(Vec<crate::remote::Item>, usize), String> {
+            Ok((self.list(path)?, 1))
+        }
+
+        fn read(&mut self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn stat(&mut self, path: &str) -> Result<Option<crate::remote::Stat>, String> {
+            if path.trim_end_matches('/') == "/lib/sess/input_map.csv" {
+                return Ok(Some(crate::remote::Stat {
+                    dir: false,
+                    size: 4,
+                    mtime_ns: 0,
+                }));
+            }
+            Ok(None)
+        }
+
+        fn copy_to(&mut self, _path: &str, _dest: &Path) -> Result<(), String> {
+            Err("unused".into())
+        }
+
+        fn remove(&mut self, _path: &str) -> Result<(), String> {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn a_dropped_remote_listing_line_marks_the_walk_partial() {
+        // One unparseable LIST line hides a live entry from the walk — the
+        // valid session must still surface, but walk_failed must protect
+        // every catalog row from delete_missing.
+        let mut fs = PartialListFs;
+        let mut entries = Vec::new();
+        let mut skipped = Vec::new();
+        let mut archives = Vec::new();
+        let mut exams = Vec::new();
+        let mut walk_failed = false;
+        let mut keep = |_: u64, _: u64| true;
+        walk_remote(
+            &mut fs,
+            "sftp://u@h/lib",
+            "/lib",
+            "",
+            0,
+            &mut entries,
+            &mut skipped,
+            &mut archives,
+            &mut exams,
+            &mut walk_failed,
+            &mut keep,
+        )
+        .unwrap();
+        assert!(walk_failed, "a dropped line must mark the walk partial");
+        assert!(
+            entries.iter().any(|entry| entry.session_id == "sess"),
+            "the valid session is still discovered: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_transient_remote_stat_error_fails_storage_paths_instead_of_pruning() {
+        // A recorded spec whose stat fails transiently must not read as
+        // absent — trash would delete the catalog row while the storage
+        // stays behind.
+        let url = format!(
+            "sftp://u@host.invalid/staterr/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(&format!("{url}/lib"), &[], false).unwrap();
+        let remote = require_remote(&canonical).unwrap();
+        // The recorded spec points outside the opened root so the library
+        // probes below never stat the same failing path.
+        let place = format!("{url}/elsewhere/sess");
+        let child = require_remote(&place).unwrap();
+        sessions()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert((canonical.clone(), "sess".to_string()), place.clone());
+        let failing = child.path.trim_end_matches('/').to_owned();
+        crate::remote::fail_fixture_read(&remote.canonical, &failing);
+        let result = session_storage_paths(&canonical, "sess");
+        sessions()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&(canonical.clone(), "sess".to_string()));
+        assert!(
+            result.is_err(),
+            "a transient stat error must propagate, got {result:?}"
+        );
     }
 
     #[test]

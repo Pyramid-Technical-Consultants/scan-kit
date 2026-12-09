@@ -158,20 +158,23 @@ function DoseCell({
         inputRef.current(panel);
       }
     };
-    let dragging = false;
+    let dragId: number | null = null;
     const onDown = (event: PointerEvent) => {
-      if (event.button !== 0) {
+      // A second pointer must not hijack or double the in-flight drag.
+      if (event.button !== 0 || dragId !== null) {
         return;
       }
-      dragging = true;
+      dragId = event.pointerId;
       node.setPointerCapture(event.pointerId);
       node.focus({ preventScroll: true });
     };
-    const onUp = () => {
-      dragging = false;
+    const onUp = (event: PointerEvent) => {
+      if (event.pointerId === dragId) {
+        dragId = null;
+      }
     };
     const onMove = (event: PointerEvent) => {
-      if (!dragging) {
+      if (event.pointerId !== dragId) {
         return;
       }
       const point = locate(event);

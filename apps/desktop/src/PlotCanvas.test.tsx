@@ -92,6 +92,39 @@ describe("PlotCanvas", () => {
     expect(plot.dose_key).toHaveBeenCalledWith("4", false);
   });
 
+  it("clears the error overlay when new bytes load cleanly", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root?.render(<PlotCanvas bytes={new Uint8Array([1, 2, 3])} />);
+    });
+    await flush();
+    await flush();
+    const plot = mocks.plots[0];
+    expect(plot).toBeTruthy();
+    // A non-fatal trap out of render leaves the overlay up.
+    plot.render.mockImplementation(() => {
+      throw new Error("surface lost");
+    });
+    const canvas = document.querySelector("canvas");
+    await act(async () => {
+      canvas?.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, cancelable: true }));
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("surface lost");
+    });
+    // New bytes load and render cleanly — the stale overlay must clear.
+    plot.render.mockImplementation(() => undefined);
+    await act(async () => {
+      root?.render(<PlotCanvas bytes={new Uint8Array([4, 5, 6])} />);
+    });
+    await flush();
+    await vi.waitFor(() => {
+      expect(host.textContent ?? "").not.toContain("surface lost");
+    });
+  });
+
   it("retires a plot when loading traps the wasm instance", async () => {
     mocks.failLoad = true;
     const host = document.createElement("div");
