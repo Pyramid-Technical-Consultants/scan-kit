@@ -1206,6 +1206,10 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
             .iter()
             .map(|cp| float_tag(cp, tag(0x300A, 0x0134)).unwrap_or(f32::NAN))
             .collect();
+        // The even-split fallback is only honest when the tags are absent
+        // on every control point — one finite reading proves the writer
+        // emitted them, so a gap is corruption, not a tagless plan.
+        let any_cum = cums.iter().any(|c| c.is_finite());
         // The tagless UNIFORM fallback divides the beam over the spots that
         // actually deliver — setup and marker CPs take no share.
         let uniform_spots: usize = control_points
@@ -1386,7 +1390,18 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
                         // nothing. A NaN entry means the tags were absent
                         // entirely; take the even split instead.
                         (Some(&from), None) if from.is_finite() => 0.0,
-                        _ => meterset / uniform_spots.max(1) as f32,
+                        _ => {
+                            if any_cum {
+                                // Some CP carries a finite cumulative weight
+                                // and this one does not — the plan is corrupt,
+                                // and an even split would silently re-shape
+                                // the delivered dose.
+                                return Err(format!(
+                                    "beam {number} carries incomplete cumulative meterset weights"
+                                ));
+                            }
+                            meterset / uniform_spots.max(1) as f32
+                        }
                     }
                 };
                 let x = xy.get(i * 2).copied().unwrap_or(f32::NAN);
@@ -4607,6 +4622,46 @@ mod tests {
         for spot in &parsed.beams[0].spots {
             assert!((spot.mu - 5.0).abs() < 1e-4, "{}", spot.mu);
         }
+    }
+
+    #[test]
+    fn a_uniform_beam_with_incomplete_cumulative_weights_is_an_error() {
+        // CumulativeMetersetWeight present on some control points but not
+        // all — the gaps must not silently fall back to the even split,
+        // which would re-shape the delivered dose.
+        let group = uniform_beam_group();
+        let cp = |cum: Option<f32>| {
+            let mut cp = Vec::new();
+            ds(&mut cp, 0x300A, 0x0114, &[100.0]).unwrap();
+            ds(&mut cp, 0x300A, 0x011E, &[0.0]).unwrap();
+            ds(&mut cp, 0x300A, 0x0122, &[0.0]).unwrap();
+            ds(&mut cp, 0x300A, 0x012C, &[0.0, 0.0, 0.0]).unwrap();
+            is(&mut cp, 0x300A, 0x0392, 1).unwrap();
+            ds(&mut cp, 0x300A, 0x0394, &[1.0, -1.0]).unwrap();
+            if let Some(cum) = cum {
+                ds(&mut cp, 0x300A, 0x0134, &[cum]).unwrap();
+            }
+            cp
+        };
+        let mut beam = Vec::new();
+        is(&mut beam, 0x300A, 0x00C0, 1).unwrap();
+        cs(&mut beam, 0x300A, 0x0308, "UNIFORM").unwrap();
+        ds(&mut beam, 0x300A, 0x010E, &[1.0]).unwrap();
+        is(&mut beam, 0x300C, 0x006A, 1).unwrap();
+        sq(
+            &mut beam,
+            0x300A,
+            0x03A8,
+            &[cp(Some(0.0)), cp(None), cp(Some(5.0))],
+        )
+        .unwrap();
+        let mut plan = Vec::new();
+        sq(&mut plan, 0x300A, 0x0070, &[group]).unwrap();
+        sq(&mut plan, 0x300A, 0x03A2, &[beam]).unwrap();
+        let message = read_plan(&parse_dataset(&plan).unwrap(), "f".into(), "HFS")
+            .err()
+            .unwrap_or_default();
+        assert!(message.contains("cumulative"), "{message}");
     }
 
     #[test]
