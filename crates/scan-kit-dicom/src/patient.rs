@@ -426,8 +426,13 @@ pub fn read_ion_plan(path: &Path) -> Result<IonPlan, String> {
             let limit = n;
             // The weights tag must hold one entry per spot position — a
             // short array would silently drop the tail of the beam.
-            if has_weights && weights.len() < limit {
+            if has_weights && weights.len() != limit {
                 return Err("meterset weights do not match the spot count".into());
+            }
+            // ScanningSpotSize's VM is one uniform pair or one pair per
+            // spot — any other count is corrupt input, like the position map.
+            if !size.is_empty() && size.len() != 2 && size.len() != 2 * limit {
+                return Err("scan spot size count does not match the spot count".into());
             }
             // Scan Mode is Type 1C only for MODULATED beams — absent on a
             // MODULATED beam is the loud error read_plan already makes; on a
@@ -449,15 +454,7 @@ pub fn read_ion_plan(path: &Path) -> Result<IonPlan, String> {
                     // UNIFORM — an equal weight share per spot.
                     1.0
                 };
-                // ScanningSpotSize is 2·n (x,y) pairs in spot order; a lone
-                // pair applies to every spot.
-                let (size_x, size_y) = if size.len() >= 2 * limit {
-                    (size[2 * i], size[2 * i + 1])
-                } else if size.len() >= 2 {
-                    (size[0], size[1])
-                } else {
-                    (f32::NAN, f32::NAN)
-                };
+                let (size_x, size_y) = spot_size_at(&size, i, limit);
                 let index = plan_index;
                 plan_index += 1;
                 let (x, y) = (xy[i * 2], xy[i * 2 + 1]);
@@ -1302,6 +1299,7 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
             let xy = floats_tag(cp, tag(0x300A, 0x0394));
             let weights = floats_tag(cp, tag(0x300A, 0x0396));
             let has_weights = elem(cp, tag(0x300A, 0x0396)).is_some();
+            let size = floats_tag(cp, tag(0x300A, 0x0398));
             if n == 0 {
                 continue;
             }
@@ -1321,9 +1319,16 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
                 ));
             }
             let limit = n;
-            if has_weights && weights.len() < limit {
+            if has_weights && weights.len() != limit {
                 return Err(format!(
                     "beam {number}: meterset weights do not match the spot count"
+                ));
+            }
+            // ScanningSpotSize's VM is one uniform pair or one pair per
+            // spot — any other count is corrupt input, like the position map.
+            if !size.is_empty() && size.len() != 2 && size.len() != 2 * limit {
+                return Err(format!(
+                    "beam {number}: scan spot size count does not match the spot count"
                 ));
             }
             // A modulated beam's weight map is Type 1C — absent, every spot
@@ -1423,7 +1428,7 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
                         shifter: shifter.clone(),
                         wet_mm,
                         shifter_distance_mm,
-                        spot_size_mm: scanning_spot_mm_at(cp, i, limit),
+                        spot_size_mm: scanning_spot_mm_at(&size, i, limit),
                     });
                 }
             }
@@ -2264,34 +2269,24 @@ fn floats_tag(elems: &[Elem], tag: u32) -> Vec<f32> {
     ds(&elem.bytes)
 }
 
-fn scanning_spot_mm(cp: &[Elem]) -> f32 {
-    let size = floats_tag(cp, tag(0x300A, 0x0398));
-    if size.len() >= 2
-        && size[0] > 0.0
-        && size[1] > 0.0
-        && size[0] < 500.0
-        && size[1] < 500.0
-        && size[0].is_finite()
-        && size[1].is_finite()
-    {
-        (size[0] + size[1]) / 2.0
+/// ScanningSpotSize is either one uniform (x,y) pair for all spots or a
+/// 2·n array of pairs in spot order — spot `i`'s pair is `size[2i]`/`size[2i+1]`.
+fn spot_size_at(size: &[f32], i: usize, limit: usize) -> (f32, f32) {
+    if size.len() == 2 * limit && limit > 0 {
+        (size[2 * i], size[2 * i + 1])
+    } else if size.len() == 2 {
+        (size[0], size[1])
     } else {
-        0.0
+        (f32::NAN, f32::NAN)
     }
 }
 
-/// ScanningSpotSize is a 2·n array of (x,y) FWHM pairs in spot order —
-/// spot `i`'s pair is `size[2i]`/`size[2i+1]`, a lone pair covers all.
-fn scanning_spot_mm_at(cp: &[Elem], i: usize, limit: usize) -> f32 {
-    let size = floats_tag(cp, tag(0x300A, 0x0398));
-    if size.len() >= 2 * limit {
-        let (x, y) = (size[2 * i], size[2 * i + 1]);
-        if x > 0.0 && y > 0.0 && x < 500.0 && y < 500.0 && x.is_finite() && y.is_finite() {
-            return (x + y) / 2.0;
-        }
-        0.0
+fn scanning_spot_mm_at(size: &[f32], i: usize, limit: usize) -> f32 {
+    let (x, y) = spot_size_at(size, i, limit);
+    if x > 0.0 && y > 0.0 && x < 500.0 && y < 500.0 && x.is_finite() && y.is_finite() {
+        (x + y) / 2.0
     } else {
-        scanning_spot_mm(cp)
+        0.0
     }
 }
 
@@ -3465,6 +3460,118 @@ mod tests {
         assert_eq!(built.preview[0][3], "5");
         assert_eq!(built.preview[0][6], "0.5000");
         assert_eq!(built.preview[1][6], "0.2500");
+    }
+
+    fn ion_plan_bytes(spots: usize, weights: Option<&[f32]>, sizes: &[f32]) -> Vec<u8> {
+        let mut cp = Vec::new();
+        ds(&mut cp, 0x300A, 0x0114, &[100.0]).unwrap();
+        is(&mut cp, 0x300A, 0x0392, spots as i32).unwrap();
+        let positions: Vec<f32> = (0..spots * 2).map(|i| i as f32).collect();
+        ds(&mut cp, 0x300A, 0x0394, &positions).unwrap();
+        if let Some(weights) = weights {
+            ds(&mut cp, 0x300A, 0x0396, weights).unwrap();
+        }
+        if !sizes.is_empty() {
+            ds(&mut cp, 0x300A, 0x0398, sizes).unwrap();
+        }
+        let mut beam = Vec::new();
+        sq(&mut beam, 0x300A, 0x03A8, &[cp]).unwrap();
+        let mut bytes = preamble();
+        ui(&mut bytes, 0x0008, 0x0016, "1.2.840.10008.5.1.4.1.1.481.8").unwrap();
+        lo(&mut bytes, 0x300A, 0x0002, "TESTPLAN").unwrap();
+        sq(&mut bytes, 0x300A, 0x03A2, &[beam]).unwrap();
+        bytes
+    }
+
+    fn read_ion_bytes(bytes: &[u8]) -> Result<IonPlan, String> {
+        let path = std::env::temp_dir().join(format!("scan-kit-ionvm-{}.dcm", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let plan = read_ion_plan(&path);
+        let _ = std::fs::remove_file(&path);
+        plan
+    }
+
+    // ScanSpotMetersetWeights VM is exactly the spot count — overlong arrays
+    // are as corrupt as short ones.
+    #[test]
+    fn an_ion_plan_rejects_overlong_weights_and_mid_range_spot_sizes() {
+        let weights3 = [0.5, 0.25, 0.1];
+        let bytes = ion_plan_bytes(2, Some(&weights3), &[]);
+        assert!(read_ion_bytes(&bytes).is_err());
+        // 4 floats for 3 spots is neither one pair nor one pair per spot.
+        let bytes = ion_plan_bytes(3, Some(&weights3), &[4.0, 4.0, 4.0, 4.0]);
+        let err = match read_ion_bytes(&bytes) {
+            Err(err) => err,
+            Ok(_) => panic!("mid-range size VM"),
+        };
+        assert!(err.contains("scan spot size"), "{err}");
+        // A lone scalar and an overlong array fail the same way.
+        let bytes = ion_plan_bytes(3, Some(&weights3), &[4.0]);
+        assert!(read_ion_bytes(&bytes).is_err());
+        let bytes = ion_plan_bytes(2, Some(&[0.5, 0.25]), &[4.0; 6]);
+        assert!(read_ion_bytes(&bytes).is_err());
+        // A uniform pair and one pair per spot are the legal VMs.
+        let bytes = ion_plan_bytes(3, Some(&weights3), &[4.0, 6.0]);
+        if let Err(err) = read_ion_bytes(&bytes) {
+            panic!("uniform pair must parse: {err}");
+        }
+        let bytes = ion_plan_bytes(2, Some(&[0.5, 0.25]), &[4.0, 6.0, 5.0, 7.0]);
+        assert!(read_ion_bytes(&bytes).is_ok());
+    }
+
+    fn treatment_plan_bytes(spots: usize, weights: &[f32], sizes: &[f32]) -> Vec<Elem> {
+        let mut ref_beam = Vec::new();
+        iv(&mut ref_beam, 0x300C, 0x0006, &even("1"));
+        iv(&mut ref_beam, 0x300A, 0x0086, &even("10"));
+        let mut group = Vec::new();
+        iv(&mut group, 0x300A, 0x0078, &even("1"));
+        iv_sq(&mut group, 0x300C, 0x0004, &[ref_beam]);
+        let mut cp = Vec::new();
+        iv(&mut cp, 0x300A, 0x0114, &even("100"));
+        iv(&mut cp, 0x300A, 0x011E, &even("0"));
+        iv(&mut cp, 0x300A, 0x0122, &even("0"));
+        iv(&mut cp, 0x300A, 0x012C, &even("0\\0\\0"));
+        iv(&mut cp, 0x300A, 0x0392, &even(&spots.to_string()));
+        let raw =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let positions: Vec<f32> = (0..spots * 2).map(|i| i as f32).collect();
+        iv(&mut cp, 0x300A, 0x0394, &raw(&positions));
+        iv(&mut cp, 0x300A, 0x0396, &raw(weights));
+        if !sizes.is_empty() {
+            iv(&mut cp, 0x300A, 0x0398, &raw(sizes));
+        }
+        let mut treatment = Vec::new();
+        iv(&mut treatment, 0x300A, 0x00C0, &even("1"));
+        iv(&mut treatment, 0x300A, 0x00CE, &even("TREATMENT"));
+        iv(&mut treatment, 0x300A, 0x010E, &even("1"));
+        iv(&mut treatment, 0x300C, 0x006A, &even("1"));
+        iv_sq(&mut treatment, 0x300A, 0x03A8, &[cp]);
+        let mut bytes = preamble();
+        ui(&mut bytes, 0x0002, 0x0010, "1.2.840.10008.1.2").unwrap();
+        iv_sq(&mut bytes, 0x300A, 0x0070, &[group]);
+        iv_sq(&mut bytes, 0x300A, 0x03A2, &[treatment]);
+        parse_file(&bytes).unwrap()
+    }
+
+    // [req:SK-CYB-001]
+    #[test]
+    fn a_treatment_plan_rejects_overlong_weights_and_mid_range_spot_sizes() {
+        let elems = treatment_plan_bytes(2, &[1.0, 1.0, 1.0], &[]);
+        assert!(read_plan(&elems, "f".into(), "HFS").is_err());
+        // 4 floats for 3 spots is neither one pair nor one pair per spot.
+        let elems = treatment_plan_bytes(3, &[1.0, 1.0, 1.0], &[4.0, 4.0, 4.0, 4.0]);
+        let err = match read_plan(&elems, "f".into(), "HFS") {
+            Err(err) => err,
+            Ok(_) => panic!("mid-range size VM"),
+        };
+        assert!(err.contains("scan spot size"), "{err}");
+        let elems = treatment_plan_bytes(3, &[1.0, 1.0, 1.0], &[4.0]);
+        assert!(read_plan(&elems, "f".into(), "HFS").is_err());
+        // A uniform pair and one pair per spot are the legal VMs.
+        let elems = treatment_plan_bytes(3, &[1.0, 1.0, 1.0], &[4.0, 6.0]);
+        assert!(read_plan(&elems, "f".into(), "HFS").is_ok());
+        let elems = treatment_plan_bytes(2, &[1.0, 1.0], &[4.0, 6.0, 5.0, 7.0]);
+        assert!(read_plan(&elems, "f".into(), "HFS").is_ok());
     }
 
     #[test]
