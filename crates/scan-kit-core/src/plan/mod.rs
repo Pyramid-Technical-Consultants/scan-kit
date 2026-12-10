@@ -588,8 +588,19 @@ fn format_sig(value: f64, digits: usize) -> String {
         rounded = round_sig(abs, digits, exp);
     }
     if exp < -4 || exp >= digits as i32 {
-        let mantissa = rounded / 10f64.powi(exp);
+        // Split the scale like round_sig — one 10^exp underflows for
+        // subnormal exponents (exp as low as -324).
+        let a = exp / 2;
+        let b = exp - a;
+        let mut mantissa = (rounded / 10f64.powi(a)) / 10f64.powi(b);
         let prec = digits.saturating_sub(1);
+        // The reconstruction error in round_sig can leave exp2 == exp even
+        // when the mantissa decimal-rounds up to 10 — renormalize so the
+        // output stays in [1, 10).
+        if mantissa >= 10.0 - 0.5 * 10f64.powi(-(prec as i32)) {
+            mantissa /= 10.0;
+            exp += 1;
+        }
         let text = trim_zeros(&format!("{mantissa:.prec$}"));
         format!("{sign}{text}e{exp:+03}")
     } else {
@@ -1464,6 +1475,19 @@ mod tests {
         assert_eq!(format_delivery(125.0), "2 min 5 s");
         assert_eq!(format_delivery(3660.0), "1 h 1 min");
         assert_eq!(format_sig(1e-307, 3), "1e-307");
+    }
+
+    #[test]
+    fn format_sig_scales_subnormals_without_overflow() {
+        // exp reaches -324 for the smallest subnormals — a single
+        // 10f64.powi(-324) underflows to 0.0, so the mantissa scale must split.
+        for value in [f64::from_bits(1), 1e-320] {
+            let text = format_sig(value, 3);
+            assert!(!text.contains("inf"), "{text}");
+            assert!(!text.contains("NaN"), "{text}");
+        }
+        assert_eq!(format_sig(f64::from_bits(1), 3), "4.94e-324");
+        assert_eq!(format_sig(1e-320, 3), "1e-320");
     }
 
     #[test]
