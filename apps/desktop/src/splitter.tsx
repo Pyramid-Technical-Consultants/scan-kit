@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { GripHorizontal, GripVertical } from "lucide-react";
 import { cn } from "cn";
 
@@ -45,7 +45,19 @@ export function Splitter({
       handle.removeEventListener("pointerup", onUp);
       handle.removeEventListener("pointercancel", onUp);
       handle.removeEventListener("lostpointercapture", onUp);
+      window.removeEventListener("keydown", onEscape, { capture: true });
       endDrag.current = null;
+    };
+    // React synthetic onKeyDown cannot stop a native window listener, so
+    // cancel-at-any-focus needs a native capture listener of its own —
+    // Escape during a drag ends the drag instead of closing the window.
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      onUp();
     };
     endDrag.current?.();
     endDrag.current = onUp;
@@ -55,8 +67,9 @@ export function Splitter({
     // An implicit capture release (re-parented node, second gesture source)
     // skips pointerup — the armed move handler must still come down.
     handle.addEventListener("lostpointercapture", onUp);
+    window.addEventListener("keydown", onEscape, { capture: true });
   };
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const step =
       event.key === "ArrowRight" || event.key === "ArrowDown"
         ? 16

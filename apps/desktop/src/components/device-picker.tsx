@@ -141,6 +141,7 @@ export function DevicePicker({
             <InputGroupInput
               value={subnet}
               placeholder="192.168.100.0/24"
+              disabled={disabled}
               onChange={(event) => {
                 setSubnet(event.target.value);
                 // Hits belong to the subnet that produced them — drop them
@@ -149,13 +150,13 @@ export function DevicePicker({
                 setHits(null);
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !scanning && !event.nativeEvent.isComposing) {
+                if (event.key === "Enter" && !disabled && !scanning && !event.nativeEvent.isComposing) {
                   void scan();
                 }
               }}
             />
             <InputGroupAddon align="inline-end">
-              <InputGroupButton variant="secondary" onClick={() => void scan()} disabled={scanning}>
+              <InputGroupButton variant="secondary" onClick={() => void scan()} disabled={disabled || scanning}>
                 {scanning ? "Scanning…" : "Scan"}
               </InputGroupButton>
             </InputGroupAddon>
@@ -176,6 +177,7 @@ export function DevicePicker({
                         variant="ghost"
                         size="sm"
                         className="w-full justify-start"
+                        disabled={disabled}
                         onClick={() => {
                           onChange(hit.host);
                           setScanOpen(false);

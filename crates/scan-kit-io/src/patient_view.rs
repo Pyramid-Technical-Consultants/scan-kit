@@ -140,17 +140,13 @@ pub fn patient_inputs(
     if beam_filter.is_some_and(|index| index >= study.beams.len()) {
         return Err("the selected beam is not in the plan".into());
     }
-    let bdl = pick(
-        options,
-        "bdl",
-        "un_rs",
-        &[
-            ("un_rs", "UN + shifter"),
-            ("un", "UN"),
-            ("dn_rs", "DN + shifter"),
-            ("dn", "DN"),
-        ],
-    );
+    const BUNDLED_BDLS: &[(&str, &str)] = &[
+        ("un_rs", "UN + shifter"),
+        ("un", "UN"),
+        ("dn_rs", "DN + shifter"),
+        ("dn", "DN"),
+    ];
+    let bdl = pick(options, "bdl", "un_rs", BUNDLED_BDLS);
     // Beam model resolution: the pick covers bundled ids; a `bdl` value
     // matching a registered label or a bare BDL file path reads that file
     // instead. Registered entries arrive as the caller's [{label, file}]
@@ -172,7 +168,10 @@ pub fn patient_inputs(
     let registered_hit = registered_bdls
         .iter()
         .find(|(label, file)| *label == shown || *file == shown);
-    let custom_file = if !shown.is_empty() && !matches!(shown, "un_rs" | "un" | "dn_rs" | "dn") {
+    // A bundled id OR its label ("UN + shifter") resolves to the bundled
+    // model — the label must not fall through to read_to_string.
+    let is_bundled = pick_in(options, "bdl", BUNDLED_BDLS).is_some();
+    let custom_file = if !shown.is_empty() && !is_bundled {
         Some(
             registered_hit
                 .map(|(_, file)| file.clone())
@@ -820,6 +819,16 @@ pub fn metrics(inputs: &PatientInputs, run: &Transport, options: &Value) -> Pati
     }
 }
 
+/// Gamma table cell matching gamma_heading: unscored is "not evaluated",
+/// and the percentage truncates at the TG-218 verdict boundary.
+fn gamma_rate_cell(rate: f32) -> String {
+    if rate.is_finite() {
+        format!("{:.0}%", rate.floor())
+    } else {
+        "—".into()
+    }
+}
+
 pub(crate) fn scene(
     root: &Path,
     session_ids: &[String],
@@ -992,7 +1001,7 @@ pub(crate) fn scene(
         dvh_lines.push(crate::workspace::dvh_line(&dose));
     }
     let gamma = computed.gamma.map(|metric| {
-        rows.push(vec!["Gamma".into(), format!("{:.0}%", metric.rate)]);
+        rows.push(vec!["Gamma".into(), gamma_rate_cell(metric.rate)]);
         (metric.display, metric.rate)
     });
     let cells = crate::workspace::cells_from(&[
@@ -2670,6 +2679,44 @@ mod tests {
         assert!(one_beam("99").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn bundled_beam_model_labels_resolve_like_their_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-bdl-labels-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        scan_kit_dicom::write_water_study(&root).unwrap();
+        for label in ["UN + shifter", "UN", "DN + shifter", "DN"] {
+            let result = super::patient_inputs(
+                &root,
+                &[],
+                &serde_json::json!({
+                    "study": root.to_string_lossy(),
+                    "bdl": label,
+                }),
+            );
+            assert!(
+                result.is_ok(),
+                "bundled label {label:?} must not read as a file: {:?}",
+                result.err()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_gamma_cell_truncates_and_marks_unscored() {
+        assert_eq!(super::gamma_rate_cell(f32::NAN), "—");
+        assert_eq!(super::gamma_rate_cell(94.9), "94%");
+        assert_eq!(super::gamma_rate_cell(95.0), "95%");
+        assert_eq!(super::gamma_rate_cell(89.9), "89%");
+    }
+
     // [req:SK-SFTW-040]
     #[test]
     fn a_custom_beam_model_with_zero_protons_per_mu_is_rejected() {

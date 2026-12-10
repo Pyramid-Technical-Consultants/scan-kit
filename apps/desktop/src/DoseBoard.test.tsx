@@ -9,6 +9,7 @@ vi.mock("@/plot-host", () => ({
   freePlotter: (plot: unknown) => {
     freed.push(plot);
   },
+  plotDragButton: (button: number) => button === 0 || button === 2,
 }));
 
 let root: Root | null = null;
@@ -208,6 +209,7 @@ it("ignores a second pointer while one drag is in flight", async () => {
   type CellPlot = {
     panel: number;
     pan: ReturnType<typeof vi.fn>;
+    end_drag: ReturnType<typeof vi.fn>;
     solo: (panel: number) => void;
     resize: () => void;
     zoom: () => void;
@@ -230,6 +232,7 @@ it("ignores a second pointer while one drag is in flight", async () => {
             const plot: CellPlot = {
               panel: -1,
               pan: vi.fn(),
+              end_drag: vi.fn(),
               solo: (panel: number) => {
                 plot.panel = panel;
               },
@@ -300,6 +303,105 @@ it("ignores a second pointer while one drag is in flight", async () => {
       canvas?.dispatchEvent(move(1));
     });
     expect(plot?.pan).toHaveBeenCalledTimes(2);
+  } finally {
+    globalThis.ResizeObserver = realObserver;
+    rectSpy.mockRestore();
+  }
+});
+
+it("right-drags zoom like a solo plot and ends the drag in wasm on pointerup", async () => {
+  const resized: ResizeObserverCallback[] = [];
+  const realObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback: ResizeObserverCallback) {
+      resized.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => new DOMRect(0, 0, 200, 100));
+  type CellPlot = {
+    panel: number;
+    pan: ReturnType<typeof vi.fn>;
+    end_drag: ReturnType<typeof vi.fn>;
+    solo: (panel: number) => void;
+    resize: () => void;
+    zoom: () => void;
+    reset: () => void;
+    dose_key: () => boolean;
+  };
+  const cellPlots: CellPlot[] = [];
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <DoseBoard
+          shown
+          controls={[]}
+          resolved={{}}
+          plots={{ current: [null, null, null, null, null, null] }}
+          acquire={async () => {
+            const plot: CellPlot = {
+              panel: -1,
+              pan: vi.fn(),
+              end_drag: vi.fn(),
+              solo: (panel: number) => {
+                plot.panel = panel;
+              },
+              resize: () => undefined,
+              zoom: () => undefined,
+              reset: () => undefined,
+              dose_key: () => false,
+            };
+            cellPlots.push(plot);
+            return plot as never;
+          }}
+          release={() => undefined}
+          onChange={() => undefined}
+          onAction={() => undefined}
+          onReady={() => undefined}
+          onInput={() => undefined}
+          onError={() => undefined}
+          renderChoice={() => null}
+        />,
+      );
+    });
+    await act(async () => {
+      for (const callback of resized) {
+        callback([], {} as ResizeObserver);
+      }
+    });
+    const canvas = host.querySelector("canvas");
+    expect(canvas).not.toBeNull();
+    const plot = cellPlots.find((cell) => cell.panel === 0);
+    expect(plot).toBeTruthy();
+    await act(async () => {
+      canvas?.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, button: 2, clientX: 20, clientY: 20 }),
+      );
+      canvas?.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 1,
+          buttons: 2,
+          clientX: 30,
+          clientY: 34,
+          movementX: 10,
+          movementY: 14,
+        }),
+      );
+    });
+    expect(plot?.pan).toHaveBeenCalledTimes(1);
+    expect(plot?.pan.mock.calls[0][4]).toBe(2);
+    await act(async () => {
+      canvas?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
+    });
+    expect(plot?.end_drag).toHaveBeenCalledTimes(1);
   } finally {
     globalThis.ResizeObserver = realObserver;
     rectSpy.mockRestore();

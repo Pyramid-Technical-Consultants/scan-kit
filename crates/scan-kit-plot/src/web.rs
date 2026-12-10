@@ -234,6 +234,11 @@ impl WebPlot {
         });
     }
 
+    /// Release any captured panel pan, orbit, or split drag on pointer up/cancel.
+    pub fn end_drag(&mut self) {
+        self.input(PlotInput::default());
+    }
+
     pub fn zoom(&mut self, x: f32, y: f32, wheel: f32) {
         self.input(PlotInput {
             x,

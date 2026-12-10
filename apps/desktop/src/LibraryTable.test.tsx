@@ -330,3 +330,42 @@ it("a retyped note commits after the undo write updates the shared pending map",
   // capture compared equal and swallowed the edit.
   expect(notes).toEqual(["next", "next"]);
 });
+
+it("shows the pending note text while the commit is still in flight", async () => {
+  let release: (() => void) | undefined;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(
+      <LibraryTable
+        rows={[row("s1", { note: "original" })]}
+        order={[0]}
+        displayIds={["s1"]}
+        sort={{ key: "session_id", direction: "asc" }}
+        theme={{} as Theme}
+        width={640}
+        height={240}
+        checks={paint}
+        selectedIds={[]}
+        folder="library"
+        gridSelection={selection}
+        onGridSelectionChange={() => {}}
+        onSort={() => {}}
+        onRowCheck={() => {}}
+        onHeaderCheck={() => {}}
+        onCommitNote={() => new Promise<boolean>((resolve) => { release = () => resolve(true); })}
+        onOpenMenu={() => {}}
+        pendingNotes={{ current: new Map() }}
+      />,
+    );
+  });
+  await act(async () => {
+    editor?.onCellEdited([9, 0], { kind: "text", data: "next" });
+  });
+  const note = editor?.getCellContent([9, 0]) as { displayData?: string };
+  expect(note.displayData).toBe("next");
+  await act(async () => {
+    release?.();
+  });
+});

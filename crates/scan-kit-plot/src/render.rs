@@ -1617,7 +1617,7 @@ fn orbit_matrix(
     let scale = (plot.w.max(1.0) / (2.0 * reach_x.max(1e-3)))
         .min(plot.h.max(1.0) / (2.0 * reach_y.max(1e-3)))
         * 0.84
-        * pose.zoom.max(0.05);
+        / pose.zoom.max(0.05);
     let width = width.max(1.0);
     let height = height.max(1.0);
     let sx = scale * 2.0 / width;
@@ -3645,7 +3645,16 @@ impl Plot {
                 if plot.w > 0.0 && plane.is_some_and(|plane| plane < 3) {
                     let turns = self.turns.get(index).copied().unwrap_or(0);
                     let fitted = fit_domain(camera, &plot, turns);
-                    let wider = axis_name_width(&panel.y_label) + y_tick_width(&fitted) + 8.0;
+                    // Odd turns put source-X ticks and the x axis name on the
+                    // left vertical edge — size the gutter for those, not the
+                    // narrow source-Y the rotation moved to the bottom.
+                    let wider = if turns % 2 == 1 {
+                        axis_name_width(&panel.x_label)
+                            + tick_span_width(panel.xmin, panel.xmax)
+                            + 8.0
+                    } else {
+                        axis_name_width(&panel.y_label) + y_tick_width(&fitted) + 8.0
+                    };
                     if wider > left {
                         left = wider;
                         let slack_w = cell.w - left - right;
@@ -7581,7 +7590,11 @@ fn push_text(
 }
 
 fn y_tick_width(camera: &Camera) -> f32 {
-    ticks(camera.ymin, camera.ymax)
+    tick_span_width(camera.ymin, camera.ymax)
+}
+
+fn tick_span_width(lo: f32, hi: f32) -> f32 {
+    ticks(lo, hi)
         .into_iter()
         .map(|value| text::text_width(&format_tick(value)))
         .fold(0.0, f32::max)
@@ -14621,6 +14634,82 @@ mod tests {
         assert_eq!(marks.points.len(), 2);
         assert!(marks.points.iter().any(|point| point.p[2] == 1.0));
         assert!(marks.points.iter().any(|point| point.p[2] == 9.0));
+    }
+
+    #[test]
+    fn orbit_wheel_and_right_drag_zoom_out_like_the_charts() {
+        let panel = Panel {
+            title: String::new(),
+            y_label: String::new(),
+            x_label: String::new(),
+            xmin: -1.0,
+            xmax: 1.0,
+            ymin: -1.0,
+            ymax: 1.0,
+            series: Vec::new(),
+            x_labels: Vec::new(),
+            equal: false,
+            orbit: true,
+            zmin: -1.0,
+            zmax: 1.0,
+            z_label: String::new(),
+        };
+        let rect = PlotRect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        let reach = |pose: TurntablePose| {
+            let matrix = orbit_matrix(&panel, &rect, 100.0, 100.0, pose, [0.0; 2]);
+            let point = project(matrix, [1.0, 0.0, 0.0], 100.0, 100.0);
+            (point[0] - 50.0).hypot(point[1] - 50.0)
+        };
+        let home = reach(TurntablePose::home());
+        let mut wheeled = TurntablePose::home();
+        wheeled.zoom_wheel(120.0);
+        assert!(
+            reach(wheeled) < home,
+            "positive wheel must zoom out: home {home}, wheeled {}",
+            reach(wheeled)
+        );
+        let mut dragged = TurntablePose::home();
+        dragged.zoom_drag(40.0);
+        assert!(
+            reach(dragged) < home,
+            "right-drag down must zoom out: home {home}, dragged {}",
+            reach(dragged)
+        );
+    }
+
+    #[test]
+    fn a_rotated_slice_sizes_its_left_gutter_for_source_x() {
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[0].xmin = 0.0;
+        scene.panels[0].xmax = 100000.0;
+        scene.panels[0].x_label = "X (mm)".into();
+        scene.panels[0].ymin = 0.0;
+        scene.panels[0].ymax = 10.0;
+        scene.panels[0].y_label = String::new();
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let mut plot = Plot::from_payload(&bytes).unwrap();
+        let gutter = |plot: &Plot| {
+            let layout = plot.layout(600, 480);
+            layout[0].plot.x - layout[0].cell.x
+        };
+        let unrotated = gutter(&plot);
+        plot.turns[0] = 1;
+        let rotated = gutter(&plot);
+        let want = axis_name_width(&plot.panels[0].x_label) + tick_span_width(0.0, 100000.0) + 8.0;
+        // snap_plot rounds the edge to whole pixels, so compare within one.
+        assert!(
+            (rotated - want).abs() <= 1.0,
+            "rotated gutter {rotated} must fit the source-X ticks {want}"
+        );
+        assert!(
+            rotated > unrotated,
+            "rotated {rotated} should exceed unrotated {unrotated} — source-Y is narrow"
+        );
     }
 
     #[test]

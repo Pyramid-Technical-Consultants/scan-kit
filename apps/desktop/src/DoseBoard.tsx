@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { isPlotFatal } from "@/plot-fatal";
-import { freePlotter } from "@/plot-host";
+import { freePlotter, plotDragButton } from "@/plot-host";
 import { backingSize, watchDpr, type ViewControl } from "@/plot-header";
 import { Splitter } from "@/splitter";
 
@@ -161,7 +161,7 @@ function DoseCell({
     let dragId: number | null = null;
     const onDown = (event: PointerEvent) => {
       // A second pointer must not hijack or double the in-flight drag.
-      if (event.button !== 0 || dragId !== null) {
+      if (!plotDragButton(event.button) || dragId !== null) {
         return;
       }
       dragId = event.pointerId;
@@ -171,6 +171,7 @@ function DoseCell({
     const onUp = (event: PointerEvent) => {
       if (event.pointerId === dragId) {
         dragId = null;
+        guardInput((plot) => plot.end_drag());
       }
     };
     const onMove = (event: PointerEvent) => {

@@ -198,6 +198,7 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
     const onUp = (event: PointerEvent) => {
       if (event.pointerId === dragId) {
         dragId = null;
+        guardInput((plot) => plot.end_drag());
       }
     };
     const onMove = (event: PointerEvent) => {

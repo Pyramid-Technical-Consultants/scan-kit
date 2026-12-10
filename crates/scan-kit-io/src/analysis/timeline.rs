@@ -178,6 +178,7 @@ pub(super) fn timeline(root: &Path, session_ids: &[String], options: &Value) -> 
             &segments,
             end,
             &layers,
+            fft_option(grain, show_fft),
         );
         controls.push(scatter_toggle(true));
         controls.extend(scatter.controls.into_iter().map(scatter_control));
@@ -191,6 +192,7 @@ pub(super) fn timeline(root: &Path, session_ids: &[String], options: &Value) -> 
         &segments,
         end,
         &layers,
+        fft_option(grain, show_fft),
     );
     controls.push(scatter_toggle(false));
     finish(panels, controls, time_count, show_fft)
@@ -226,6 +228,14 @@ fn finish(
     scene
 }
 
+fn fft_option(grain: crate::tables::Grain, show_fft: bool) -> Option<bool> {
+    if matches!(grain, crate::tables::Grain::Layer) {
+        None
+    } else {
+        Some(show_fft)
+    }
+}
+
 fn time_controls(
     source: &[scan_kit_core::Control],
     channels: &[crate::bins::YSeries],
@@ -233,6 +243,7 @@ fn time_controls(
     segments: &[Segment],
     end: f32,
     layers: &[f32],
+    fft: Option<bool>,
 ) -> Vec<scan_kit_core::Control> {
     let mut controls: Vec<_> = source
         .iter()
@@ -256,7 +267,11 @@ fn time_controls(
         segments,
         &[("beam", "Beam"), ("rank", "Rank")],
     ));
-    controls.push(fft_toggle(flag(options, "fft", false)));
+    // Layer-grain metrics have no sample clock — the toggle can never turn
+    // on there, so it is omitted rather than reporting a lying "On".
+    if let Some(on) = fft {
+        controls.push(fft_toggle(on));
+    }
     controls.push(scrub_control(options, end, layers));
     controls
 }
@@ -665,6 +680,36 @@ mod tests {
     use scan_kit_core::robust_limits;
 
     use super::*;
+
+    #[test]
+    fn layer_grain_metrics_omit_the_fft_toggle() {
+        assert_eq!(fft_option(crate::tables::Grain::Layer, true), None);
+        assert_eq!(fft_option(crate::tables::Grain::Sample, true), Some(true));
+        let bare = time_controls(
+            &[],
+            &[],
+            &serde_json::json!({"fft": "On"}),
+            &[],
+            1.0,
+            &[],
+            None,
+        );
+        assert!(bare.iter().all(|control| control.id != "fft"));
+        let shown = time_controls(
+            &[],
+            &[],
+            &serde_json::json!({"fft": "On"}),
+            &[],
+            1.0,
+            &[],
+            fft_option(crate::tables::Grain::Sample, true),
+        );
+        let fft = shown
+            .iter()
+            .find(|control| control.id == "fft")
+            .expect("sample-grain fft toggle");
+        assert_eq!(fft.value, "On");
+    }
 
     #[test]
     fn an_open_trace_keeps_every_sample_and_the_robust_axis() {

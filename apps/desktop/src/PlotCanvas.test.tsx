@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
     load: ReturnType<typeof vi.fn>;
     render: ReturnType<typeof vi.fn>;
     pan: ReturnType<typeof vi.fn>;
+    end_drag: ReturnType<typeof vi.fn>;
     zoom: ReturnType<typeof vi.fn>;
     reset: ReturnType<typeof vi.fn>;
     dose_key: ReturnType<typeof vi.fn>;
@@ -31,6 +32,7 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
         render: vi.fn(),
         resize: vi.fn(),
         pan: vi.fn(),
+        end_drag: vi.fn(),
         zoom: vi.fn(),
         reset: vi.fn(),
         dose_key: vi.fn(() => true),
@@ -83,10 +85,14 @@ describe("PlotCanvas", () => {
       canvas?.dispatchEvent(
         new PointerEvent("pointermove", { bubbles: true, pointerId: 1, buttons: 2, clientX: 18, clientY: 14, movementX: 8, movementY: 4 }),
       );
+      canvas?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
       canvas?.dispatchEvent(new MouseEvent("dblclick", { cancelable: true }));
       canvas?.dispatchEvent(new KeyboardEvent("keydown", { key: "4", cancelable: true }));
     });
     expect(plot.pan).toHaveBeenCalledWith(18, 14, 8, 4, 2, false);
+    // The capture drop must reach the wasm side — a sticky pan_panel would
+    // keep dragging panel 0 when the next gesture starts over panel 1.
+    expect(plot.end_drag).toHaveBeenCalled();
     expect(plot.zoom).toHaveBeenCalled();
     expect(plot.reset).toHaveBeenCalled();
     expect(plot.dose_key).toHaveBeenCalledWith("4", false);

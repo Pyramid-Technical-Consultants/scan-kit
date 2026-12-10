@@ -19,6 +19,7 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
       render: () => undefined,
       resize: () => undefined,
       pan: () => undefined,
+      end_drag: () => undefined,
       zoom: () => undefined,
       reset: () => undefined,
       dose_key: () => false,

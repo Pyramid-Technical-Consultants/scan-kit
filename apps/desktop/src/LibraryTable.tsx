@@ -377,11 +377,13 @@ export function LibraryTable({
         row.time,
         row.room,
         row.config,
-        row.note,
+        // An in-flight write is the text the user just typed — reverting to
+        // the stale catalog note for the round trip reads as losing the edit.
+        pendingNotes.current.get(noteKey(row.library ?? folder ?? "", row.session_id)) ?? row.note,
       ][col - 1];
       return textCell(value ?? "", clickEditsNote(col));
     },
-    [order, rows, selectedIds],
+    [folder, order, pendingNotes, rows, selectedIds],
   );
 
   const drawGridCell = useCallback(
