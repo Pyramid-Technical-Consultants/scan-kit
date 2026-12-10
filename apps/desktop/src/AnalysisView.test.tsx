@@ -32,7 +32,7 @@ const { followPlot, paintPlot, plotBrick, plotTrap, plotFail, plotFrames, plotGa
     }[],
     plotFail: { at: 0, loads: 0 },
     plotBrick: { on: false },
-    plotTrap: { doseAction: false, doseCursor: false, resize: false },
+    plotTrap: { doseAction: false, doseCursor: false, resize: false, paint: false, setLine: false, follow: false },
     plotGate: {
       wait: () => ready,
       hold: () => {
@@ -287,7 +287,12 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
             throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
           }
         },
-        set_line: () => true,
+        set_line: () => {
+          if (plotTrap.setLine) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+          return true;
+        },
         solo: (panel: number) => {
           record.panel = panel;
         },
@@ -310,8 +315,18 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
           record.cursor = [3, 4, 5];
         },
         reset: () => undefined,
-        follow: (...args: unknown[]) => followPlot(...args),
-        paint: (spec: string) => paintPlot(spec),
+        follow: (...args: unknown[]) => {
+          if (plotTrap.follow) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+          return followPlot(...args);
+        },
+        paint: (spec: string) => {
+          if (plotTrap.paint) {
+            throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
+          }
+          return paintPlot(spec);
+        },
         free: () => undefined,
       };
     },
@@ -342,6 +357,9 @@ afterEach(() => {
   plotTrap.doseAction = false;
   plotTrap.doseCursor = false;
   plotTrap.resize = false;
+  plotTrap.paint = false;
+  plotTrap.setLine = false;
+  plotTrap.follow = false;
   plotFrames.mockReset();
   plotFrames.mockReturnValue("[]");
   plotGate.reset();
@@ -2118,6 +2136,343 @@ it("bars a second export across a remount while one is in flight", async () => {
     }
     if (originalSave != null) {
       saveMock.mockImplementation(originalSave);
+    }
+  }
+});
+
+function volumetricInvoke(headerControls: unknown[]) {
+  return async (command: string) => {
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command !== "scan_kit_poll") {
+      throw new Error(command);
+    }
+    const header = {
+      title: "Volumetric",
+      controls: headerControls,
+      table: null,
+      samples: [],
+      panels: [{}],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(header));
+    const bytes = new Uint8Array(4 + json.length);
+    new DataView(bytes.buffer).setUint32(0, json.length, true);
+    bytes.set(json, 4);
+    return pollFrame(bytes);
+  };
+}
+
+const VOLUME_CELLS = [
+  { id: "cell0", label: "View", group: "Cell", options: ["Axial", "3D"], value: "Axial" },
+  { id: "cell1", label: "View", group: "Cell", options: ["Coronal", "3D"], value: "Coronal" },
+  { id: "cell2", label: "View", group: "Cell", options: ["Sagittal", "3D"], value: "Sagittal" },
+  { id: "cell3", label: "View", group: "Cell", options: ["Axial", "3D"], value: "3D" },
+];
+
+
+it("retires a plot whose paint traps during a dose paint update", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  const controls = [
+    {
+      id: "auto",
+      label: "Auto",
+      group: "Picture",
+      kind: "check",
+      options: ["Off", "On"],
+      value: "On",
+    },
+  ];
+  const restore = await (async () => {
+    const invokeMock = vi.mocked(invoke);
+    const original = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(volumetricInvoke(controls) as never);
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    return () => {
+      if (original != null) {
+        invokeMock.mockImplementation(original);
+      }
+    };
+  })();
+  try {
+    const shots = (window as unknown as { __scanKitShots?: { view?: { apply: (id: string, value: string) => void } } })
+      .__scanKitShots;
+    expect(shots?.view).toBeDefined();
+    // A fatal trap out of paint during a control update retires the plot and
+    // surfaces the fatal notice — it must not escape the effect uncaught.
+    plotTrap.paint = true;
+    await act(async () => {
+      shots?.view?.apply("auto", "Off");
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+  } finally {
+    plotTrap.paint = false;
+    restoreBox();
+    restore();
+  }
+});
+
+it("retires a plot whose set_line traps when a line plot is picked", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  const controls = [
+    ...VOLUME_CELLS,
+    { id: "plot0", label: "Plot", group: "Plot", options: ["DVH", "Depth Dose"], value: "DVH" },
+    { id: "plot1", label: "Plot", group: "Plot", options: ["DVH", "Lateral Profile"], value: "DVH" },
+  ];
+  const restore = await (async () => {
+    const invokeMock = vi.mocked(invoke);
+    const original = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(volumetricInvoke(controls) as never);
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="volumetric"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    return () => {
+      if (original != null) {
+        invokeMock.mockImplementation(original);
+      }
+    };
+  })();
+  try {
+    const shots = (window as unknown as { __scanKitShots?: { view?: { apply: (id: string, value: string) => void } } })
+      .__scanKitShots;
+    expect(shots?.view).toBeDefined();
+    // A fatal trap out of set_line when swapping in a local line plot retires
+    // the plot instead of throwing uncaught out of the select handler.
+    plotTrap.setLine = true;
+    await act(async () => {
+      shots?.view?.apply("plot0", "Depth Dose");
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+  } finally {
+    plotTrap.setLine = false;
+    restoreBox();
+    restore();
+  }
+});
+
+it("retires a plot whose follow traps while the playhead moves", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="timeline"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const bar = host.querySelector("[data-slot='scrub-bar']");
+    expect(bar).not.toBeNull();
+    // A fatal trap out of follow during scrub movement retires the plot and
+    // surfaces the fatal notice — not an uncaught throw out of the effect.
+    plotTrap.follow = true;
+    await act(async () => {
+      bar?.querySelector("[data-slot='checkbox']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(logLines().join("\n")).toContain("plot renderer crashed");
+  } finally {
+    plotTrap.follow = false;
+    restoreBox();
+  }
+});
+
+it("replays a settled playhead move from the backend scatter defaults", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command !== "scan_kit_poll") {
+      throw new Error(command);
+    }
+    // scatter/scatter_xy ride the backend defaults — the user's options are
+    // empty, so a replay keyed on raw options would never fire.
+    const header = {
+      title: "Timeline",
+      controls: [
+        { id: "scatter", label: "Scatter", group: "Plot Style", kind: "check", options: ["Off", "On"], value: "On" },
+        {
+          id: "scatter_xy",
+          label: "XY",
+          group: "Plot Style",
+          options: ["Confidence", "Position"],
+          value: "Confidence",
+        },
+        {
+          id: "scrub",
+          label: "Timeline",
+          kind: "scrub",
+          options: [],
+          value: JSON.stringify({ on: false, at: 0, end: 12.5, speed: 1, window: "second" }),
+        },
+      ],
+      table: null,
+      samples: [],
+      panels: [{}],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(header));
+    const bytes = new Uint8Array(4 + json.length);
+    new DataView(bytes.buffer).setUint32(0, json.length, true);
+    bytes.set(json, 4);
+    return pollFrame(bytes);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="timeline"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const starts = () =>
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "scan_kit_start").length;
+    const bar = host.querySelector("[data-slot='scrub-bar']");
+    expect(bar).not.toBeNull();
+    // Arm the playhead — the shape change commits either way.
+    await act(async () => {
+      bar?.querySelector("[data-slot='checkbox']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await vi.waitFor(() => {
+      expect(starts()).toBeGreaterThan(1);
+    });
+    const armed = starts();
+    // A settled move must rebuild the task — replay is on through the backend
+    // defaults even though the user never touched the scatter controls.
+    await act(async () => {
+      bar?.querySelector("[aria-label='Skip to end']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    await vi.waitFor(() => {
+      expect(starts()).toBeGreaterThan(armed);
+    });
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+it("follows a playhead the backend reports as already on", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command !== "scan_kit_poll") {
+      throw new Error(command);
+    }
+    const header = {
+      title: "Timeline",
+      controls: [
+        {
+          id: "scrub",
+          label: "Timeline",
+          kind: "scrub",
+          options: [],
+          value: JSON.stringify({ on: true, at: 2.5, end: 12.5, speed: 1, window: "second" }),
+        },
+      ],
+      table: null,
+      samples: [],
+      panels: [{}],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(header));
+    const bytes = new Uint8Array(4 + json.length);
+    new DataView(bytes.buffer).setUint32(0, json.length, true);
+    bytes.set(json, 4);
+    return pollFrame(bytes);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="timeline"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    // The re-seeded on=true scrub must reach plot.follow — not the no-op
+    // initializer slideRef carried before its effect ran.
+    const calls = followPlot.mock.calls.filter((call) => call[0] === true);
+    expect(calls.length).toBeGreaterThan(0);
+  } finally {
+    restoreBox();
+    if (original != null) {
+      invokeMock.mockImplementation(original);
     }
   }
 });

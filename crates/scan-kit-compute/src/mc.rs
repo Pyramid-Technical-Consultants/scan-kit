@@ -418,6 +418,11 @@ fn slab_launch(request: &SlabRequest) -> Result<Launch, ComputeError> {
                 "spot {i} holds a non-finite field"
             )));
         }
+        // Zero sigma floors to the analytic 0.2 mm; a negative one is
+        // malformed input, not a narrow Gaussian.
+        if sx < 0.0 || sy < 0.0 {
+            return Err(ComputeError::Message(format!("spot {i} sigma is negative")));
+        }
         if energy <= 0.0 || energy > 400.0 {
             return Err(ComputeError::Message(
                 "spot energy outside the table range".into(),
@@ -616,6 +621,16 @@ fn patient_launch(request: &PatientRequest) -> Result<Launch, ComputeError> {
             if record[3] < 0.0 {
                 return Err(ComputeError::Message(
                     "spot energy spread is negative".into(),
+                ));
+            }
+            // Each phase-space block [T00, T01, T10, T11, sig1, sig2] ends
+            // in a sigma pair — negative is malformed, not a narrow beam.
+            if [12, 13, 18, 19, 24, 25, 30, 31]
+                .iter()
+                .any(|&idx| record[idx] < 0.0)
+            {
+                return Err(ComputeError::Message(
+                    "spot phase-space sigma is negative".into(),
                 ));
             }
             if f64::from(record[2]) + 6.0 * f64::from(record[3]) >= NUCLEAR_CEILING_MEV {
@@ -2526,6 +2541,67 @@ mod tests {
             ..slab(1)
         })
         .is_ok());
+    }
+
+    #[test]
+    fn slab_launch_rejects_negative_spot_sigmas() {
+        // A negative sigma is not a narrow Gaussian — zero floors to 0.2 mm,
+        // negative is malformed input.
+        for (sx, sy) in [(-1.0, 2.0), (2.0, -1.0)] {
+            let err = slab_launch(&SlabRequest {
+                sx: vec![sx],
+                sy: vec![sy],
+                ..slab(1)
+            })
+            .err()
+            .expect("negative sigma must be rejected");
+            assert!(err.to_string().contains("sigma is negative"), "{err}");
+        }
+        assert!(slab_launch(&SlabRequest {
+            sx: vec![0.0],
+            sy: vec![0.0],
+            ..slab(1)
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn patient_launch_rejects_negative_phase_space_sigmas() {
+        // Each 6-float phase-space block [T00, T01, T10, T11, sig1, sig2]
+        // ends in a sigma pair — negative is malformed, not a narrow beam.
+        fn request() -> PatientRequest {
+            let mut spots = vec![0.0; 40];
+            spots[2] = 100.0;
+            PatientRequest {
+                spots,
+                protons: vec![1.0],
+                beams: scan_kit_io::beam_record(0.0, 0.0, "HFS", [0.0, 0.0, 0.0])
+                    .unwrap()
+                    .to_vec(),
+                material: vec![0; 8],
+                density: vec![1.0; 8],
+                spacing_mm: [1.0, 1.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                shape: [2, 2, 2],
+                histories: 1,
+                seed: 1,
+                dose_to_water: false,
+                score_let: false,
+                let_water: false,
+            }
+        }
+        assert!(patient_launch(&request()).is_ok(), "baseline must pass");
+        for idx in [12, 13, 18, 19, 24, 25, 30, 31] {
+            let mut bad = request();
+            bad.spots[idx] = -0.5;
+            let err = patient_launch(&bad)
+                .err()
+                .unwrap_or_else(|| panic!("spot[{idx}] negative sigma must be rejected"));
+            assert!(
+                err.to_string().contains("phase-space sigma is negative"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

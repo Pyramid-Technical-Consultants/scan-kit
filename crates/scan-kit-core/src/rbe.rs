@@ -89,6 +89,9 @@ pub fn rbe(model: RbeModel, dose: f64, letd: f64, alpha_beta: f64) -> f64 {
     }
     match model {
         RbeModel::Constant => RBE_CONSTANT,
+        // A non-finite LETd (unscored voxel) must stay masked — `NaN.max(0.0)`
+        // is 0.0, which would paint a plausible RBE on it.
+        _ if !letd.is_finite() => f64::NAN,
         RbeModel::Unkelbach => 1.0 + UNKELBACH_C * letd.max(0.0),
         _ => {
             let Some((hi, lo)) = rbe_limits(model, letd.max(0.0), alpha_beta) else {
@@ -223,5 +226,21 @@ mod tests {
         assert!(rbe_limits(RbeModel::McNamara, 1.0, -1.0).is_none());
         assert!(rbe_limits(RbeModel::McNamara, 1.0, f64::NAN).is_none());
         assert_eq!(rbe(RbeModel::McNamara, 2.0, 5.0, 0.0), RBE_CONSTANT);
+    }
+
+    #[test]
+    fn a_non_finite_letd_stays_masked_for_the_let_models() {
+        // NaN.max(0.0) is 0.0 — without the guard an unscored LET voxel
+        // painted RBEmax as a plausible value.
+        for model in [
+            RbeModel::Unkelbach,
+            RbeModel::McNamara,
+            RbeModel::Wedenberg,
+            RbeModel::Carabe,
+        ] {
+            assert!(rbe(model, 2.0, f64::NAN, 2.0).is_nan(), "{model:?}");
+            assert!(rbe(model, 2.0, f64::INFINITY, 2.0).is_nan(), "{model:?}");
+        }
+        assert_eq!(rbe(RbeModel::Constant, 2.0, f64::NAN, 2.0), RBE_CONSTANT);
     }
 }

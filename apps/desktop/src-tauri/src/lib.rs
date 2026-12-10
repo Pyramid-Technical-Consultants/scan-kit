@@ -35,6 +35,7 @@ forward!(scan_kit_set_note(path: String, session_id: String, note: String));
 forward!(scan_kit_session_storage_paths(path: String, session_id: String));
 forward!(scan_kit_trash_session(path: String, session_id: String));
 forward!(scan_kit_select_sessions(path: String, session_ids: Vec<String>));
+forward!(scan_kit_associate(path: String, study: String, session_ids: Vec<String>));
 forward!(scan_kit_data_dirs);
 forward!(scan_kit_read_catalog);
 forward!(scan_kit_forget_data_dir(path: String));
@@ -459,6 +460,7 @@ pub fn run() {
             scan_kit_session_storage_paths,
             scan_kit_trash_session,
             scan_kit_select_sessions,
+            scan_kit_associate,
             scan_kit_data_dirs,
             scan_kit_read_catalog,
             scan_kit_forget_data_dir,
@@ -598,5 +600,79 @@ mod crash_log_tests {
         assert!(text.contains("probe panic"));
         assert!(text.contains(scan_kit_core::version()));
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod associate_command_tests {
+    // [req:SK-SFTW-001]
+    #[test]
+    fn scan_kit_associate_forwards_to_the_io_catalog() {
+        // A nonexistent study errors inside scan_kit_io::invoke — proof the
+        // command routed — rather than failing to compile or parse args.
+        let result = tauri::async_runtime::block_on(super::scan_kit_associate(
+            "no-such-folder".into(),
+            "no-such-study".into(),
+            vec!["no-such-session".into()],
+        ));
+        let err = result.expect_err("a missing study must error");
+        assert!(!err.contains("unknown command"), "{err}");
+    }
+
+    #[test]
+    fn every_frontend_invoke_has_a_registered_handler() {
+        // The analysis view drives scan_kit_associate — a forward! line that
+        // is missing from generate_handler! fails at runtime, not compile
+        // time. Diff the two spellings in the sources themselves.
+        let desktop = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let mut invoked = std::collections::BTreeSet::new();
+        let mut stack = vec![desktop];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().unwrap() != "wasm" {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.contains(".test.") || !(name.ends_with(".ts") || name.ends_with(".tsx")) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("\"scan_kit_") {
+                    rest = &rest[at + 1..];
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                        .unwrap();
+                    if end > "scan_kit_".len() && rest.as_bytes()[end] == b'"' {
+                        invoked.insert(rest[..end].to_string());
+                    }
+                    rest = &rest[end..];
+                }
+            }
+        }
+        let lib = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+        )
+        .unwrap();
+        let handler = lib.split("generate_handler![").nth(1).unwrap();
+        let handler = handler.split(']').next().unwrap();
+        let registered: std::collections::BTreeSet<&str> =
+            handler.split(',').map(|name| name.trim()).collect();
+        assert!(
+            invoked.contains("scan_kit_associate"),
+            "the scanner itself found no scan_kit_associate call: {invoked:?}"
+        );
+        for name in &invoked {
+            assert!(
+                registered.contains(name.as_str()),
+                "{name} is invoked but not registered"
+            );
+        }
     }
 }

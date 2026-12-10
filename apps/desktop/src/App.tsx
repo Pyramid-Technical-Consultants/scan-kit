@@ -575,6 +575,11 @@ export default function App() {
           applyCatalog(payload);
           setUndo([]);
           setRedo([]);
+          for (const key of pendingNotes.current.keys()) {
+            if (key.startsWith(`${path}\0`)) {
+              pendingNotes.current.delete(key);
+            }
+          }
           setSessionMenu(null);
           setTrashConfirm(null);
         }
@@ -936,6 +941,19 @@ export default function App() {
       } else {
         // session_id is not unique across locations — drop the id only
         // when no remaining row still lists it.
+        // The session is gone — an undo rewrite would recreate its note
+        // file, and a stale pending capture would prefill the wrong editor.
+        setUndo((stack) =>
+          stack.filter(
+            (edit) => !(edit.sessionId === pending.sessionId && edit.library === pending.library),
+          ),
+        );
+        setRedo((stack) =>
+          stack.filter(
+            (edit) => !(edit.sessionId === pending.sessionId && edit.library === pending.library),
+          ),
+        );
+        pendingNotes.current.delete(`${pending.library}\0${pending.sessionId}`);
         setRows((current) =>
           current.filter(
             (item) => item.session_id !== pending.sessionId || item.library !== pending.library,

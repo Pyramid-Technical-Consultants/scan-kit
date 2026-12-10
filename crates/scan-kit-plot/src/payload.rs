@@ -390,6 +390,15 @@ fn read_sessions(
         *voxel_budget = voxel_budget
             .checked_sub(n)
             .ok_or("plot payload volume is too large")?;
+        // Blank sessions (n == 0) keep the volume's shape by design.
+        if n > 0 {
+            let expected = [shape[0] as usize, shape[1] as usize, shape[2] as usize]
+                .iter()
+                .try_fold(1usize, |acc, &axis| acc.checked_mul(axis));
+            if expected != Some(n) {
+                return Err("plot payload session shape does not match its voxel count".into());
+            }
+        }
         let values = read_cube(reader, n)?;
         doses.push(scan_kit_core::SessionDose {
             values,
@@ -1323,6 +1332,57 @@ mod tests {
         assert_eq!(volume.values, vec![1.0]);
         assert_eq!(volume.ct, vec![12.0]);
         assert_eq!(volume.labels, vec![3]);
+    }
+
+    fn session_scene(shape: [u32; 3], values: Vec<f32>) -> PlotScene {
+        let mut scene = PlotScene {
+            title: "t".into(),
+            panels: Vec::new(),
+            controls: Vec::new(),
+            table: None,
+            columns: 0,
+            column_weights: Vec::new(),
+            row_weights: Vec::new(),
+            side: 0,
+            row_splits: Vec::new(),
+            volume: scan_kit_core::VolumeMark::default(),
+        };
+        scene.volume.values = vec![1.0];
+        scene.volume.shape = [1, 1, 1];
+        scene.volume.voxel = 1.0;
+        scene.volume.sessions = vec![scan_kit_core::SessionDose {
+            values,
+            shape,
+            origin: [0.0; 3],
+            voxel: 1.0,
+        }];
+        scene
+    }
+
+    // [req:SK-CYB-004]
+    #[test]
+    fn a_session_shape_must_match_its_voxel_count() {
+        // A corrupt cube counting 64 voxels but carrying 1 would read the
+        // trailing payload as dose data — the shape/count contract is checked.
+        for shape in [[4, 4, 4], [u32::MAX, u32::MAX, 2]] {
+            let scene = session_scene(shape, vec![1.0]);
+            let bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+            assert!(
+                decode_plot(&bytes).is_err(),
+                "shape {shape:?} with n=1 must not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_session_keeps_the_volume_shape() {
+        // session_dose ships blank placeholders with an empty value vector
+        // and the volume's non-zero shape — those must still round-trip.
+        let scene = session_scene([4, 4, 4], Vec::new());
+        let bytes = encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let (_, _, _, volume, _) = decode_plot(&bytes).unwrap();
+        assert_eq!(volume.sessions[0].shape, [4, 4, 4]);
+        assert!(volume.sessions[0].values.is_empty());
     }
 
     #[test]

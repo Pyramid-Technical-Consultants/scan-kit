@@ -269,7 +269,12 @@ pub fn npy_f16(shape: &[usize], data: &[f32]) -> Npy {
 
 /// `<U{max}` fixed-width unicode, one scalar per string.
 pub fn npy_unicode(data: &[String]) -> Npy {
-    let width = data.iter().map(|s| s.chars().count()).max().unwrap_or(1);
+    let width = data
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let mut bytes = Vec::with_capacity(data.len() * width * 4);
     for s in data {
         let mut written = 0;
@@ -536,6 +541,23 @@ mod tests {
         assert_eq!(files["f16s"].f16s().unwrap(), vec![0.5, 1.5]);
         assert_eq!(files["nested/dose"].f64s().unwrap(), vec![2.0]);
         assert_eq!(files["text"].strings().unwrap(), vec!["water"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_strings_keep_the_u1_width_floor() {
+        // All-empty data has a max width of 0 — `<U0` arrays cannot
+        // round-trip, so the width floors at 1.
+        let dir = std::env::temp_dir().join(format!("npz_u1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty.npz");
+        let entries = vec![(
+            "text".to_string(),
+            npy_unicode(&["".to_string(), "".to_string()]),
+        )];
+        write_npz(&path, &entries).unwrap();
+        let files = load_npz(&path).unwrap();
+        assert_eq!(files["text"].strings().unwrap(), vec!["", ""]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
