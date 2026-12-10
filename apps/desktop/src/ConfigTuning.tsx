@@ -505,10 +505,14 @@ export function ConfigTuning({
   async function browse() {
     // busy arms only after the dialog closes — a second click would open a
     // racing dialog whose later resolution wins.
-    if (dialogRef.current) {
+    if (dialogRef.current || savingRef.current) {
       return;
     }
     dialogRef.current = true;
+    // busy arms with the dialog, not after it — while it is open the Save
+    // button and the file select must not stack a second dialog or bump
+    // openSeq out from under the browsed folder.
+    setBusy(true);
     let selected: unknown;
     try {
       selected = await open({ directory: true, multiple: false, title: "Configuration folder" }).catch((reason: unknown) => {
@@ -519,9 +523,11 @@ export function ConfigTuning({
       dialogRef.current = false;
     }
     if (typeof selected !== "string") {
+      setBusy(false);
       return;
     }
     if (dirtyRef.current && !window.confirm("Discard unsaved edits in this file?")) {
+      setBusy(false);
       return;
     }
     const seq = ++openSeq.current;
@@ -647,7 +653,7 @@ export function ConfigTuning({
     // busy only arms after the folder dialog — a second click during it
     // would open another dialog and its save would orphan the first's
     // post-state (configDir/dirty) via the seq bump.
-    if (savingRef.current || configDir.length === 0 || file.length === 0) {
+    if (savingRef.current || dialogRef.current || configDir.length === 0 || file.length === 0) {
       return;
     }
     savingRef.current = true;

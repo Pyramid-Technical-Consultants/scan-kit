@@ -87,7 +87,9 @@ pub fn lateral_sigmas(vol: &[f32], nz: usize, ny: usize, nx: usize, depths: &[f6
 /// Dose-weighted (x, y) in plan mm.
 pub fn centroid_mm(vol: &[f32], _nz: usize, ny: usize, nx: usize) -> [f64; 2] {
     let plane = ny * nx;
-    let nz = vol.len() / plane;
+    let Some(nz) = vol.len().checked_div(plane) else {
+        return [f64::NAN, f64::NAN];
+    };
     let mut x_num = 0.0;
     let mut y_num = 0.0;
     let mut total = 0.0;
@@ -213,4 +215,15 @@ pub fn percentile(data: &[f64], q: f64) -> f64 {
     let lo = rank.floor() as usize;
     let hi = (lo + 1).min(sorted.len() - 1);
     sorted[lo] + (rank - lo as f64) * (sorted[hi] - sorted[lo])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centroid_mm;
+
+    #[test]
+    fn a_zero_plane_centroid_is_nan_not_a_panic() {
+        let got = centroid_mm(&[], 0, 0, 0);
+        assert!(got[0].is_nan() && got[1].is_nan(), "{got:?}");
+    }
 }

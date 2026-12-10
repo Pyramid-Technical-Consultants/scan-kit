@@ -442,3 +442,52 @@ it("maps a hidden unused column back to the full row", () => {
   expect(sourceColumn(columns, 1, true)).toBe(3);
   expect(sourceColumn(columns, 1, false)).toBe(1);
 });
+
+it("does not stack a save dialog on an open browse dialog", async () => {
+  const dialog = await import("@tauri-apps/plugin-dialog");
+  const openMock = vi.mocked(dialog.open);
+  let release: (() => void) | null = null;
+  openMock.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve(null);
+      }),
+  );
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      );
+    });
+    // The folder auto-open loads devices.xml — wait until Save can arm.
+    const save = () => document.querySelector<HTMLButtonElement>("[aria-label='Save folder']");
+    for (let spin = 0; spin < 20 && (save()?.disabled ?? true); spin += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    expect(save()?.disabled).toBe(false);
+
+    const browse = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Browse");
+    await act(async () => {
+      browse?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(openMock).toHaveBeenCalledTimes(1);
+    // While the browse dialog is open the Save button must be inert — a
+    // second stacked dialog would orphan whichever resolves later.
+    expect(save()?.disabled).toBe(true);
+    await act(async () => {
+      save()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(openMock).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => {
+      release?.();
+    });
+    openMock.mockReset();
+  }
+});
