@@ -62,6 +62,19 @@ pub fn resample_linear(
                 let f: [f32; 3] = std::array::from_fn(|axis| {
                     (patient[axis] - src_origin[axis]) / src_spacing[axis]
                 });
+                // Points strictly outside (-1, shape) have no in-bounds
+                // trilinear taps and sample zero; bailing before `as isize`
+                // also keeps extreme finite origins from saturating `base`
+                // and producing NaN weights.
+                if !f.iter().all(|v| v.is_finite())
+                    || (0..3).any(|axis| {
+                        f[axis] <= -1.0
+                            || f[axis] >= src_shape[axis] as f32
+                            || f[axis] >= isize::MAX as f32
+                    })
+                {
+                    continue;
+                }
                 let base: [isize; 3] = std::array::from_fn(|axis| f[axis].floor() as isize);
                 let t: [f32; 3] = std::array::from_fn(|axis| f[axis] - base[axis] as f32);
                 for dz in 0..2 {
@@ -107,6 +120,24 @@ pub fn resample_linear(
 #[cfg(test)]
 mod tests {
     use super::resample_linear;
+
+    #[test]
+    fn an_extreme_finite_origin_samples_zero_not_nan() {
+        // `as isize` saturates on huge finite coords — without the bail the
+        // weights go NaN and poison the voxel.
+        for dst_origin in [[3e38f32; 3], [1e20f32; 3]] {
+            let out = resample_linear(
+                &[1.0; 4],
+                [-3e38f32; 3],
+                [1.0; 3],
+                [2, 2, 1],
+                dst_origin,
+                [1.0; 3],
+                [1, 1, 1],
+            );
+            assert_eq!(out, vec![0.0], "dst origin {dst_origin:?}");
+        }
+    }
 
     #[test]
     fn the_same_grid_gives_the_same_dose() {

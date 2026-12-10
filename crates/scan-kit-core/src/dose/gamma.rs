@@ -129,6 +129,9 @@ pub fn gamma_index_norm(
     if norm <= 0.0 {
         return (gamma, 0, 0);
     }
+    if !dose_percent.is_finite() || !cutoff_pct.is_finite() {
+        return (gamma, 0, 0);
+    }
     let dd = (dose_percent.max(1e-6) / 100.0 * norm).max(1e-12);
     let floor = cutoff_pct / 100.0 * norm;
     let cap = 2.0f32;
@@ -526,6 +529,26 @@ pub(super) fn sample_linear(vol: &[f32], shape: [usize; 3], x: f32, y: f32, z: f
 #[cfg(test)]
 mod tests {
     use super::{gamma_index, gamma_offsets, projected_gamma, robust_high, sample_linear, Volume};
+
+    #[test]
+    fn a_non_finite_dose_percent_or_cutoff_scores_nothing() {
+        // dose_percent = inf would zero the dose term in the gamma distance
+        // and pass a 100% mismatch — not-evaluated is the only honest answer.
+        for (dose_percent, cutoff) in [(f32::INFINITY, 0.0), (f32::NAN, 0.0), (3.0, f32::INFINITY)]
+        {
+            let (gamma, passed, scored) = gamma_index(
+                &[1.0; 8],
+                &[2.0; 8],
+                [4, 2, 1],
+                dose_percent,
+                2.0,
+                [1.0; 3],
+                cutoff,
+            );
+            assert_eq!((passed, scored), (0, 0));
+            assert!(gamma.iter().all(|v| v.is_nan()), "{gamma:?}");
+        }
+    }
 
     #[test]
     fn a_zero_weight_nan_tap_does_not_poison_an_exact_sample() {

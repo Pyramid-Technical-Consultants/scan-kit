@@ -123,7 +123,7 @@ pub fn wash_of(choice: PaintChoice<'_>) -> Wash {
         } else {
             // Same rule as the gain branch: a level outside the Full Scale
             // slider's range must not apply a window the control can't show.
-            level.unwrap_or(0.2).abs().clamp(0.01, 5.0)
+            level.unwrap_or(0.2).clamp(0.01, 5.0)
         };
         let span = if percent {
             slider("Percent", 1.0, 100.0, 1.0, 10.0, level)
@@ -224,6 +224,28 @@ fn slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negative_difference_level_clamps_like_the_slider() {
+        // The non-percent difference branch must apply the same clamp the
+        // Full scale slider shows — an .abs() would apply 3.0 while the
+        // control displays 0.01.
+        let wash = wash_of(PaintChoice {
+            base_lo: 0.0,
+            base_hi: 4.0,
+            gamma: false,
+            difference: true,
+            scale: "turbo",
+            auto: false,
+            level: Some(-3.0),
+            percent: false,
+            ray: "integrate",
+            sample: "linear",
+        });
+        assert!((wash.hi - 0.01).abs() < 1e-6, "{:?}", wash.hi);
+        assert!((wash.lo + 0.01).abs() < 1e-6, "{:?}", wash.lo);
+        assert!((wash.level.unwrap().value - 0.01).abs() < 1e-6);
+    }
 
     #[test]
     fn gain_and_window_share_the_data_span() {
