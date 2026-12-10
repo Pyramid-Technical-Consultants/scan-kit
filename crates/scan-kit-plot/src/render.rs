@@ -1891,6 +1891,7 @@ impl Plot {
         self.marks.heatmap_size.push((cols, rows));
         self.cursor = grid.peak_at;
         self.guides = vec![Vec::new(); self.panels.len()];
+        self.pending_guides.clear();
         for index in 0..self.panels.len() {
             let title = self.panels[index].title.clone();
             if dose_plane(&title).is_some_and(|plane| plane < 3) {
@@ -2702,7 +2703,7 @@ impl Plot {
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn adopt_view(&mut self, previous: &Plot) {
         self.chrome = previous.chrome;
-        self.solo = previous.solo;
+        self.solo = previous.solo.filter(|index| *index < self.panels.len());
         if self.panels.len() == previous.panels.len()
             && self.row_splits.len() == previous.row_splits.len()
             && !previous.row_splits.is_empty()
@@ -2768,11 +2769,19 @@ impl Plot {
                 {
                     *was = *at;
                 }
-                if let (Some(at), Some(was)) = (
-                    previous.profile_integral.get(index),
-                    self.profile_integral.get_mut(index),
-                ) {
-                    *was = *at;
+                // profile_integral is only meaningful on a profile panel —
+                // copying it onto any other panel would glue the unit suffix
+                // onto an axis dose_action("integral") can never clear.
+                let same_profile = profile_kind(&previous.panels[index].title).is_some()
+                    && profile_kind(&previous.panels[index].title)
+                        == profile_kind(&self.panels[index].title);
+                if same_profile {
+                    if let (Some(at), Some(was)) = (
+                        previous.profile_integral.get(index),
+                        self.profile_integral.get_mut(index),
+                    ) {
+                        *was = *at;
+                    }
                 }
             }
             if previous.profile_window.len() == self.panels.len()
@@ -4339,6 +4348,7 @@ impl Plot {
             || self.line_token != previous.line_token
             || previous.marks.lines.len() < prefix
         {
+            self.pending_guides.clear();
             return Err("plot lines are not in the previous picture".into());
         }
         let suffix = self
@@ -4371,6 +4381,7 @@ impl Plot {
             self.splice_cached_lines(previous);
             return Ok(());
         }
+        self.pending_guides.clear();
         Err("plot lines are not in the previous picture".into())
     }
 
@@ -9954,9 +9965,10 @@ fn read_buffer(
             }
         }
         match receiver.try_recv() {
-            Ok(result) => {
-                result.map_err(|err| GpuError::Message(err.to_string()))?;
-                break;
+            Ok(Ok(())) => break,
+            Ok(Err(err)) => {
+                readback.unmap();
+                return Err(GpuError::Message(err.to_string()));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(err) => {
@@ -11051,6 +11063,102 @@ mod tests {
             },
         );
         assert_eq!(plot.cameras[layout[0].panel], home);
+    }
+
+    #[test]
+    fn adopt_view_drops_a_solo_past_the_new_panel_count() {
+        let mut two = line_scene();
+        two.panels.push(two.panels[0].clone());
+        let bytes = crate::encode_plot(&two, [0.0; 4], [1.0; 4]).unwrap();
+        let mut previous = Plot::from_payload(&bytes).unwrap();
+        previous.set_solo(Some(1));
+        assert_eq!(previous.solo, Some(1));
+        let one = crate::encode_plot(&line_scene(), [0.0; 4], [1.0; 4]).unwrap();
+        let mut plot = Plot::from_payload(&one).unwrap();
+        plot.adopt_view(&previous);
+        assert_eq!(plot.solo, None);
+        assert!(!plot.layout(400, 300).is_empty());
+    }
+
+    #[test]
+    fn adopt_view_keeps_profile_integral_off_a_non_profile_panel() {
+        // Depth dose and DVH both have no dose plane, so the plane gate
+        // alone treats them as matching — only the profile-kind gate keeps
+        // the integral flag (and its unit suffix) off the DVH.
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[4].y_label = "Gy".into();
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let mut previous = Plot::from_payload(&bytes).unwrap();
+        assert_eq!(previous.panels[4].title, "Depth dose");
+        previous.profile_integral[4] = true;
+
+        let mut other = dose_scene(2, vec![0.0; 8], 1, 0);
+        other.panels[4].title = "DVH".into();
+        other.panels[4].y_label = "Volume (%)".into();
+        let bytes = crate::encode_plot(&other, [0.0; 4], [1.0; 4]).unwrap();
+        let mut next = Plot::from_payload(&bytes).unwrap();
+        next.adopt_view(&previous);
+        assert!(!next.profile_integral[4]);
+        assert_eq!(next.panels[4].y_label, "Volume (%)");
+
+        let mut same =
+            Plot::from_payload(&crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap()).unwrap();
+        same.adopt_view(&previous);
+        assert!(same.profile_integral[4]);
+        assert!(
+            same.panels[4].y_label.ends_with("·mm²"),
+            "{:?}",
+            same.panels[4].y_label
+        );
+    }
+
+    #[test]
+    fn a_failed_adopt_lines_drops_pending_guides() {
+        let Ok(gpu) = crate::native_gpu() else {
+            return;
+        };
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[0].series.push(Series::Polyline {
+            xs: vec![0.0, 1.0],
+            ys: vec![0.0, 1.0],
+            color: [1.0; 4],
+            thickness: 1.0,
+        });
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let mut previous = Plot::from_payload(&bytes).unwrap();
+        let token = previous.line_token.to_string();
+        let again =
+            crate::encode_plot_reusing(&scene, [0.0; 4], [1.0; 4], "final", Some(&token)).unwrap();
+        let mut plot = Plot::from_payload(&again).unwrap();
+        assert!(plot.reuse_lines);
+        assert!(!plot.pending_guides.is_empty());
+        plot.line_token = 0;
+        assert!(plot
+            .adopt_lines(&mut previous, &gpu.device, &gpu.queue)
+            .is_err());
+        assert!(plot.pending_guides.is_empty());
+    }
+
+    #[test]
+    fn attach_parts_replaces_pending_guides_instead_of_accumulating() {
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[0].series.push(Series::Polyline {
+            xs: vec![0.0, 1.0],
+            ys: vec![0.0, 1.0],
+            color: [1.0; 4],
+            thickness: 1.0,
+        });
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let token = Plot::from_payload(&bytes).unwrap().line_token.to_string();
+        let again =
+            crate::encode_plot_reusing(&scene, [0.0; 4], [1.0; 4], "final", Some(&token)).unwrap();
+        let mut plot = Plot::from_payload(&again).unwrap();
+        let count = plot.pending_guides.len();
+        assert!(count > 0);
+        plot.pending_guides.push((0, 0, 0));
+        let parts = dose_parts(scene.volume.clone(), None).unwrap();
+        plot.attach_parts(parts);
+        assert_eq!(plot.pending_guides.len(), count);
     }
 
     #[test]
