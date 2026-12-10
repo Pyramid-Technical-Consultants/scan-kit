@@ -306,9 +306,20 @@ export function useScrub(
     shown: controlValue != null,
     update,
     togglePlay: () => {
-      if (scrubRef.current.on) {
-        setPlaying((on) => !on);
+      if (!scrubRef.current.on) {
+        return;
       }
+      // Paused at the tail: restart from zero instead of resuming into the
+      // end wall. update() would clear playing, so commit the rewind directly.
+      if (!playing && scrubRef.current.end > 0 && scrubRef.current.at >= scrubRef.current.end) {
+        const next = { ...scrubRef.current, at: 0 };
+        scrubRef.current = next;
+        onMoveRef.current(next);
+        setPlay(next);
+        setPlaying(true);
+        return;
+      }
+      setPlaying((on) => !on);
     },
   };
 }

@@ -314,6 +314,7 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
         pan: () => {
           record.cursor = [3, 4, 5];
         },
+        end_drag: () => undefined,
         reset: () => undefined,
         follow: (...args: unknown[]) => {
           if (plotTrap.follow) {
@@ -2474,5 +2475,126 @@ it("follows a playhead the backend reports as already on", async () => {
     if (original != null) {
       invokeMock.mockImplementation(original);
     }
+  }
+});
+
+it("keeps a cleared goals text empty instead of snapping the default back", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command !== "scan_kit_poll") {
+      throw new Error(command);
+    }
+    const header = {
+      title: "Patient QA",
+      controls: [
+        {
+          id: "goals",
+          label: "Goals",
+          group: "Plan",
+          kind: "text",
+          options: [],
+          value: "3% / 2 mm",
+        },
+      ],
+      table: null,
+      samples: [],
+      panels: [{}],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(header));
+    const bytes = new Uint8Array(4 + json.length);
+    new DataView(bytes.buffer).setUint32(0, json.length, true);
+    bytes.set(json, 4);
+    return pollFrame(bytes);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="patient"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    const area = host.querySelector("textarea") as HTMLTextAreaElement | null;
+    expect(area).not.toBeNull();
+    expect(area?.value).toBe("3% / 2 mm");
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(area, "");
+      area?.dispatchEvent(new Event("input", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    // An empty string is a deliberate clear — falling back to control.value
+    // here snaps the default back on the same keystroke.
+    expect((host.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe("");
+    const starts = invokeMock.mock.calls.filter(([command]) => command === "scan_kit_start");
+    const last = starts[starts.length - 1]?.[1] as { options?: { goals?: string } } | undefined;
+    expect(last?.options?.goals).toBe("");
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+it("restarts playback from the start when play is pressed at the end", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(() => {
+    root = createRoot(host);
+    root.render(
+      <AnalysisView
+        viewId="bins"
+        folder="C:/data"
+        sessions={[{ id: "a", note: "" }]}
+        onBack={() => undefined}
+        onOpenView={() => undefined}
+      />,
+    );
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(200);
+  });
+  const bar = host.querySelector("[data-slot='scrub-bar']");
+  await act(async () => {
+    bar?.querySelector("[data-slot='checkbox']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => {
+    bar?.querySelector("[aria-label='Skip to end']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  const play = () => bar?.querySelector("[aria-label='Play'], [aria-label='Pause']");
+  expect(play()?.getAttribute("aria-label")).toBe("Play");
+  const thumb = () => bar?.querySelector("input[type='range']") as HTMLInputElement | null;
+  expect(Number(thumb()?.value)).toBeCloseTo(12.5);
+  const realFrame = window.requestAnimationFrame;
+  window.requestAnimationFrame = () => 0;
+  try {
+    await act(async () => {
+      play()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    // Playing at the end wall rewinds to zero instead of sitting paused at end.
+    expect(play()?.getAttribute("aria-label")).toBe("Pause");
+    expect(Number(thumb()?.value)).toBe(0);
+    await act(async () => {
+      bar?.querySelector("[aria-label='Pause']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  } finally {
+    window.requestAnimationFrame = realFrame;
   }
 });

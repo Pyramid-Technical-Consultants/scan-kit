@@ -320,3 +320,102 @@ it("drops the undo entry of a trashed session", async () => {
     }
   }
 });
+
+// Note undo rewrites session files — it must be gated to the Sessions
+// catalog of Data Analysis, or Ctrl+Z on another tab silently writes
+// off-screen.
+it("does not undo a note edit from the Exams tab", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  const libraryRow = {
+    session_id: "s1",
+    folder_id: "f1",
+    library: "C:/data",
+    storage_path: "C:/data/s1",
+    selected: false,
+    note: "",
+    date: "date",
+    date_iso: "2020-01-02",
+    mu: "1",
+    mu_value: 1,
+    extent: "2",
+    extent_value: 2,
+    layers: "3",
+    layers_value: 3,
+    time: "4",
+    time_value: 4,
+    room: "5",
+    room_value: 5,
+    config: "cfg",
+  };
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_data_dirs") {
+      return ["C:/data"];
+    }
+    if (command === "scan_kit_read_catalog") {
+      return { locations: ["C:/data"], rows: [libraryRow], exams: [], selected: [] };
+    }
+    if (command === "scan_kit_last_main_tab") {
+      return null;
+    }
+    if (command === "scan_kit_window_geometry") {
+      return { width: 1200, height: 800, x: 80, y: 80 };
+    }
+    if (command === "scan_kit_about") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      throw new Error("no indexing in this test");
+    }
+    if (command === "scan_kit_set_note") {
+      return null;
+    }
+    return null;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 600,
+        width: 800, height: 600,
+        toJSON() { return {}; },
+      }) as DOMRect,
+  );
+  try {
+    root = createRoot(host);
+    const shell = root;
+    await act(async () => {
+      shell.render(<App />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(gridHooks.editor).not.toBeNull();
+    await act(async () => {
+      gridHooks.editor?.onCellActivated([9, 0]);
+      gridHooks.editor?.onCellEdited([9, 0], { kind: "text", data: "hello" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const writes = () => invokeMock.mock.calls.filter(([command]) => command === "scan_kit_set_note");
+    expect(writes()).toHaveLength(1);
+    const exams = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Exams");
+    await act(async () => {
+      exams?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(host.textContent).toContain("No DICOM exams in the saved locations.");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "y", ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(writes()).toHaveLength(1);
+  } finally {
+    rectSpy.mockRestore();
+    gridHooks.editor = null;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});

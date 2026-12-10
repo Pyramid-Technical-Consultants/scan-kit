@@ -107,7 +107,9 @@ function resolveOptions(
       continue;
     }
     if (control.kind === "text") {
-      resolved[control.id] = stored != null && stored.trim().length > 0 ? stored : control.value;
+      // An empty string is a deliberate clear, not a missing value — falling
+      // back to control.value here snaps the default back mid-keystroke.
+      resolved[control.id] = stored != null ? stored : control.value;
       continue;
     }
     const match =
@@ -1284,6 +1286,7 @@ export function AnalysisView({
     const onUp = (event: PointerEvent) => {
       if (event.pointerId === dragId) {
         dragId = null;
+        guardInput((plot) => plot.end_drag());
       }
     };
     const onMove = (event: PointerEvent) => {

@@ -849,18 +849,27 @@ export default function App() {
         event.preventDefault();
         return;
       }
+      // Note undo/redo rewrites session files — only the Sessions table
+      // shows what it does, so off-screen chords must be inert.
+      const notesShown = tab === "Data Analysis" && catalog === "Sessions" && analysis == null;
       if (key === "z" && event.shiftKey) {
-        redoNote();
+        if (notesShown) {
+          redoNote();
+        }
         event.preventDefault();
         return;
       }
       if (key === "y") {
-        redoNote();
+        if (notesShown) {
+          redoNote();
+        }
         event.preventDefault();
         return;
       }
       if (key === "z") {
-        undoNote();
+        if (notesShown) {
+          undoNote();
+        }
         event.preventDefault();
       }
     };

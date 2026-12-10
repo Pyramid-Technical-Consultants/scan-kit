@@ -103,3 +103,43 @@ it("steps from the keyboard", () => {
   expect(moves).toEqual([16, -16]);
   expect(handle?.getAttribute("aria-orientation")).toBe("horizontal");
 });
+
+it("Escape during a drag ends it and never reaches bubble-phase window listeners", () => {
+  const moves: number[] = [];
+  const host = document.createElement("div");
+  document.body.append(host);
+  act(() => {
+    root = createRoot(host);
+    root.render(
+      <Splitter
+        orientation="vertical"
+        label="Resize column"
+        now={50}
+        min={18}
+        onStart={() => undefined}
+        onMove={(delta) => {
+          moves.push(delta);
+        }}
+      />,
+    );
+  });
+  const handle = host.querySelector("[role='separator']");
+  if (handle == null) {
+    throw new Error("missing splitter");
+  }
+  handle.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 10, pointerId: 1, button: 0, isPrimary: true }));
+  handle.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 26, pointerId: 1 }));
+  expect(moves).toEqual([16]);
+  // App.tsx listens for Escape on window in the bubble phase to close the
+  // window — the drag's capture listener must swallow it first.
+  let heard = 0;
+  const bubbleListener = () => {
+    heard += 1;
+  };
+  window.addEventListener("keydown", bubbleListener);
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  window.removeEventListener("keydown", bubbleListener);
+  expect(heard).toBe(0);
+  handle.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 40, pointerId: 1 }));
+  expect(moves).toEqual([16]);
+});

@@ -131,3 +131,43 @@ it("ignores a scan that resolves after the subnet changed", async () => {
   });
   expect(host.textContent).not.toContain("10.0.0.7");
 });
+
+it("disables the scan panel controls while the picker is disabled", async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({
+    devices: [{ host: "192.168.100.10", version: "3.2.1" }],
+  });
+  const onChange = vi.fn();
+  const onConnect = vi.fn();
+  const host = document.createElement("div");
+  document.body.append(host);
+  act(() => {
+    root = createRoot(host);
+    root.render(
+      <DevicePicker value="192.168.100.184" onChange={onChange} onConnect={onConnect} />,
+    );
+  });
+  await act(async () => {
+    host.querySelector("button[aria-expanded]")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await act(async () => {
+    button(host, "Scan")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await Promise.resolve();
+  });
+  const hit = button(host, /192\.168\.100\.10/);
+  expect(hit).toBeTruthy();
+  act(() => {
+    root?.render(
+      <DevicePicker value="192.168.100.184" onChange={onChange} onConnect={onConnect} disabled />,
+    );
+  });
+  const subnet = [...host.querySelectorAll("input")].find((el) => el.value === "192.168.100.0/24");
+  expect(subnet?.disabled).toBe(true);
+  const scan = button(host, "Scan");
+  expect(scan?.disabled).toBe(true);
+  const pick = button(host, /192\.168\.100\.10/);
+  expect(pick?.disabled).toBe(true);
+  await act(async () => {
+    pick?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  expect(onChange).not.toHaveBeenCalled();
+});
