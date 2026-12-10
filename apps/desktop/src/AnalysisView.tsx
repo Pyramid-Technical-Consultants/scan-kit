@@ -417,26 +417,8 @@ export function AnalysisView({
   const wasOn = useRef(false);
   const playhead = useRef<Scrub>({ on: false, at: 0, end: 0, speed: 1, window: "second", layers: [] });
   const slideRef = useRef<(scrub: Scrub, force: boolean) => void>(() => undefined);
-  const playback = useScrub(
-    scrubControl?.value,
-    settled,
-    (text) => {
-      if (optionsRef.current.scrub === text) {
-        // Same text means no task runs to bump settled — release
-        // useScrub's pending here or every later commit is dropped. The
-        // check lives outside the updater so a re-run cannot double-bump.
-        setSettled((count) => count + 1);
-        return;
-      }
-      setOptions((current) => ({ ...current, scrub: text }));
-    },
-    viewId === "timeline" || viewId === "distribution",
-    (next) => {
-      playhead.current = next;
-      slideRef.current(next, true);
-    },
-    (viewId === "timeline" && playheadReplay(options)) || viewId === "distribution",
-  );
+  const controls = meta?.controls ?? [];
+  const resolved = resolveOptions(controls, options);
   const [plotError, setPlotError] = useState<string | null>(null);
   const [quiet, setQuiet] = useState<string | null>(null);
   const [studyPath, setStudyPath] = useState<string | null>(null);
@@ -696,7 +678,12 @@ export function AnalysisView({
       }
       if (!scrub.on) {
         if (wasOn.current) {
-          plot.follow(false, 0, 0, true);
+          try {
+            plot.follow(false, 0, 0, true);
+          } catch (reason) {
+            handleDoseError(plot, reason);
+            return;
+          }
           requestDraw();
         }
         wasOn.current = false;
@@ -704,10 +691,36 @@ export function AnalysisView({
       }
       wasOn.current = true;
       const lo = scrub.window === "before" ? 0 : Math.max(0, scrub.at - 1);
-      plot.follow(true, lo, scrub.at, force);
+      try {
+        plot.follow(true, lo, scrub.at, force);
+      } catch (reason) {
+        handleDoseError(plot, reason);
+        return;
+      }
       requestDraw();
     };
   }, [viewId]);
+
+  const playback = useScrub(
+    scrubControl?.value,
+    settled,
+    (text) => {
+      if (optionsRef.current.scrub === text) {
+        // Same text means no task runs to bump settled — release
+        // useScrub's pending here or every later commit is dropped. The
+        // check lives outside the updater so a re-run cannot double-bump.
+        setSettled((count) => count + 1);
+        return;
+      }
+      setOptions((current) => ({ ...current, scrub: text }));
+    },
+    viewId === "timeline" || viewId === "distribution",
+    (next) => {
+      playhead.current = next;
+      slideRef.current(next, true);
+    },
+    (viewId === "timeline" && playheadReplay(resolved)) || viewId === "distribution",
+  );
 
   const loadPlot = (plot: Plotter, index: number | null): { painted: string; stop: boolean } => {
     const bytes = payload.current ?? picture.current;
@@ -1332,8 +1345,6 @@ export function AnalysisView({
     // (and resets the local drag flag) mid-gesture on every poll flip.
   }, [viewId]);
 
-  const controls = meta?.controls ?? [];
-  const resolved = resolveOptions(controls, options);
   const dosePaint = viewId === "volumetric" ? paintSpec(resolved, options) : "";
   useEffect(() => {
     paintRef.current = dosePaint;
@@ -1353,7 +1364,13 @@ export function AnalysisView({
     }
     let raw = "";
     for (const plot of plots) {
-      const next = paintPlot(plot, dosePaint);
+      let next = "";
+      try {
+        next = paintPlot(plot, dosePaint);
+      } catch (reason) {
+        handleDoseError(plot, reason);
+        continue;
+      }
       if (next.length > 0) {
         raw = next;
       }
@@ -1418,10 +1435,19 @@ export function AnalysisView({
     const panel = id === "plot0" ? 4 : id === "plot1" ? 5 : -1;
     if (panel >= 0 && localLinePlot(value)) {
       const plot = viewId === "volumetric" ? dosePlots.current[panel] : plotter.current;
-      const swapped = plot?.set_line(panel, value) ?? false;
-      if (swapped) {
-        plot?.render();
-      } else {
+      let swapped = false;
+      try {
+        swapped = plot?.set_line(panel, value) ?? false;
+        if (swapped) {
+          plot?.render();
+        }
+      } catch (reason) {
+        if (plot != null) {
+          handleDoseError(plot, reason);
+        }
+        return;
+      }
+      if (!swapped) {
         setPlotHost((epoch) => epoch + 1);
       }
     } else if (panel >= 0) {
