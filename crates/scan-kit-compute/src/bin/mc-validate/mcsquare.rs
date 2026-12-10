@@ -456,23 +456,37 @@ pub fn run_mcsquare(
     }
     // The beam must land where the plan puts it; each spot deposits roughly
     // protons x energy.
+    check_centroid(&case.name, &vol, depth, lat, &case.spots)?;
+    Ok(vol)
+}
+
+fn check_centroid(
+    name: &str,
+    vol: &[f32],
+    depth: usize,
+    lat: usize,
+    spots: &[[f64; 4]],
+) -> Result<(), String> {
     let mut wx = 0.0;
     let mut wy = 0.0;
     let mut wsum = 0.0;
-    for &[x, y, e, w] in &case.spots {
+    for &[x, y, e, w] in spots {
         wx += x * w * e;
         wy += y * w * e;
         wsum += w * e;
     }
     let expect = [wx / wsum, wy / wsum];
-    let got = centroid_mm(&vol, depth, lat, lat);
-    if (got[0] - expect[0]).abs() > 1.0 || (got[1] - expect[1]).abs() > 1.0 {
+    let got = centroid_mm(vol, depth, lat, lat);
+    if !got.iter().all(|v| v.is_finite())
+        || !expect.iter().all(|v| v.is_finite())
+        || (got[0] - expect[0]).abs() > 1.0
+        || (got[1] - expect[1]).abs() > 1.0
+    {
         return Err(format!(
-            "{}: MCsquare beam centroid {got:?} mm, expected {expect:?}",
-            case.name
+            "{name}: MCsquare beam centroid {got:?} mm, expected {expect:?}"
         ));
     }
-    Ok(vol)
+    Ok(())
 }
 
 /// Crop `vol` (z, y, x) to the box holding dose >= `frac` of max, plus `margin`.
@@ -562,4 +576,42 @@ pub fn write_mhd(
     )
     .map_err(|err| err.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_centroid;
+
+    fn centered_volume() -> Vec<f32> {
+        // 1 x 4 x 4 with symmetric pairs about the x/y center -> centroid 0,0.
+        let mut vol = vec![0.0f32; 16];
+        for y in [1usize, 2] {
+            for x in [1usize, 2] {
+                vol[y * 4 + x] = 1.0;
+            }
+        }
+        vol
+    }
+
+    #[test]
+    fn a_centered_volume_matches_a_centered_spot() {
+        let spots = [[0.0, 0.0, 100.0, 1.0]];
+        check_centroid("case", &centered_volume(), 1, 4, &spots).unwrap();
+    }
+
+    #[test]
+    fn an_empty_volume_centroid_is_an_error_not_a_far_miss() {
+        // total dose zero -> x/0 NaN — reporting it as a 0 mm centroid would
+        // silently pass a beam that deposited nothing.
+        let spots = [[0.0, 0.0, 100.0, 1.0]];
+        let err = check_centroid("case", &[0.0f32; 16], 1, 4, &spots).unwrap_err();
+        assert!(err.contains("centroid"), "{err}");
+    }
+
+    #[test]
+    fn zero_weight_spots_make_the_expectation_nan() {
+        let spots = [[0.0, 0.0, 100.0, 0.0]];
+        let err = check_centroid("case", &centered_volume(), 1, 4, &spots).unwrap_err();
+        assert!(err.contains("centroid"), "{err}");
+    }
 }

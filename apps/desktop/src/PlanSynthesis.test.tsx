@@ -168,3 +168,85 @@ it("generates a plan from the catalog", async () => {
   expect(document.querySelector("[aria-label='Resize plan preview']")).toBeTruthy();
   expect(document.querySelector("canvas")).toBeTruthy();
 });
+
+it("does not stack a param browse dialog on an open save dialog", async () => {
+  const dialog = await import("@tauri-apps/plugin-dialog");
+  const openMock = vi.mocked(dialog.open);
+  const saveMock = vi.mocked(dialog.save);
+  openMock.mockReset();
+  saveMock.mockReset();
+  // A file-input template: the param Browse button must stay inert while
+  // the save dialog is open.
+  const original = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_plan_catalog") {
+      return {
+        save_dir: null,
+        templates: [
+          {
+            id: "dicom_rt_plan",
+            name: "DICOM RT Plan",
+            description: "Import spots from an RT ion plan.",
+            params: [
+              {
+                key: "dicom_path",
+                label: "RT Ion Plan",
+                kind: "file_path",
+                field_set: "source",
+                default: "",
+              },
+            ],
+          },
+        ],
+      };
+    }
+    return await original?.(command, args);
+  });
+  let release: (() => void) | null = null;
+  saveMock.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve(null);
+      }),
+  );
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(<PlanSynthesis />);
+    });
+    const generate = [...document.body.querySelectorAll("button")].find((item) =>
+      item.textContent?.includes("Generate"),
+    );
+    await act(async () => {
+      generate?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("2 spots");
+
+    const browse = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Browse");
+    expect(browse).toBeTruthy();
+    const saveCsv = [...document.body.querySelectorAll("button")].find((item) =>
+      item.textContent?.includes("Save CSV"),
+    );
+    await act(async () => {
+      saveCsv?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect((browse as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      browse?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(openMock).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => {
+      release?.();
+    });
+    saveMock.mockReset();
+    openMock.mockReset();
+    if (original != null) {
+      vi.mocked(invoke).mockImplementation(original);
+    }
+  }
+});

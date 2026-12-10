@@ -369,7 +369,7 @@ export function PlanSynthesis() {
 
   async function browse(param: Param) {
     // Same frame double-click would stack two dialogs; last-resolved wins.
-    if (browseRef.current) {
+    if (browseRef.current || busyRef.current) {
       return;
     }
     browseRef.current = true;
@@ -396,7 +396,7 @@ export function PlanSynthesis() {
   const browseRef = useRef(false);
 
   async function savePlan() {
-    if (busyRef.current || plan == null || template == null) {
+    if (busyRef.current || browseRef.current || plan == null || template == null) {
       return;
     }
     busyRef.current = true;
@@ -523,6 +523,7 @@ export function PlanSynthesis() {
                           key={param.key}
                           param={param}
                           values={values}
+                          disabled={busy}
                           onChange={setValue}
                           onBrowse={() => void browse(param)}
                         />
@@ -744,11 +745,13 @@ function NumberRow({
 function ParamControl({
   param,
   values,
+  disabled,
   onChange,
   onBrowse,
 }: {
   param: Param;
   values: Record<string, unknown>;
+  disabled?: boolean;
   onChange: (key: string, value: unknown) => void;
   onBrowse: () => void;
 }) {
@@ -832,7 +835,7 @@ function ParamControl({
     );
   }
   if (param.kind === "file_path") {
-    return <FileField param={param} value={String(values[param.key] ?? "")} onBrowse={onBrowse} />;
+    return <FileField param={param} value={String(values[param.key] ?? "")} disabled={disabled} onBrowse={onBrowse} />;
   }
   if (param.kind === "button_group" || param.kind === "choice") {
     return (
@@ -851,7 +854,7 @@ function ParamControl({
   return null;
 }
 
-function FileField({ param, value, onBrowse }: { param: Param; value: string; onBrowse: () => void }) {
+function FileField({ param, value, disabled, onBrowse }: { param: Param; value: string; disabled?: boolean; onBrowse: () => void }) {
   const id = `plan-${param.key}`;
   const dir = parentDir(value);
   return (
@@ -866,7 +869,7 @@ function FileField({ param, value, onBrowse }: { param: Param; value: string; on
           placeholder="No file selected"
         />
         <InputGroupAddon align="inline-end">
-          <InputGroupButton onClick={onBrowse}>
+          <InputGroupButton disabled={disabled} onClick={onBrowse}>
             <FolderOpen />
             Browse
           </InputGroupButton>

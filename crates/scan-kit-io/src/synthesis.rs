@@ -198,7 +198,7 @@ pub fn plan_preview_scene(csv_text: &str) -> Result<PlotScene, String> {
     read_plan_rows(csv_text, |index, x, y, energy, charge| {
         if kept < sample_rows && index == kept * rows / sample_rows {
             kept += 1;
-            if x.is_finite() && y.is_finite() {
+            if x.is_finite() && y.is_finite() && (!multiple || energy.is_finite()) {
                 xs.push(x);
                 ys.push(y);
                 if multiple {
@@ -579,6 +579,33 @@ mod tests {
         assert_eq!(bars.len(), 2);
         assert!((bars[0] - 0.3).abs() < 1e-5, "{bars:?}");
         assert!((bars[1] - 0.4).abs() < 1e-5, "{bars:?}");
+    }
+
+    #[test]
+    fn a_blank_energy_row_never_reaches_the_depth_axis() {
+        // The energies map skips non-finite rows, so with 70 and 150 present
+        // the cloud is multi-energy — a blank row must not push NaN into zs
+        // or misalign the point columns.
+        let csv = "#NO,ENERGY(MeV),CURRENT(A),BEAM_SIZE(mm),X_POSITION(mm),Y_POSITION(mm),CHARGE_REQ(MU),VELOCITY(mm/s)
+1,70,1e-9,3.61,0,0,0.1,10
+2,,1e-9,3.61,1,1,0.2,10
+3,150,1e-9,3.61,2,2,0.4,10
+";
+        let scene = plan_preview_scene(csv).unwrap();
+        let cloud = &scene.panels[0];
+        assert!(cloud.orbit);
+        let points = cloud
+            .series
+            .iter()
+            .find_map(|series| match series {
+                Series::Points { xs, ys, zs, .. } => Some((xs, ys, zs)),
+                _ => None,
+            })
+            .expect("scatter points");
+        assert_eq!(points.0.len(), 2, "{:?}", points);
+        assert_eq!(points.1.len(), 2);
+        assert_eq!(points.2.len(), 2);
+        assert!(points.2.iter().all(|z| z.is_finite()), "{:?}", points.2);
     }
 
     #[test]
