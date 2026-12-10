@@ -744,9 +744,18 @@ fn column_scene(
         } else {
             crate::tables::Grain::Spot
         };
-        tables = crate::tables::map_sessions(session_ids, |session| {
+        // The z grain differs from the x/y grain, so it reads its own table —
+        // merge the depth column instead of discarding x and y with it.
+        let extras = crate::tables::map_sessions(session_ids, |session| {
             crate::tables::session_columns(root, session, kind, &[key])
         });
+        for (table, extra) in tables.iter_mut().zip(extras) {
+            for (name, values) in extra.iter() {
+                std::sync::Arc::make_mut(table)
+                    .entry(name.clone())
+                    .or_insert_with(|| values.clone());
+            }
+        }
     }
     // When a session's spot or timeslice table has no joined plan coordinates
     // (missing or all-sentinel spot_data, missing layer/spot join keys, or a
@@ -1258,6 +1267,93 @@ fn spot_coverage_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_timeslice_session(root: &std::path::Path) {
+        let session = root.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req,position_x,position_y
+70,1,0,0
+90,2,5,1
+110,3,10,2
+",
+        )
+        .unwrap();
+        let mut timeslice = String::from(
+            "r_ic1_current_dose,rci_in_trigger,ic1_peak_amplitude_x,ic1_peak_amplitude_y,ic2_peak_amplitude_x,ic2_peak_amplitude_y,position_error_x,field_x,field_y,c_x,r_xV
+",
+        );
+        for i in 0..32 {
+            let on = if (8..24).contains(&i) { 1 } else { 0 };
+            let current = if on == 1 { 2.0 } else { 0.0 };
+            let cmd = i as f32 * 0.1;
+            timeslice.push_str(&format!(
+                "{current},{on},{current},{current},1,1,{err},0.{i},0.2,{cmd},{read}
+",
+                err = (i as f32) * 0.01,
+                read = cmd + 0.05
+            ));
+        }
+        std::fs::write(
+            session.join("000_timeslice_data_device_units.csv"),
+            timeslice,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_z_column_merges_into_the_xy_table_instead_of_replacing_it() {
+        // A cold column_store is the hazard: the z grain reads its own
+        // table, and overwriting the x/y table with it leaves nothing to
+        // scatter.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-zmerge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        write_timeslice_session(&root);
+        let scene = crate::analysis::analysis_scene(
+            "distribution",
+            &root,
+            &["s".into()],
+            &serde_json::json!({"source": "Timeslice", "xy": "Probe (G)", "z": "Time (s)"}),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !scene
+                .panels
+                .iter()
+                .any(|panel| panel.title == "No columns selected"),
+            "z must not discard the x/y columns"
+        );
+        let cloud = scene.panels.iter().find(|panel| panel.orbit);
+        let cloud = cloud.expect("a z pick orbits the scatter");
+        let points = cloud
+            .series
+            .iter()
+            .find_map(|series| match series {
+                scan_kit_core::Series::Points { xs, ys, zs, .. } => Some((xs, ys, zs)),
+                _ => None,
+            })
+            .expect("3D scatter points");
+        assert!(!points.0.is_empty());
+        assert_eq!(points.0.len(), points.2.len());
+        assert!(
+            points.0.iter().all(|v| v.is_finite())
+                && points.1.iter().all(|v| v.is_finite())
+                && points.2.iter().any(|v| v.is_finite()),
+            "finite x/y/z triples: {:?} {:?} {:?}",
+            points.0,
+            points.1,
+            points.2
+        );
+    }
 
     #[test]
     fn extreme_finite_columns_produce_finite_limits() {

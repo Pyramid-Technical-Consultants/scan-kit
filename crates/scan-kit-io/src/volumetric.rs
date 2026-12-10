@@ -172,6 +172,9 @@ pub fn volumetric(
     } else {
         quantity
     };
+    // The control echoes what the transport actually scored — under MC that
+    // is always dose, and gap stays relevant because it scales protons.
+    let quantity_id = if model == "mc" { "dose" } else { quantity_id };
     let histories = pick(options, "histories", "10000000", HISTORIES)
         .parse::<u32>()
         .unwrap_or(10_000_000);
@@ -907,7 +910,7 @@ pub fn volumetric(
             "{} × {} × {}",
             volume_mark.shape[0], volume_mark.shape[1], volume_mark.shape[2]
         );
-        if model == "mc" {
+        if model == "mc" && mc_note.is_some() {
             grid.push_str(" · MC");
         }
         controls.push(crate::workspace::readout(
@@ -2352,6 +2355,64 @@ mod tests {
             depth.y_label.contains("analytic fallback"),
             "partial MC must not claim a clean run: {}",
             depth.y_label
+        );
+    }
+
+    #[test]
+    fn mc_echoes_the_dose_quantity_and_honest_grid_readout() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-mc-quantity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req,position_x,position_y
+180,0.05,0,0
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose
+0.05
+",
+        )
+        .unwrap();
+        let scene = super::volumetric(
+            &root,
+            &["sess".into()],
+            &serde_json::json!({ "model": "mc", "quantity": "mu" }),
+            // Every transport fails — the run falls back to analytic, so the
+            // grid readout must not claim MC.
+            Some(&|_job: &scan_kit_core::McJob| Err("no gpu".to_owned())),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let quantity = scene
+            .controls
+            .iter()
+            .find(|control| control.id == "quantity")
+            .expect("quantity control");
+        assert_eq!(quantity.value, "Dose", "MC scores physical dose");
+        assert!(
+            scene.controls.iter().any(|control| control.id == "gap"),
+            "gap still scales protons under MC"
+        );
+        let grid = scene
+            .controls
+            .iter()
+            .find(|control| control.id == "grid")
+            .expect("grid readout");
+        assert!(
+            !grid.value.contains("· MC"),
+            "an analytic fallback must not claim MC: {}",
+            grid.value
         );
     }
 

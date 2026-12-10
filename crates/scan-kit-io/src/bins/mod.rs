@@ -1055,7 +1055,7 @@ pub(crate) fn bins(root: &Path, session_ids: &[String], options: &Value) -> Plot
             let mut controls = controls(
                 source_controls,
                 group.id,
-                x_id,
+                &prepared.x_column,
                 glyph,
                 &segments,
                 trend,
@@ -1411,6 +1411,8 @@ fn controls(
     controls.retain(|item| match item.id.as_str() {
         "cutoff" => glyph == "contour",
         "interlock" => interlock_ok(metric, x, glyph),
+        // Scatter and contour skip assign_x, so the bin count does nothing.
+        "bins" => !matches!(glyph, "scatter" | "contour"),
         _ => true,
     });
     controls
@@ -2443,6 +2445,90 @@ mod tests {
                 .value,
             "Timeslice"
         );
+    }
+
+    #[test]
+    fn scatter_and_contour_glyphs_hide_the_dead_bins_control() {
+        let root = std::env::temp_dir().join(format!("scan-kit-bins-glyph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("a");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req
+70,1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose_spot
+1
+",
+        )
+        .unwrap();
+        let ids = ["a".to_string()];
+        for glyph in ["Scatter", "Contour"] {
+            let scene = bins(
+                &root,
+                &ids,
+                &serde_json::json!({"metric": "Dose Error (%)", "glyph": glyph}),
+            );
+            assert!(
+                scene.controls.iter().all(|control| control.id != "bins"),
+                "{glyph} skips assign_x — the bin count is dead weight"
+            );
+        }
+        let scene = bins(
+            &root,
+            &ids,
+            &serde_json::json!({"metric": "Dose Error (%)"}),
+        );
+        assert!(scene.controls.iter().any(|control| control.id == "bins"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interlock_follows_the_fallback_x_column() {
+        // charge_req is missing here, so target_mu never materializes and x
+        // falls back to energy — the interlock guides belong to Target MU.
+        let root = std::env::temp_dir().join(format!("scan-kit-bins-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("a");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy
+70
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "ic1_total_dose_spot
+1
+",
+        )
+        .unwrap();
+        let ids = ["a".to_string()];
+        let scene = bins(
+            &root,
+            &ids,
+            &serde_json::json!({"metric": "Dose Error (%)", "x": "Target MU"}),
+        );
+        assert!(
+            scene
+                .controls
+                .iter()
+                .all(|control| control.id != "interlock"),
+            "target_mu fell back to energy — interlock must hide: {:?}",
+            scene
+                .controls
+                .iter()
+                .map(|control| control.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
