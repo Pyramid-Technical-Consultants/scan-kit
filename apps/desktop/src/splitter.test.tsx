@@ -172,8 +172,12 @@ it("clamps a widened side pane when the container shrinks", async () => {
     const aside = () => host.querySelector("aside");
     // Widen the pane past what a 520px container could hold.
     const handle = host.querySelector("[role='separator']");
-    handle?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 800, pointerId: 1, button: 0, isPrimary: true }));
-    handle?.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 500, pointerId: 1 }));
+    act(() => {
+      handle?.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, clientX: 800, pointerId: 1, button: 0, isPrimary: true }),
+      );
+      handle?.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 500, pointerId: 1 }));
+    });
     expect(Number.parseInt(aside()?.style.width ?? "0", 10)).toBeGreaterThan(280);
     // The window narrows to 520px — the pane must clamp to 520 - 240 = 280.
     width = 520;

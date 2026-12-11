@@ -785,19 +785,11 @@ fn column_scene(
         let mut clouds = Vec::new();
         let mut windowed = Vec::new();
         for (index, table) in tables.iter().enumerate() {
-            let (xs, ys, zs, times) = if name == "Plan" {
-                if let Some((px, py)) = map_plans.get(index).and_then(Option::as_ref) {
-                    (px.clone(), py.clone(), Vec::new(), Vec::new())
-                } else if let Some(full) = stripped.as_deref() {
-                    let timed = kept_pairs(table, x_key, y_key, z_key, full, true);
-                    if timed.3.is_empty() {
-                        kept_pairs(table, x_key, y_key, z_key, segments, false)
-                    } else {
-                        timed
-                    }
-                } else {
-                    kept_pairs(table, x_key, y_key, z_key, segments, false)
-                }
+            let (xs, ys, zs, times) = if let Some((px, py)) = (name == "Plan")
+                .then(|| map_plans.get(index).and_then(Option::as_ref))
+                .flatten()
+            {
+                (px.clone(), py.clone(), Vec::new(), Vec::new())
             } else if let Some(full) = stripped.as_deref() {
                 let timed = kept_pairs(table, x_key, y_key, z_key, full, true);
                 if timed.3.is_empty() {
@@ -1404,19 +1396,25 @@ mod tests {
             },
         ];
         let (panels, ..) = column_scene(
-            &root, &ids, "position", "spot", &segments, "scatter", "turbo", 5.0, true, true, false,
+            &root, &ids, "position", "spot", &segments, "scatter", "turbo", 5.0, true, true, true,
             32, false, true, None, "Off",
         );
         let _ = std::fs::remove_dir_all(&root);
-        let points = panels
-            .iter()
-            .flat_map(|panel| &panel.series)
-            .filter_map(|series| match series {
-                scan_kit_core::Series::Points { xs, .. } => Some(xs.len()),
-                _ => None,
-            })
-            .sum::<usize>();
-        assert!(points > 0, "the beam-on rows must still draw: {panels:?}");
+        for wanted in ["Plan", "IC1", "IC2"] {
+            let points = panels
+                .iter()
+                .filter(|panel| panel.x_label.starts_with(wanted))
+                .flat_map(|panel| &panel.series)
+                .filter_map(|series| match series {
+                    scan_kit_core::Series::Points { xs, .. } => Some(xs.len()),
+                    _ => None,
+                })
+                .sum::<usize>();
+            assert!(
+                points > 0,
+                "{wanted} beam-on rows must still draw: {panels:?}"
+            );
+        }
     }
 
     #[test]
