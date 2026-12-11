@@ -151,6 +151,20 @@ impl ScanKit {
         false
     }
 
+    /// Nested JSON-in-JSON args (options.scanners, options.bdls) run to
+    /// tens of KB at most — 1 MiB is orders past any real call and bounds
+    /// the re-parse CPU one arg can burn before the dispatch semaphore.
+    const REPARSE_CAP: usize = 1 << 20;
+
+    /// A string too big to re-parse still gets a cheap marker scan: `//`
+    /// covers every `scheme://` and forward-slash UNC, and the backslash
+    /// pairs cover escaped `\\host` UNC, `\\?\`/`\\.\` device paths, and
+    /// mixed separators. Over-gating a huge blob that merely mentions a
+    /// path is the safe direction — it only asks for --allow-effects.
+    fn remote_markers(spec: &str) -> bool {
+        spec.contains("//") || spec.contains("\\\\") || spec.contains("\\/") || spec.contains("/\\")
+    }
+
     /// Walks every string in the input; a JSON-in-JSON value such as
     /// options.scanners (a string carrying an array) is walked too.
     fn remote_in(value: &Value, name: &str) -> bool {
@@ -167,21 +181,19 @@ impl ScanKit {
         match value {
             Value::String(spec) => {
                 Self::remote_spec(spec)
-                    // The nested-document hop exists for small JSON-in-JSON
-                    // args (options.scanners and friends are a few hundred
-                    // bytes). Re-parsing an arg-sized string here would burn
-                    // unbounded CPU before the dispatch semaphore — and a
-                    // remote spec nested inside a multi-KB blob is not a
-                    // usable path anyway, so skipping it fails safe.
-                    // ponytail: a remote spec buried inside a >4 KiB string
-                    // arg is not re-checked — upgrade path is a streaming
-                    // or capped-depth scanner if a real caller needs it.
-                    || (spec.len() <= 4096
-                        && serde_json::from_str::<Value>(spec)
+                    // Strings up to REPARSE_CAP re-parse as nested
+                    // documents; anything larger gets the marker scan —
+                    // skipping it outright would let a remote spec hide
+                    // inside a big JSON-in-JSON blob past the gate.
+                    || if spec.len() <= Self::REPARSE_CAP {
+                        serde_json::from_str::<Value>(spec)
                             .ok()
                             .is_some_and(|parsed| {
                                 Self::remote_in_at(&parsed, false, name, depth + 1)
-                            }))
+                            })
+                    } else {
+                        Self::remote_markers(spec)
+                    }
             }
             Value::Array(items) => items
                 .iter()
@@ -541,30 +553,52 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_json_string_is_not_reparsed() {
-        // Every string arg used to be re-parsed as JSON on the async worker
-        // before the dispatch semaphore — a multi-MB JSON-looking string
-        // burned unbounded CPU. The re-parse is now capped at 4 KiB; a
-        // remote spec nested deeper inside an oversized blob is not a
-        // usable path, so the gate fails safe on it.
-        let blob = format!("[{}]", "1,".repeat(1_000_000));
-        assert!(blob.len() > 4096);
+    fn an_oversized_json_string_is_marker_scanned_not_reparsed() {
+        // Strings past REPARSE_CAP skip the serde re-parse (unbounded CPU
+        // before the dispatch semaphore) but still get the marker scan —
+        // a remote spec inside a big blob must not slip the gate.
+        let blob = format!("[{}]", "1,".repeat(600_000));
+        assert!(blob.len() > ScanKit::REPARSE_CAP);
         assert!(!ScanKit::remote_in_at(
             &json!({"options": {"scanners": blob}}),
             true,
             "scan_kit_run_view",
             0
         ));
-        // A remote spec buried in an oversized document goes undetected —
-        // the string itself is checked at full size first, and it is not
-        // a remote spec.
+        // A remote spec buried in an oversized document is still caught —
+        // the marker scan trips on the `//` in `sftp://`.
         let mut inner = String::from("[");
-        inner.push_str(&"0,".repeat(2_500));
+        inner.push_str(&"0,".repeat(600_000));
         inner.push_str("\"sftp://host.invalid/x\"");
         inner.push(']');
-        assert!(inner.len() > 4096);
-        assert!(!ScanKit::remote_in_at(
+        assert!(inner.len() > ScanKit::REPARSE_CAP);
+        assert!(ScanKit::remote_in_at(
             &json!({"options": {"scanners": inner}}),
+            true,
+            "scan_kit_run_view",
+            0
+        ));
+        // A huge blob hiding a backslash UNC trips the same way.
+        let mut unc = String::from("[");
+        unc.push_str(&"0,".repeat(600_000));
+        unc.push_str("\"\\\\\\\\evil.invalid\\\\share\"");
+        unc.push(']');
+        assert!(unc.len() > ScanKit::REPARSE_CAP);
+        assert!(ScanKit::remote_in_at(
+            &json!({"options": {"scanners": unc}}),
+            true,
+            "scan_kit_run_view",
+            0
+        ));
+        // A blob just under the cap still parses fully — a remote spec
+        // inside is found by the walk, not the markers.
+        let mut nested = String::from("[");
+        nested.push_str(&"0,".repeat(4_000));
+        nested.push_str("\"sftp://host.invalid/x\"");
+        nested.push(']');
+        assert!(nested.len() <= ScanKit::REPARSE_CAP);
+        assert!(ScanKit::remote_in_at(
+            &json!({"options": {"scanners": nested}}),
             true,
             "scan_kit_run_view",
             0

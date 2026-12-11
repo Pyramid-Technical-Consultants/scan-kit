@@ -122,11 +122,12 @@ const MAX_STRUCTURE_CONTOURS: usize = 4096;
 const MAX_STRUCTURE_POINTS: usize = 4_000_000;
 
 /// `structure_mask` rasterization ceilings, in addition to the input caps
-/// above: retained plane bitmaps scale with planes×(nx·ny), and edge-row
-/// work with contour points×row-span — both reach absurd sizes on a
-/// max-extent CT even under the contour caps. Past these the mask
-/// degrades to empty rather than aborting on the allocation.
-const MAX_MASK_BITS: usize = 1 << 32;
+/// above: retained plane bitmaps scale with planes×(nx·ny) cells —
+/// `Vec<bool>` spends a byte per cell — and edge-row/fill-column work
+/// with the raster estimate — both reach absurd sizes on a max-extent CT
+/// even under the contour caps. Past these the mask degrades to empty
+/// rather than aborting on the allocation.
+const MAX_MASK_CELLS: usize = 1 << 30;
 const MAX_RASTER_WORK: usize = 1 << 28;
 
 struct Elem {
@@ -167,9 +168,12 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
     // in sorted order — a merged folder can hold more than one patient.
     let mut identities: std::collections::BTreeMap<String, (String, String, String)> =
         std::collections::BTreeMap::new();
-    // Decoded slice samples held across every file — per-file caps bound
-    // one decode, not the accumulation before stack()'s voxel check runs.
-    let mut decoded_samples = 0usize;
+    // Decoded slice samples held per class — per-file caps bound one
+    // decode, not the accumulation before each volume's stack() check
+    // runs. CT and dose get a budget each: a large CT+dose pair that fit
+    // their own volumes before must not fail on the shared sum.
+    let mut decoded_ct = 0usize;
+    let mut decoded_dose = 0usize;
     for file in crate::dicom_files(path)? {
         // Unreadable files and oversized files are loud failures — an I/O
         // error that silently skipped a CT slice would drop it from the
@@ -241,9 +245,9 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
             let (sops, bucket) = ct_by_series.entry(uid).or_default();
             sops.push(text_tag(&elems, tag(0x0008, 0x0018)));
             for slice in image_slices(&elems, 1.0)? {
-                decoded_samples = decoded_samples.saturating_add(slice.values.len());
-                if decoded_samples > MAX_VOXELS {
-                    return Err("decoded image data exceeds the voxel bound".into());
+                decoded_ct = decoded_ct.saturating_add(slice.values.len());
+                if decoded_ct > MAX_VOXELS {
+                    return Err("decoded CT data exceeds the voxel bound".into());
                 }
                 bucket.push((frame.clone(), slice));
             }
@@ -294,9 +298,9 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
                 return Err(format!("dose units {units:?} are not GY"));
             }
             for slice in image_slices(&elems, scale)? {
-                decoded_samples = decoded_samples.saturating_add(slice.values.len());
-                if decoded_samples > MAX_VOXELS {
-                    return Err("decoded image data exceeds the voxel bound".into());
+                decoded_dose = decoded_dose.saturating_add(slice.values.len());
+                if decoded_dose > MAX_VOXELS {
+                    return Err("decoded dose data exceeds the voxel bound".into());
                 }
                 dose_slices.push((frame.clone(), slice));
             }
@@ -1707,10 +1711,12 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     let mut planes: Vec<(f32, Vec<&Vec<[f32; 3]>>)> = Vec::new();
     let mut plane_lo = f32::INFINITY;
     let mut plane_hi = f32::NEG_INFINITY;
-    // Rasterize work estimate: every edge visits the voxel rows its y
-    // extent covers (plus the loop's padding), so the cost is points ×
-    // row-span, not points × the whole image height. Skipped (straddling)
-    // contours cost nothing downstream and stay out of the estimate.
+    // Rasterize work estimate, in two parts: edge scans visit the voxel
+    // rows each edge's y extent covers (points × row-span, clamped to the
+    // image), and the fill+stamp passes cost ~2 × xy per plane — pooled
+    // intersections can pair across coplanar contours, so per-contour x
+    // extents would undercount the fill. Skipped (straddling) contours
+    // cost nothing downstream and stay out of the estimate.
     let mut raster_work = 0usize;
     for contour in &structure.contour {
         let Some(z0) = contour.first().map(|point| point[2]) else {
@@ -1731,8 +1737,12 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
                 (lo.min(p[1]), hi.max(p[1]))
             });
-        let span = ((y_hi - y_lo) / ct.spacing[1]).ceil() as usize + 3;
-        raster_work = raster_work.saturating_add(contour.len().saturating_mul(span.min(ny)));
+        // spacing is validated positive but can be denormal-tiny — the
+        // float→int cast saturates, and +3 must not wrap it back small.
+        let rows = (((y_hi - y_lo) / ct.spacing[1]).ceil() as usize)
+            .saturating_add(3)
+            .min(ny);
+        raster_work = raster_work.saturating_add(contour.len().saturating_mul(rows));
         match planes.iter_mut().find(|(z, _)| (z0 - *z).abs() <= tol) {
             Some((_, group)) => group.push(contour),
             None => planes.push((z0, vec![contour])),
@@ -1751,6 +1761,10 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     // across the whole group. A voxel is inside a span when its center x is
     // in [lo, hi), the fill rule the ray-cast parity implies.
     let xy = nx * ny;
+    // The fill's row-pair spans and the stamp both cost ~xy per plane —
+    // charge them into the work estimate (edge scans were counted per
+    // contour above).
+    raster_work = raster_work.saturating_add(planes.len().saturating_mul(xy).saturating_mul(2));
     // plane_rows retains one xy-bitmap per distinct plane — its size
     // scales with the CT's extent, which the contour caps cannot see.
     // Degrade to an empty mask past the ceilings rather than abort on the
@@ -1758,7 +1772,7 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     // ponytail: empty-mask degradation silently zeroes this structure's
     // downstream volume/DVH — upgrade path is a fallible mask API or a
     // structure-level Err surfaced through load_study.
-    if planes.len().saturating_mul(xy) > MAX_MASK_BITS || raster_work > MAX_RASTER_WORK {
+    if planes.len().saturating_mul(xy) > MAX_MASK_CELLS || raster_work > MAX_RASTER_WORK {
         return Mask {
             voxels: mask,
             lo,

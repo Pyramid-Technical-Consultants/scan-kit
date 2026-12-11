@@ -924,7 +924,10 @@ pub fn backfill_blank_notes(
         Ok(())
     })();
     if result.is_err() {
-        let _ = conn.execute_batch("ROLLBACK");
+        // A failed rollback leaves the transaction open on the shared
+        // connection — that is the deeper problem, so it surfaces first.
+        conn.execute_batch("ROLLBACK")
+            .map_err(|err| err.to_string())?;
         return result;
     }
     conn.execute_batch("COMMIT").map_err(|err| err.to_string())
@@ -2528,6 +2531,50 @@ mod tests {
         // The fill must not leak its transaction — the next write sees
         // autocommit again.
         assert!(conn.is_autocommit());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failed_notes_backfill_rolls_back_every_fill() {
+        // Per-row autocommits used to strand earlier fills on a mid-loop
+        // failure — and the next call's filled > 0 early-return then
+        // skipped the rest forever. The whole fill is one transaction.
+        let path = temp_db("backfill_atomic");
+        let conn = open_connection(&path).unwrap();
+        let root = path.with_file_name("lib").to_string_lossy().to_string();
+        let lib_id = ensure_library(&conn, &root).unwrap();
+        for id in ["s1", "s2", "s3"] {
+            conn.execute(
+                "INSERT INTO sessions(library_id, session_id) VALUES (?1, ?2)",
+                params![lib_id, id],
+            )
+            .unwrap();
+        }
+        // Fail the middle fill — serde_json's map iterates sorted, so s2
+        // lands between s1 and s3 however the object was written.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_s2 BEFORE UPDATE ON sessions
+             WHEN NEW.session_id = 's2'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .unwrap();
+        backfill_blank_notes(
+            &conn,
+            lib_id,
+            Some(&json!({"s1": "one", "s2": "two", "s3": "three"})),
+        )
+        .unwrap_err();
+        for id in ["s1", "s2", "s3"] {
+            let note: String = conn
+                .query_row(
+                    "SELECT note FROM sessions WHERE library_id = ?1 AND session_id = ?2",
+                    params![lib_id, id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(note, "", "{id} kept its rolled-back fill");
+        }
+        assert!(conn.is_autocommit(), "the transaction leaked");
         let _ = std::fs::remove_file(&path);
     }
 
