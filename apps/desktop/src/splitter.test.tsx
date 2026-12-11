@@ -1,8 +1,9 @@
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import { Splitter } from "./splitter";
+import { SidePane } from "./SidePane";
 
 let root: Root | null = null;
 
@@ -142,4 +143,48 @@ it("Escape during a drag ends it and never reaches bubble-phase window listeners
   expect(heard).toBe(0);
   handle.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 40, pointerId: 1 }));
   expect(moves).toEqual([16]);
+});
+
+it("clamps a widened side pane when the container shrinks", async () => {
+  const callbacks: ResizeObserverCallback[] = [];
+  const realObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback: ResizeObserverCallback) {
+      callbacks.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+  let width = 1200;
+  const rectSpy = vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLDivElement) {
+      return new DOMRect(0, 0, width, 600);
+    },
+  );
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    act(() => {
+      root = createRoot(host);
+      root.render(<SidePane main={<div>main</div>} side={<div>side</div>} />);
+    });
+    const aside = () => host.querySelector("aside");
+    // Widen the pane past what a 520px container could hold.
+    const handle = host.querySelector("[role='separator']");
+    handle?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 800, pointerId: 1, button: 0, isPrimary: true }));
+    handle?.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: 500, pointerId: 1 }));
+    expect(Number.parseInt(aside()?.style.width ?? "0", 10)).toBeGreaterThan(280);
+    // The window narrows to 520px — the pane must clamp to 520 - 240 = 280.
+    width = 520;
+    act(() => {
+      for (const callback of callbacks) {
+        callback([], {} as ResizeObserver);
+      }
+    });
+    expect(Number.parseInt(aside()?.style.width ?? "0", 10)).toBeLessThanOrEqual(280);
+  } finally {
+    globalThis.ResizeObserver = realObserver;
+    rectSpy.mockRestore();
+  }
 });

@@ -299,6 +299,7 @@ export default function App() {
   // Flipped by any user tab click — startup hydration must not revert it.
   const [tabInteracted, setTabInteracted] = useState(false);
   const [analysis, setAnalysis] = useState<string | null>(null);
+  const notesShown = tab === "Data Analysis" && catalog === "Sessions" && analysis == null;
   const [sessionMenu, setSessionMenu] = useState<SessionMenu | null>(null);
   const [trashConfirm, setTrashConfirm] = useState<{
     sessionId: string;
@@ -677,11 +678,13 @@ export default function App() {
           if ((await win.isMinimized()) || (await win.isMaximized()) || (await win.isFullscreen())) {
             return;
           }
-          const outer = await win.outerSize();
+          // setSize takes the inner size — persisting the outer size grew
+          // the window by the frame thickness on every restart.
+          const inner = await win.innerSize();
           const position = await win.outerPosition();
           const next = {
-            width: outer.width,
-            height: outer.height,
+            width: inner.width,
+            height: inner.height,
             x: position.x,
             y: position.y,
           };
@@ -851,7 +854,6 @@ export default function App() {
       }
       // Note undo/redo rewrites session files — only the Sessions table
       // shows what it does, so off-screen chords must be inert.
-      const notesShown = tab === "Data Analysis" && catalog === "Sessions" && analysis == null;
       if (key === "z" && event.shiftKey) {
         if (notesShown) {
           redoNote();
@@ -1283,11 +1285,9 @@ export default function App() {
             </MenubarItem>
             <MenubarItem
               className="whitespace-nowrap"
-              disabled={folder == null}
+              disabled={locations.length === 0}
               onClick={() => {
-                if (folder != null) {
-                  void openLocation(folder);
-                }
+                void refreshLocations();
               }}
             >
               <RefreshCw />
@@ -1315,12 +1315,12 @@ export default function App() {
             Edit
           </MenubarTrigger>
           <MenubarContent className="w-max">
-            <MenubarItem disabled={undo.length === 0} onClick={undoNote}>
+            <MenubarItem disabled={!notesShown || undo.length === 0} onClick={undoNote}>
               <Undo2 />
               Undo
               <MenubarShortcut>Ctrl+Z</MenubarShortcut>
             </MenubarItem>
-            <MenubarItem disabled={redo.length === 0} onClick={redoNote}>
+            <MenubarItem disabled={!notesShown || redo.length === 0} onClick={redoNote}>
               <Redo2 />
               Redo
               <MenubarShortcut>Ctrl+Y</MenubarShortcut>

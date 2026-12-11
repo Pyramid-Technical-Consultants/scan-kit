@@ -47,6 +47,8 @@ export function DebugLog() {
       </div>
       <pre
         ref={view}
+        role="log"
+        tabIndex={0}
         onScroll={(event) => {
           const node = event.currentTarget;
           atTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24;

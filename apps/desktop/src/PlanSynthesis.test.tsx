@@ -251,3 +251,42 @@ it("does not stack a param browse dialog on an open save dialog", async () => {
     }
   }
 });
+
+it("clears a stale generate error when a parameter changes", async () => {
+  const original = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_synthesize_plan") {
+      throw new Error("dose lattice is empty");
+    }
+    return await original?.(command, args);
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    await act(async () => {
+      root = createRoot(host);
+      root.render(<PlanSynthesis />);
+    });
+    const generate = [...document.body.querySelectorAll("button")].find((item) =>
+      item.textContent?.includes("Generate"),
+    );
+    await act(async () => {
+      generate?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("dose lattice is empty");
+    const input = [...document.body.querySelectorAll("input")].find(
+      (item) => item.type === "number" || item.inputMode === "decimal" || item.inputMode === "numeric",
+    );
+    expect(input).toBeTruthy();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(input, "3");
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).not.toContain("dose lattice is empty");
+  } finally {
+    if (original != null) {
+      vi.mocked(invoke).mockImplementation(original);
+    }
+  }
+});

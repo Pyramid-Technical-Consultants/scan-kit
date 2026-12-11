@@ -12,6 +12,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 const runnerStatus = vi.hoisted(() => ({
   defer: false,
+  fail: false,
   waiters: [] as Array<(view: unknown) => void>,
 }));
 
@@ -123,6 +124,9 @@ vi.mock("@tauri-apps/api/core", () => ({
       return null;
     }
     if (command === "scan_kit_runner_status") {
+      if (runnerStatus.fail) {
+        throw new Error("connection refused");
+      }
       const view = {
         connected: true,
         state: "LIVE",
@@ -184,6 +188,7 @@ afterEach(() => {
   root = null;
   document.body.replaceChildren();
   runnerStatus.defer = false;
+  runnerStatus.fail = false;
   runnerStatus.waiters.length = 0;
 });
 
@@ -291,6 +296,44 @@ it("drops a status poll that resolves after a fresher action", async () => {
     // "Reset" alone is the permanent button label — pin the coach text of
     // the view the reset actually installed.
     expect(document.body.textContent).toContain("Reset.");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("resets the live controls when the status poll drops offline", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<PlanRunner />);
+  });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const connect = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Connect");
+    await act(async () => {
+      connect?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("LOCKED");
+    // One live poll lands so the controls arm.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+    const control = (label: string) =>
+      [...document.body.querySelectorAll("button")].find((item) => item.textContent === label) as HTMLButtonElement | undefined;
+    expect(control("Reset")?.disabled).toBe(false);
+    // Three consecutive status failures take the runner offline.
+    runnerStatus.fail = true;
+    for (let round = 0; round < 3; round += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+    }
+    expect(document.body.textContent).toContain("Offline");
+    for (const label of ["Start", "Pause", "Stop", "Reset"]) {
+      expect(control(label)?.disabled, label).toBe(true);
+    }
+    expect(document.body.textContent).not.toContain("LIVE");
   } finally {
     vi.useRealTimers();
   }
