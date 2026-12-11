@@ -28,9 +28,30 @@ pub fn load_columns(
     if !storage.exists() {
         return Err(format!("{} does not exist", storage.display()));
     }
-    let timeslices = discover::read_timeslices_for(storage, session_id);
-    let map = discover::read_session_file(storage, session_id, "input_map.csv");
-    let spots = discover::read_session_file(storage, session_id, "spot_data.csv");
+    // A faulted read is not an absent column — collect it so the error can
+    // say "unreadable" instead of "no session csv contained".
+    let mut faults = Vec::new();
+    let timeslices = match discover::try_read_timeslices_for(storage, session_id) {
+        Ok(files) => files,
+        Err(err) => {
+            faults.push(err);
+            Vec::new()
+        }
+    };
+    let map = match discover::try_read_session_file(storage, session_id, "input_map.csv") {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            faults.push(err);
+            None
+        }
+    };
+    let spots = match discover::try_read_session_file(storage, session_id, "spot_data.csv") {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            faults.push(err);
+            None
+        }
+    };
     // Score the union of timeslice headers — a column that only appears in a
     // later file must not route the load to a table that lacks it.
     let timeslice_score = requested
@@ -63,8 +84,13 @@ pub fn load_columns(
         project_files(std::slice::from_ref(bytes), requested)
     } else if let Some(bytes) = spots.as_ref() {
         project_files(std::slice::from_ref(bytes), requested)
-    } else {
+    } else if faults.is_empty() {
         Err(no_columns_message(requested))
+    } else {
+        Err(format!(
+            "session csv could not be read: {}",
+            faults.join("; ")
+        ))
     }
 }
 
@@ -622,6 +648,34 @@ mod tests {
         let bad = vec![vec![0xff, 0xfe]];
         let err = project_files(&bad, &["energy".to_owned()]).unwrap_err();
         assert!(err.contains("readable"), "{err}");
+    }
+
+    #[test]
+    fn a_faulted_session_read_is_not_reported_as_missing_columns() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-cols-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = root.join("sess.zip");
+        discover::write_zip(&zip, &[("sess/spot_data.csv", b"energy\n70\n")]).unwrap();
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let needle = b"energy\n70\n";
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&zip, bytes).unwrap();
+        let err = load_columns(&zip, "sess", &["energy".to_owned()]).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(!err.contains("no session csv contained"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

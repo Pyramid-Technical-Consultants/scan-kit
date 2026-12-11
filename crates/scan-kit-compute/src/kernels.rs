@@ -101,11 +101,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= shape.dst.x || id.y >= shape.dst.y || id.z >= shape.dst.z) { return; }
     // src.{x,y,z}-1u wraps on a zero source dim — reject before the sub.
     if (shape.src.x == 0u || shape.src.y == 0u || shape.src.z == 0u) { return; }
-    let sx = min(id.x * shape.src.x / max(shape.dst.x, 1u), shape.src.x - 1u);
-    let sy = min(id.y * shape.src.y / max(shape.dst.y, 1u), shape.src.y - 1u);
-    let sz = min(id.z * shape.src.z / max(shape.dst.z, 1u), shape.src.z - 1u);
-    let src_index = sx + shape.src.x * (sy + shape.src.y * sz);
-    let dst_index = id.x + shape.dst.x * (id.y + shape.dst.y * id.z);
+    // The coordinate and flat-index products run in u64 — u32 math wraps
+    // mod 2^32 for large shapes and would alias an in-bounds texel.
+    let sx = min(u32(u64(id.x) * u64(shape.src.x) / u64(max(shape.dst.x, 1u))), shape.src.x - 1u);
+    let sy = min(u32(u64(id.y) * u64(shape.src.y) / u64(max(shape.dst.y, 1u))), shape.src.y - 1u);
+    let sz = min(u32(u64(id.z) * u64(shape.src.z) / u64(max(shape.dst.z, 1u))), shape.src.z - 1u);
+    let src_index = u32(min(
+        u64(sx) + u64(shape.src.x) * (u64(sy) + u64(shape.src.y) * u64(sz)),
+        u64(arrayLength(&source)) - 1
+    ));
+    let dst_index = u32(min(
+        u64(id.x) + u64(shape.dst.x) * (u64(id.y) + u64(shape.dst.y) * u64(id.z)),
+        u64(arrayLength(&dest)) - 1
+    ));
     dest[dst_index] = source[src_index];
 }
 "#;
@@ -154,5 +162,13 @@ mod tests {
     fn a_shader_error_names_the_kernel() {
         let err = compile_kernel("probe", "this is not wgsl").unwrap_err();
         assert!(err.starts_with("probe:"), "{err}");
+    }
+
+    #[test]
+    fn resample_keeps_its_index_math_in_u64() {
+        // u32 products wrap mod 2^32 for large shapes — the coordinate and
+        // flat-index math must stay widened or a dispatched resample reads
+        // the wrong texel.
+        assert!(RESAMPLE.contains("u64(id.x)"), "{RESAMPLE}");
     }
 }

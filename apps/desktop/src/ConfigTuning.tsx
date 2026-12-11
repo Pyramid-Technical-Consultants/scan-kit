@@ -77,7 +77,7 @@ type Catalog = {
   hide_unused: boolean;
 };
 type Integrity = { status: string; label: string };
-type Opened = { path: string | null; files: string[]; hide_unused: boolean };
+type Opened = { path: string | null; files: string[] };
 type Loaded = { path: string; xml: string; form: FormDoc; integrity: Integrity };
 type PreviewCell = { text: string; tone?: CellTone };
 type TuneResult = {
@@ -164,13 +164,7 @@ export function ConfigTuning({
   const [xml, setXml] = useState("");
   const [form, setForm] = useState<FormDoc | null>(null);
   const [integrity, setIntegrity] = useState<Integrity | null>(null);
-  const [hideUnused, setHideUnusedState] = useState(false);
-  const hideUnusedRef = useRef(false);
-  const setHideUnused = (next: boolean | ((prev: boolean) => boolean)) => {
-    const value = typeof next === "function" ? next(hideUnusedRef.current) : next;
-    hideUnusedRef.current = value;
-    setHideUnusedState(value);
-  };
+  const [hideUnused, setHideUnused] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState<HeldPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -342,7 +336,7 @@ export function ConfigTuning({
     if (!active) {
       return;
     }
-    const openKey = `${folder} ${anchorId}`;
+    const openKey = `${folder}\u0000${anchorId}`;
     if (openKey === lastOpenKey.current) {
       return;
     }
@@ -613,9 +607,6 @@ export function ConfigTuning({
 
   async function toggleHide(next: boolean) {
     const seq = ++hideSeq.current;
-    // save() reads this ref for what the user last set — record the click
-    // now, not when the invoke lands.
-    hideUnusedRef.current = next;
     const run = hideChain.current.then(() =>
       invoke("scan_kit_config_hide", { hideUnused: next }),
     );
@@ -631,8 +622,7 @@ export function ConfigTuning({
         editSeq.current += 1;
       }
     } catch (caught) {
-      // The Toggle snaps back to the last backend-accepted value — the ref
-      // must too, or save() persists a flag the UI shows as off.
+      // The Toggle snaps back to the last backend-accepted value.
       if (seq === hideSeq.current) {
         setHideUnused(appliedHide.current);
       }
@@ -838,7 +828,9 @@ export function ConfigTuning({
                 variant="outline"
                 size="sm"
                 pressed={hideUnused}
-                disabled={busy}
+                // waiting covers the catalog load — its hide_unused lands
+                // on resolve and would clobber a click made while in flight.
+                disabled={busy || waiting}
                 aria-label="Hide unused map2map XML"
                 title="Hide unused map2map XML"
                 onPressedChange={(next) => void toggleHide(next)}

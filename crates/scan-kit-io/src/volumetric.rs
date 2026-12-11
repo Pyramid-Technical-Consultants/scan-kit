@@ -259,6 +259,10 @@ pub fn volumetric(
         .map(|session| read_kmu(root, session))
         .collect();
     let k_mu = k_mus.first().copied().unwrap_or(FALLBACK_KMU);
+    // ponytail: the shared frame uses session-0 k_mu — it only feeds
+    // frame.focus, which lattice_planes never reads (always None); grid and
+    // visits are k_mu-invariant. If the planes path revives, dose_frame
+    // needs per-pencil k_mu.
 
     let plots = crate::workspace::plots_from(
         [

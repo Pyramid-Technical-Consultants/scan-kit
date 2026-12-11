@@ -97,8 +97,9 @@ pub fn parse_host(host: &str) -> Result<String, String> {
 }
 
 /// A `:` port separator must carry digits — `host:abc` or `host:` would
-/// sail into the request target verbatim. Bare IPv6 keeps its colons; only
-/// `name:port` and `[v6]:port` carry a port to check.
+/// sail into the request target verbatim. Bare IPv6 keeps its colons, but
+/// only a real literal may carry them; `name:port` and `[v6]:port` carry a
+/// port to check, and `name` must be non-empty.
 fn valid_authority_port(authority: &str) -> bool {
     let port = if let Some(rest) = authority.strip_prefix('[') {
         let Some(close) = rest.find(']').filter(|close| *close > 0) else {
@@ -109,7 +110,15 @@ fn valid_authority_port(authority: &str) -> bool {
             None => return rest[close + 1..].is_empty(),
         }
     } else if authority.matches(':').count() == 1 {
-        authority.rsplit(':').next().unwrap_or_default()
+        // `name:port` — `:80` has digits but no host to dial.
+        match authority.rsplit_once(':') {
+            Some((name, port)) if !name.is_empty() => port,
+            _ => return false,
+        }
+    } else if authority.contains(':') {
+        // A multi-colon authority is a bare IPv6 literal or garbage —
+        // `host:80:90` would bracket into `[host:80:90]:80` downstream.
+        return authority.parse::<std::net::Ipv6Addr>().is_ok();
     } else {
         return true;
     };
@@ -137,13 +146,13 @@ pub fn normalize_host(host: &str) -> Result<String, String> {
 }
 
 /// A request-target part: no control bytes or space (header injection), no
-/// `?#%` (URL syntax the hand-rolled client would send verbatim), and no `..`
+/// `?#%` or `\` (URL syntax the hand-rolled client would send verbatim — a
+/// backslash also hides a `..` segment from the '/' split), and no `..`
 /// segment (traversal out of the /io prefix or the device root).
 fn clean_path_part(part: &str) -> bool {
-    !part
-        .bytes()
-        .any(|byte| byte.is_ascii_control() || byte == b' ' || matches!(byte, b'?' | b'#' | b'%'))
-        && !part.split('/').any(|segment| segment == "..")
+    !part.bytes().any(|byte| {
+        byte.is_ascii_control() || byte == b' ' || matches!(byte, b'?' | b'#' | b'%' | b'\\')
+    }) && !part.split('/').any(|segment| segment == "..")
 }
 
 pub fn io_url(host: &str, path: &str, file_name: &str) -> Result<String, String> {
@@ -614,6 +623,13 @@ mod tests {
             "[::1",
             "[]",
             "[]:80",
+            // Digits but no host, and multi-colon text that is not IPv6.
+            ":80",
+            ":8080",
+            "host:80:90",
+            "1::2::3",
+            // A zone id is not a valid URL authority either.
+            "fe80::1%eth0",
         ] {
             assert!(parse_host(bad).is_err(), "{bad:?}");
             assert!(normalize_host(bad).is_err(), "{bad:?}");
@@ -623,6 +639,8 @@ mod tests {
         assert_eq!(normalize_host("host").unwrap(), "host:80");
         assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]:8080");
         assert_eq!(normalize_host("::1").unwrap(), "[::1]:80");
+        assert_eq!(normalize_host("::1:8080").unwrap(), "[::1:8080]:80");
+        assert_eq!(normalize_host("2001:db8::1").unwrap(), "[2001:db8::1]:80");
         assert_eq!(
             normalize_host("192.168.1.1:9100").unwrap(),
             "192.168.1.1:9100"
@@ -640,6 +658,10 @@ mod tests {
             "..",
             "a/..",
             "/root/../etc",
+            // A backslash hides `..` from the '/' segment split.
+            "a\\..\\b",
+            "/a\\b",
+            "..\\x",
         ] {
             assert!(device_file_url("10.0.0.1", bad).is_err(), "{bad:?}");
             assert!(io_url("10.0.0.1", bad, "value.json").is_err(), "{bad:?}");

@@ -679,3 +679,45 @@ it("keeps the last accepted hide flag when a queued toggle write fails", async (
     }
   }
 });
+
+// The catalog's hide_unused lands when scan_kit_config_catalog resolves — a
+// toggle clicked while it is still in flight would be clobbered by that
+// stale value. The toggle must stay disabled until the catalog settles.
+it("keeps the hide toggle disabled until the catalog lands", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  let releaseCatalog: (() => void) | null = null;
+  invokeMock.mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_config_catalog") {
+      const catalog = await original?.(command, args);
+      return await new Promise((resolve) => {
+        releaseCatalog = () => resolve(catalog);
+      });
+    }
+    return await original?.(command, args);
+  });
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      );
+    });
+    const toggle = () =>
+      document.querySelector<HTMLButtonElement>("[aria-label='Hide unused map2map XML']");
+    // Catalog still in flight — the toggle must not be clickable.
+    expect(toggle()?.disabled).toBe(true);
+    await act(async () => {
+      releaseCatalog?.();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(toggle()?.disabled).toBe(false);
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});

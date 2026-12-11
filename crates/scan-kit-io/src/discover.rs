@@ -1012,58 +1012,95 @@ pub fn try_read_session_file(
 /// archive, members must live under `{session_id}/`, or the archive must
 /// hold a single session tree — the same rule read_session_file uses for
 /// its suffix fallback, so a multi-session zip cannot merge a sibling
-/// session's rows under this id.
-pub fn read_timeslices_for(storage: &Path, session_id: &str) -> Vec<Vec<u8>> {
+/// session's rows under this id. `Err` means the store could not be read,
+/// not that the session has no timeslices — callers that report "no
+/// columns" must not mistake a fault for absence.
+pub fn try_read_timeslices_for(storage: &Path, session_id: &str) -> Result<Vec<Vec<u8>>, String> {
+    let text = storage.to_string_lossy();
+    if crate::location::is_remote_location(&text) {
+        // Remote timeslice listing is not wired — the empty answer is a
+        // capability gap, not a fault.
+        return Ok(Vec::new());
+    }
     if storage.is_dir() {
         let root = session_directory(storage, session_id);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
         let mut found = Vec::new();
-        walk_files(&root, &root, 0, &is_timeslice, &mut found);
+        if walk_files(&root, &root, 0, &is_timeslice, &mut found) {
+            return Err(format!(
+                "{}: timeslice files could not be read",
+                root.display()
+            ));
+        }
         found.sort_by_key(|member| timeslice_key(&member.0));
-        return found.into_iter().map(|(_, bytes)| bytes).collect();
+        return Ok(found.into_iter().map(|(_, bytes)| bytes).collect());
     }
     let (members, roots) =
-        archive_members(storage, &|name| is_timeslice(&normalize_member(name))).unwrap_or_default();
+        archive_members_strict(storage, &|name| is_timeslice(&normalize_member(name)))?;
     let mut members = scope_archive_timeslices(members, &roots, session_id);
     members.sort_by_key(|member| timeslice_key(&member.0));
-    members.into_iter().map(|(_, bytes)| bytes).collect()
+    Ok(members.into_iter().map(|(_, bytes)| bytes).collect())
 }
 
 /// Timeslice files in layer/run order. The index is the `layer-N` folder, or
 /// `-1` when the path has no layer folder.
 pub fn read_timeslice_frames(storage: &Path, session_id: &str) -> Vec<(i64, Vec<u8>)> {
+    try_read_timeslice_frames(storage, session_id).unwrap_or_default()
+}
+
+/// Strict timeslice frames — same fault contract as
+/// [`try_read_timeslices_for`].
+pub fn try_read_timeslice_frames(
+    storage: &Path,
+    session_id: &str,
+) -> Result<Vec<(i64, Vec<u8>)>, String> {
+    let text = storage.to_string_lossy();
+    if crate::location::is_remote_location(&text) {
+        return Ok(Vec::new());
+    }
     let mut members = if storage.is_dir() {
         // Resolve the same way read_timeslices_for does — a library root +
         // id must not merge sibling sessions' timeslices under one id.
         let root = session_directory(storage, session_id);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
         let mut found = Vec::new();
-        walk_files(&root, &root, 0, &is_timeslice, &mut found);
+        if walk_files(&root, &root, 0, &is_timeslice, &mut found) {
+            return Err(format!(
+                "{}: timeslice files could not be read",
+                root.display()
+            ));
+        }
         found
     } else {
         // The dir branch already walks only the session dir; the archive
         // branch needs the same rule read_timeslices_for uses — a single
         // tree, or members under the session's own prefix.
         let (members, roots) =
-            archive_members(storage, &|name| is_timeslice(&normalize_member(name)))
-                .unwrap_or_default();
+            archive_members_strict(storage, &|name| is_timeslice(&normalize_member(name)))?;
         scope_archive_timeslices(members, &roots, session_id)
     };
     members.sort_by_key(|member| timeslice_key(&member.0));
-    members
+    Ok(members
         .into_iter()
-        .map(|(name, bytes)| {
-            let dir_end = name.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
-            let dir = &name[..dir_end];
-            let index = if dir
-                .split(['/', '\\'])
-                .any(|part| part.starts_with("layer-"))
-            {
-                number_after(dir, "layer-")
-            } else {
-                -1
-            };
-            (index, bytes)
-        })
-        .collect()
+        .map(|(name, bytes)| (timeslice_frame_index(&name), bytes))
+        .collect())
+}
+
+fn timeslice_frame_index(name: &str) -> i64 {
+    let dir_end = name.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    let dir = &name[..dir_end];
+    if dir
+        .split(['/', '\\'])
+        .any(|part| part.starts_with("layer-"))
+    {
+        number_after(dir, "layer-")
+    } else {
+        -1
+    }
 }
 
 /// `is_file` without following links — the walk refuses symlinks, so a
@@ -1328,19 +1365,22 @@ fn normalize_member(name: &str) -> String {
     name.to_owned()
 }
 
+/// `true` when the walk or a member read faulted — callers that must not
+/// mistake a fault for an empty session check it; the lossy readers drop it.
 fn walk_files(
     root: &Path,
     dir: &Path,
     depth: u8,
     want: &dyn Fn(&str) -> bool,
     out: &mut Vec<(String, Vec<u8>)>,
-) {
+) -> bool {
     // The archive branch caps members and the aggregate; a local session tree
     // is the same trust boundary — bound both before the bytes land.
     // ponytail: a tree over the cap drops the rest silently, and the archive
     // readers do the same — a tail-truncated session still parses as complete.
     let mut total = 0u64;
     let mut failed = false;
+    let mut io_failed = false;
     visit_files(
         root,
         dir,
@@ -1351,16 +1391,21 @@ fn walk_files(
                 return;
             }
             let Ok(mut file) = fs::File::open(path) else {
+                io_failed = true;
                 return;
             };
-            if let Ok(bytes) = read_capped(&mut file, name, MAX_MEMBER_BYTES - total) {
-                total += bytes.len() as u64;
-                out.push((name.to_string(), bytes));
+            match read_capped(&mut file, name, MAX_MEMBER_BYTES - total) {
+                Ok(bytes) => {
+                    total += bytes.len() as u64;
+                    out.push((name.to_string(), bytes));
+                }
+                Err(_) => io_failed = true,
             }
         },
         &mut |_| {},
         &mut failed,
     );
+    failed | io_failed
 }
 
 /// Timeslice files in layer/run order, without reading them.
@@ -1577,10 +1622,6 @@ fn member_root(name: &str) -> Option<String> {
                 && *root != "ic_hv_toggle"
         })
         .map(str::to_owned)
-}
-
-fn archive_members(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
-    archive_members_mode(path, want, false)
 }
 
 fn archive_members_strict(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<Members, String> {
@@ -2114,6 +2155,82 @@ mod tests {
     }
 
     #[test]
+    fn a_corrupt_zip_timeslice_is_a_read_fault_not_absence() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-tszip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let zip = root.join("sess.zip");
+        write_zip(
+            &zip,
+            &[(
+                "sess/layer-1/run-1/timeslice_data_device_units.csv",
+                b"unique corruptible timeslice payload",
+            )],
+        )
+        .unwrap();
+        let mut bytes = fs::read(&zip).unwrap();
+        let needle = b"unique corruptible timeslice payload";
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        bytes[at] ^= 1;
+        fs::write(&zip, bytes).unwrap();
+        assert!(try_read_timeslice_frames(&zip, "sess").is_err());
+        assert!(try_read_timeslices_for(&zip, "sess").is_err());
+        // The lossy wrapper keeps its contract — a caller that cannot act on
+        // the fault still gets an empty list, never a panic.
+        assert!(read_timeslice_frames(&zip, "sess").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_truncated_tar_timeslice_is_a_read_fault_not_absence() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-tstar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bytes);
+            for (name, data) in [
+                ("sess/input_map.csv", b"energy\n70\n".as_slice()),
+                (
+                    "sess/layer-1/run-1/timeslice_data_device_units.csv",
+                    vec![b'x'; 2000].as_slice(),
+                ),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        bytes.truncate(2500);
+        let tar = root.join("sess.tar");
+        fs::write(&tar, bytes).unwrap();
+        assert!(try_read_timeslice_frames(&tar, "sess").is_err());
+        assert!(try_read_timeslices_for(&tar, "sess").is_err());
+        assert!(read_timeslice_frames(&tar, "sess").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn tar_hardlinks_count_against_the_archive_budget() {
         // Ten hardlinks to one 100-byte member are ten real 100-byte copies —
         // a small injected cap of 300 bytes must stop the fourth clone.
@@ -2506,7 +2623,7 @@ mod tests {
             )
             .unwrap();
         }
-        let files = read_timeslices_for(&root, "sess-a");
+        let files = try_read_timeslices_for(&root, "sess-a").unwrap();
         assert_eq!(files.len(), 1);
         assert!(String::from_utf8_lossy(&files[0]).contains("sess-a"));
         let _ = fs::remove_dir_all(&root);
