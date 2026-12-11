@@ -89,10 +89,31 @@ pub fn parse_host(host: &str) -> Result<String, String> {
         || authority
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte == b' ')
+        || !valid_authority_port(authority)
     {
         return Err("Invalid host - enter an IP address or hostname.".into());
     }
     Ok(authority.to_owned())
+}
+
+/// A `:` port separator must carry digits — `host:abc` or `host:` would
+/// sail into the request target verbatim. Bare IPv6 keeps its colons; only
+/// `name:port` and `[v6]:port` carry a port to check.
+fn valid_authority_port(authority: &str) -> bool {
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close) = rest.find(']').filter(|close| *close > 0) else {
+            return false;
+        };
+        match rest[close + 1..].strip_prefix(':') {
+            Some(port) => port,
+            None => return rest[close + 1..].is_empty(),
+        }
+    } else if authority.matches(':').count() == 1 {
+        authority.rsplit(':').next().unwrap_or_default()
+    } else {
+        return true;
+    };
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub fn normalize_host(host: &str) -> Result<String, String> {
@@ -115,14 +136,21 @@ pub fn normalize_host(host: &str) -> Result<String, String> {
     }
 }
 
+/// A request-target part: no control bytes or space (header injection), no
+/// `?#%` (URL syntax the hand-rolled client would send verbatim), and no `..`
+/// segment (traversal out of the /io prefix or the device root).
+fn clean_path_part(part: &str) -> bool {
+    !part
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ' || matches!(byte, b'?' | b'#' | b'%'))
+        && !part.split('/').any(|segment| segment == "..")
+}
+
 pub fn io_url(host: &str, path: &str, file_name: &str) -> Result<String, String> {
     // Both parts land verbatim in the HTTP request line — device-supplied
     // text with CR/LF or a space would inject headers past it.
     for part in [path, file_name] {
-        if part
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ')
-        {
+        if !clean_path_part(part) {
             return Err(format!("invalid device path: {part:?}"));
         }
     }
@@ -138,10 +166,7 @@ pub fn io_url(host: &str, path: &str, file_name: &str) -> Result<String, String>
 pub fn device_file_url(host: &str, device_path: &str) -> Result<String, String> {
     // The path lands verbatim in the HTTP request line — device-supplied
     // text with CR/LF or a space would inject headers past it.
-    if device_path
-        .bytes()
-        .any(|byte| byte.is_ascii_control() || byte == b' ')
-    {
+    if !clean_path_part(device_path) {
         return Err(format!("invalid device path: {device_path:?}"));
     }
     let path = if device_path.starts_with('/') {
@@ -574,5 +599,63 @@ mod tests {
         assert_eq!(normalize_host("[::1]").unwrap(), "[::1]:80");
         assert_eq!(normalize_host("::1").unwrap(), "[::1]:80");
         assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]:8080");
+    }
+
+    #[test]
+    fn a_non_numeric_or_empty_port_is_rejected() {
+        for bad in [
+            "host:abc",
+            "host:",
+            "10.0.0.1:http",
+            "http://host:abc/io",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]x",
+            "[::1",
+            "[]",
+            "[]:80",
+        ] {
+            assert!(parse_host(bad).is_err(), "{bad:?}");
+            assert!(normalize_host(bad).is_err(), "{bad:?}");
+        }
+        // Ports that already worked keep working, IPv6 included.
+        assert_eq!(normalize_host("host:8080").unwrap(), "host:8080");
+        assert_eq!(normalize_host("host").unwrap(), "host:80");
+        assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]:8080");
+        assert_eq!(normalize_host("::1").unwrap(), "[::1]:80");
+        assert_eq!(
+            normalize_host("192.168.1.1:9100").unwrap(),
+            "192.168.1.1:9100"
+        );
+        assert_eq!(normalize_host("192.168.1.1").unwrap(), "192.168.1.1:80");
+    }
+
+    #[test]
+    fn device_paths_cannot_smuggle_url_syntax_or_traversal() {
+        for bad in [
+            "/a?x=1",
+            "/a#frag",
+            "/a%2e%2e/b",
+            "/a/../b",
+            "..",
+            "a/..",
+            "/root/../etc",
+        ] {
+            assert!(device_file_url("10.0.0.1", bad).is_err(), "{bad:?}");
+            assert!(io_url("10.0.0.1", bad, "value.json").is_err(), "{bad:?}");
+        }
+        for bad in ["v?1.json", "a#b", "100%.json", ".."] {
+            assert!(io_url("10.0.0.1", "admin/version", bad).is_err(), "{bad:?}");
+        }
+        // A name that merely contains dots is not a `..` segment.
+        assert!(io_url("10.0.0.1", "a.b/c..d", "v1..json").is_ok());
+        assert_eq!(
+            io_url("10.0.0.1", "admin/version", "value.json").unwrap(),
+            "http://10.0.0.1:80/io/admin/version/value.json"
+        );
+        assert_eq!(
+            device_file_url("10.0.0.1", "/root/config/control_points.csv").unwrap(),
+            "http://10.0.0.1:80/root/config/control_points.csv"
+        );
     }
 }
