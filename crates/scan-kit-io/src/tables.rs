@@ -5845,6 +5845,12 @@ fn fill_rows(body: &str, slots: &mut [Slot]) {
 /// Unquoted numeric rows. Returns false when a quote means the general parser
 /// has to see the whole body. `slots` is cleared on that failure.
 fn fill_plain(bytes: &[u8], slots: &mut [Slot]) -> bool {
+    // Any quote sends the body to the record-aware parser: one in a surplus
+    // column sits past `slots.len()`, where the per-line cell scan never
+    // looks, and its embedded `\n` would split into phantom rows.
+    if bytes.contains(&b'"') {
+        return false;
+    }
     let mut seen = vec![0u32; slots.len()];
     let mut row = 1u32;
     let mut i = 0usize;
@@ -5862,12 +5868,8 @@ fn fill_plain(bytes: &[u8], slots: &mut [Slot]) -> bool {
         let mut cursor = 0usize;
         let mut index = 0usize;
         while index < slots.len() {
-            let Some(field) = take_plain(line, cursor) else {
+            let Some((cell, next)) = take_plain(line, cursor) else {
                 break;
-            };
-            let Plain::Cell(cell, next) = field else {
-                clear_slots(slots);
-                return false;
             };
             match &mut slots[index] {
                 Slot::Skip => {}
@@ -5889,30 +5891,22 @@ fn fill_plain(bytes: &[u8], slots: &mut [Slot]) -> bool {
     true
 }
 
-enum Plain<'a> {
-    Cell(&'a [u8], usize),
-    Quote,
-}
-
-fn take_plain(line: &[u8], start: usize) -> Option<Plain<'_>> {
+fn take_plain(line: &[u8], start: usize) -> Option<(&[u8], usize)> {
     if start > line.len() {
         return None;
     }
     if start == line.len() {
         if start > 0 && line[start - 1] == b',' {
-            return Some(Plain::Cell(&line[start..start], start + 1));
+            return Some((&line[start..start], start + 1));
         }
         return None;
     }
     let mut i = start;
     while i < line.len() && line[i] != b',' {
-        if line[i] == b'"' {
-            return Some(Plain::Quote);
-        }
         i += 1;
     }
     let next = if i < line.len() { i + 1 } else { i };
-    Some(Plain::Cell(&line[start..i], next))
+    Some((&line[start..i], next))
 }
 
 fn clear_slots(slots: &mut [Slot]) {
@@ -6720,6 +6714,19 @@ b,2
         assert_eq!(sheet.num["x"], vec![7.0, 8.0]);
         assert_eq!(sheet.num["name"].len(), 2);
         assert_eq!(sheet.num["note"].len(), 2);
+    }
+
+    #[test]
+    fn a_quoted_surplus_cell_keeps_the_numeric_fast_path_honest() {
+        // fill_plain scans only slots.len() cells per physical line — a
+        // quote in a surplus column slipped past take_plain on BOTH halves
+        // of the record (leading commas on the continuation push the
+        // closing quote past the scanned cells too), and the embedded `\n`
+        // published a phantom row. Any quote now sends the body to the
+        // record-aware parser.
+        let sheet = read_sheet(b"a,b\n1,2,\"AAA\n,B,CCC\",4\n5,6,\"D\n,E,F\",7\n");
+        assert_eq!(sheet.num["a"], vec![1.0, 5.0]);
+        assert_eq!(sheet.num["b"], vec![2.0, 6.0]);
     }
 
     #[test]
