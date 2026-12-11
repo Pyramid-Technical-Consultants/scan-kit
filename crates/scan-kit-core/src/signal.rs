@@ -524,6 +524,12 @@ pub fn splat_gaussians(
     shape: [usize; 3],
 ) -> Vec<f32> {
     let [nx, ny, nz] = shape;
+    // `nx as i32` in the kernel wraps past i32::MAX into a negative reach
+    // and bound — refuse the axis before the allocation, like the product
+    // overflow below.
+    if nx > i32::MAX as usize || ny > i32::MAX as usize || nz > i32::MAX as usize {
+        return Vec::new();
+    }
     let Some(len) = nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) else {
         return Vec::new();
     };
@@ -1534,6 +1540,21 @@ mod tests {
             [usize::MAX, 2, 2],
         );
         assert!(grid.is_empty());
+    }
+
+    #[test]
+    fn a_splat_axis_past_i32_range_returns_an_empty_grid() {
+        // `nx as i32` wrapped negative for axes >= 2^31 — the reach and
+        // bounds went negative and the kernel wrote nothing (or the debug
+        // cast panicked). The guard fires before the multi-GiB alloc.
+        for shape in [
+            [i32::MAX as usize + 1, 1, 1],
+            [1, i32::MAX as usize + 1, 1],
+            [1, 1, i32::MAX as usize + 1],
+        ] {
+            let grid = splat_gaussians(&[[0.0, 0.0, 0.0, 1.0, 1.0]], [0.0; 3], [1.0; 3], shape);
+            assert!(grid.is_empty(), "{shape:?}");
+        }
     }
 
     #[test]

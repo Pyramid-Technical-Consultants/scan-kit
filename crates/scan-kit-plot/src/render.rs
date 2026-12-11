@@ -8847,6 +8847,25 @@ fn heat_texel(px: &[u8], cols: u32, rows: u32, u: f32, v: f32) -> [f32; 4] {
     )
 }
 
+/// Bilinear fetch matching `mark_samp` (Linear + clamp) on the R8 glyph
+/// atlas — the coverage `fs_text` reads at the interpolated uv.
+#[cfg(not(target_arch = "wasm32"))]
+fn glyph_texel(pixels: &[u8], size: u32, u: f32, v: f32) -> f32 {
+    let fx = (u * size as f32 - 0.5).clamp(0.0, size as f32 - 1.0);
+    let fy = (v * size as f32 - 0.5).clamp(0.0, size as f32 - 1.0);
+    let x0 = fx as u32;
+    let y0 = fy as u32;
+    let x1 = (x0 + 1).min(size.saturating_sub(1));
+    let y1 = (y0 + 1).min(size.saturating_sub(1));
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    debug_assert_eq!(pixels.len(), (size * size) as usize);
+    let read = |x: u32, y: u32| pixels[(y * size + x) as usize] as f32 / 255.0;
+    let top = read(x0, y0) + (read(x1, y0) - read(x0, y0)) * tx;
+    let bottom = read(x0, y1) + (read(x1, y1) - read(x0, y1)) * tx;
+    top + (bottom - top) * ty
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn disc_cpu(
     frame: &mut [u8],
@@ -8898,9 +8917,13 @@ fn disc_cpu(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn blit_glyph(frame: &mut [u8], width: u32, height: u32, matrix: &[f32; 16], glyph: &GlyphRec) {
-    // A NaN anchor or uv floors to 0 and stamps the glyph at the corner —
-    // the GPU discards the vertex.
-    if !glyph.anchor.iter().all(|v| v.is_finite()) || !glyph.uv.iter().all(|v| v.is_finite()) {
+    // A NaN anchor, offset, size, or uv floors to 0 and stamps the glyph at
+    // the corner — the GPU discards the vertex.
+    if !glyph.anchor.iter().all(|v| v.is_finite())
+        || !glyph.offset.iter().all(|v| v.is_finite())
+        || !glyph.size.iter().all(|v| v.is_finite())
+        || !glyph.uv.iter().all(|v| v.is_finite())
+    {
         return;
     }
     let origin = if glyph.anchor[3] > 0.5 {
@@ -8918,49 +8941,83 @@ fn blit_glyph(frame: &mut [u8], width: u32, height: u32, matrix: &[f32; 16], gly
         // glyph's pixels at the frame corner.
         return;
     }
+    // A zero-size quad emits no fragments.
+    if glyph.size[0] <= 0.0 || glyph.size[1] <= 0.0 {
+        return;
+    }
     let font = atlas();
     let (sin_t, cos_t) = glyph.anchor[2].sin_cos();
     let turned = glyph.anchor[3] < 0.5 && glyph.anchor[2] > 0.5;
     let spun = glyph.anchor[3] < -0.5;
-    let u0 = (glyph.uv[0] * font.size as f32).round() as u32;
-    let v0 = (glyph.uv[1] * font.size as f32).round() as u32;
-    let columns = glyph.size[0] as u32;
-    let rows = glyph.size[1] as u32;
-    for row in 0..rows {
-        for col in 0..columns {
-            let Some(&coverage) = font
-                .pixels
-                .get((v0 + row) as usize * font.size as usize + (u0 + col) as usize)
-            else {
-                continue;
-            };
-            let coverage = coverage as f32 / 255.0;
-            if coverage < 0.004 {
+    // vs_text turns `offset + xy * size` about the anchor and fs_text samples
+    // the atlas bilinearly at the interpolated uv. Walk the quad's pixel
+    // bbox, invert the turn per pixel center, and fetch the same way so the
+    // CPU fallback matches the GPU picture.
+    let turn = |x: f32, y: f32| -> [f32; 2] {
+        if spun {
+            [cos_t * x - sin_t * y, sin_t * x + cos_t * y]
+        } else if turned {
+            [y, -x]
+        } else {
+            [x, y]
+        }
+    };
+    let unturn = |x: f32, y: f32| -> [f32; 2] {
+        if spun {
+            [cos_t * x + sin_t * y, -sin_t * x + cos_t * y]
+        } else if turned {
+            [-y, x]
+        } else {
+            [x, y]
+        }
+    };
+    let corner = turn(glyph.offset[0], glyph.offset[1]);
+    let base = [origin[0] + corner[0], origin[1] + corner[1]];
+    let edge_x = turn(glyph.size[0], 0.0);
+    let edge_y = turn(0.0, glyph.size[1]);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for cx in [0.0, 1.0] {
+        for cy in [0.0, 1.0] {
+            let px = base[0] + cx * edge_x[0] + cy * edge_y[0];
+            let py = base[1] + cx * edge_x[1] + cy * edge_y[1];
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    }
+    // A pixel of pad covers fp noise on the quad edges; the xy test below
+    // still decides coverage and blend() bounds-checks.
+    let x_lo = (min_x.floor() as i64).saturating_sub(1).max(0);
+    let x_hi = (max_x.ceil() as i64)
+        .saturating_add(1)
+        .min(i64::from(width) - 1);
+    let y_lo = (min_y.floor() as i64).saturating_sub(1).max(0);
+    let y_hi = (max_y.ceil() as i64)
+        .saturating_add(1)
+        .min(i64::from(height) - 1);
+    if x_lo > x_hi || y_lo > y_hi {
+        return;
+    }
+    for y in y_lo..=y_hi {
+        for x in x_lo..=x_hi {
+            // The pixel center back into quad coords: unturn yields
+            // (xy.x * w, xy.y * h) for the fragment's interpolated uv.
+            let local = unturn(x as f32 + 0.5 - base[0], y as f32 + 0.5 - base[1]);
+            let fx = local[0] / glyph.size[0];
+            let fy = local[1] / glyph.size[1];
+            if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
                 continue;
             }
-            let local_x = glyph.offset[0] + col as f32;
-            let local_y = glyph.offset[1] + row as f32;
-            let (dx, dy) = if spun {
-                (
-                    cos_t * local_x - sin_t * local_y,
-                    sin_t * local_x + cos_t * local_y,
-                )
-            } else if turned {
-                (local_y, -local_x)
-            } else {
-                (local_x, local_y)
-            };
+            let u = glyph.uv[0] + fx * (glyph.uv[2] - glyph.uv[0]);
+            let v = glyph.uv[1] + fy * (glyph.uv[3] - glyph.uv[1]);
+            let coverage = glyph_texel(&font.pixels, font.size, u, v);
+            if coverage <= 0.0 {
+                continue;
+            }
             let mut color = glyph.color;
             color[3] *= coverage;
-            blend(
-                frame,
-                width,
-                height,
-                (origin[0] + dx).floor() as i32,
-                (origin[1] + dy).floor() as i32,
-                color,
-                None,
-            );
+            blend(frame, width, height, x as i32, y as i32, color, None);
         }
     }
 }
@@ -13459,6 +13516,65 @@ mod tests {
         }
         let share = differ as f32 / (width * height) as f32;
         assert!(share < 0.001, "{:.2}% of pixels differ", share * 100.0);
+    }
+
+    #[test]
+    fn cpu_glyph_blit_samples_the_atlas_bilinearly() {
+        // fs_text filters mark_tex Linear at the uv interpolated across the
+        // quad; the CPU blit must blend the same four texels per pixel or
+        // glyph edges snap to texel centers and land a pixel off.
+        let font = atlas();
+        let (stamps, _) = text::layout("A");
+        let stamp = stamps[0];
+        let glyph = GlyphRec {
+            anchor: [40.0, 30.0, 0.0, 0.0],
+            offset: [0.3, -0.2],
+            size: [stamp.w, stamp.h],
+            uv: stamp.uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let (width, height) = (96u32, 64u32);
+        let mut frame = vec![0u8; (width * height * 4) as usize];
+        blit_glyph(&mut frame, width, height, &[0.0f32; 16], &glyph);
+        // Independent reference: the same bilinear fetch at each pixel
+        // center, onto the black background.
+        let texel = |x: u32, y: u32| font.pixels[(y * font.size + x) as usize] as f32 / 255.0;
+        let sample = |u: f32, v: f32| {
+            let fx = (u * font.size as f32 - 0.5).clamp(0.0, font.size as f32 - 1.0);
+            let fy = (v * font.size as f32 - 0.5).clamp(0.0, font.size as f32 - 1.0);
+            let x0 = fx as u32;
+            let y0 = fy as u32;
+            let x1 = (x0 + 1).min(font.size - 1);
+            let y1 = (y0 + 1).min(font.size - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let top = texel(x0, y0) + (texel(x1, y0) - texel(x0, y0)) * tx;
+            let bottom = texel(x0, y1) + (texel(x1, y1) - texel(x0, y1)) * tx;
+            top + (bottom - top) * ty
+        };
+        // Screen anchor with no turn: base = anchor + offset.
+        let base = [40.3, 29.8];
+        let mut covered = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                let fx = (x as f32 + 0.5 - base[0]) / stamp.w;
+                let fy = (y as f32 + 0.5 - base[1]) / stamp.h;
+                let expected = if (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy) {
+                    covered += 1;
+                    let u = stamp.uv[0] + fx * (stamp.uv[2] - stamp.uv[0]);
+                    let v = stamp.uv[1] + fy * (stamp.uv[3] - stamp.uv[1]);
+                    sample(u, v) * 255.0
+                } else {
+                    0.0
+                };
+                let got = frame[((y * width + x) * 4) as usize] as f32;
+                assert!(
+                    (got - expected).abs() <= 2.0,
+                    "pixel ({x}, {y}): got {got}, want {expected}"
+                );
+            }
+        }
+        assert!(covered > 30, "glyph covered {covered} pixels");
     }
 
     #[test]
