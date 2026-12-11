@@ -200,6 +200,10 @@ export function ConfigTuning({
   // order is not guaranteed and last-write-wins would leave the persisted
   // flag disagreeing with the checkbox.
   const hideChain = useRef<Promise<unknown>>(Promise.resolve());
+  // The last value the backend accepted. A superseded click still wrote —
+  // when the newest invoke fails, the UI must fall back to this, not the
+  // stale pre-click state.
+  const appliedHide = useRef(false);
   const busyRef = useRef(false);
   const leftPane = useRef<HTMLDivElement>(null);
   const previewDrag = useRef(PREVIEW_RATIO);
@@ -315,6 +319,7 @@ export function ConfigTuning({
           setParams(defaultsOf(first));
         }
         setHideUnused(loaded.hide_unused);
+        appliedHide.current = loaded.hide_unused;
         setWaiting(false);
       })
       .catch((caught: unknown) => {
@@ -617,16 +622,19 @@ export function ConfigTuning({
     hideChain.current = run.catch(() => undefined);
     try {
       await run;
+      // Every landed write is the backend's truth — a newer click may still
+      // fail, and then this is the value the UI must show.
+      appliedHide.current = next;
       // A slower earlier call must not overwrite the newest click.
       if (seq === hideSeq.current) {
         setHideUnused(next);
         editSeq.current += 1;
       }
     } catch (caught) {
-      // The Toggle snaps back to `hideUnused` — the ref must too, or
-      // save() persists a flag the UI shows as off.
+      // The Toggle snaps back to the last backend-accepted value — the ref
+      // must too, or save() persists a flag the UI shows as off.
       if (seq === hideSeq.current) {
-        hideUnusedRef.current = hideUnused;
+        setHideUnused(appliedHide.current);
       }
       notifyError(caught);
     }

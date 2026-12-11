@@ -824,7 +824,8 @@ it("plays the timeslice window without reloading each step", async () => {
     expect(starts()).toBeGreaterThan(1);
   });
   const armed = starts();
-  expect(followPlot).toHaveBeenCalledWith(true, 0, 0, true);
+  // force=false — playback follow must not stomp a user's zoom/pan.
+  expect(followPlot).toHaveBeenCalledWith(true, 0, 0, false);
 
   const queued: FrameRequestCallback[] = [];
   const realFrame = window.requestAnimationFrame;
@@ -857,6 +858,60 @@ it("plays the timeslice window without reloading each step", async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
     expect(starts()).toBe(armed);
+  } finally {
+    window.requestAnimationFrame = realFrame;
+  }
+});
+
+it("keeps a user zoom while playback moves the playhead", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(() => {
+    root = createRoot(host);
+    root.render(
+      <AnalysisView
+        viewId="timeline"
+        folder="C:/data"
+        sessions={[{ id: "a", note: "" }]}
+        onBack={() => undefined}
+        onOpenView={() => undefined}
+      />,
+    );
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(200);
+  });
+  const bar = host.querySelector("[data-slot='scrub-bar']");
+  await act(async () => {
+    bar?.querySelector("[data-slot='checkbox']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+  });
+  // Isolate the playback ticks — every follow the playhead drives must
+  // carry force=false or follow_time overwrites the user's camera each frame.
+  followPlot.mockClear();
+  const queued: FrameRequestCallback[] = [];
+  const realFrame = window.requestAnimationFrame;
+  window.requestAnimationFrame = (callback) => {
+    queued.push(callback);
+    return queued.length;
+  };
+  try {
+    await act(async () => {
+      bar?.querySelector("[aria-label='Play']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      let now = performance.now();
+      for (let step = 0; step < 4; step += 1) {
+        const batch = queued.splice(0, queued.length);
+        now += 200;
+        for (const frame of batch) {
+          frame(now);
+        }
+      }
+    });
+    const moves = followPlot.mock.calls.filter((call) => call[0] === true);
+    expect(moves.length).toBeGreaterThan(0);
+    expect(moves.every((call) => call[3] === false)).toBe(true);
   } finally {
     window.requestAnimationFrame = realFrame;
   }

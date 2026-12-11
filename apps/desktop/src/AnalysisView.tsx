@@ -731,7 +731,10 @@ export function AnalysisView({
     viewId === "timeline" || viewId === "distribution",
     (next) => {
       playhead.current = next;
-      slideRef.current(next, true);
+      // force=false: follow_time leaves a zoomed/panned panel alone — only
+      // cameras still at home recenter on the playhead window. Forcing here
+      // snapped the user's zoom back every rAF tick.
+      slideRef.current(next, false);
     },
     (viewId === "timeline" && playheadReplay(resolved)) || viewId === "distribution",
   );

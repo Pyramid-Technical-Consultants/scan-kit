@@ -5,8 +5,9 @@ type PlotModule = typeof import("@/wasm/scan_kit_plot.js");
 // so each canvas gets one WebPlot for its lifetime. The entry carries the
 // resolved plot so a free behind the cache's back (fatal retirement) can be
 // evicted exactly — a promise alone can't be inspected synchronously, and
-// evicting the wrong entry would orphan a live plot.
-type PlotEntry = { promise: Promise<Plotter>; plot: Plotter | null };
+// evicting the wrong entry would orphan a live plot. `released` marks a
+// pending create whose owner already let go — a later acquire reclaims it.
+type PlotEntry = { promise: Promise<Plotter>; plot: Plotter | null; released: boolean };
 const plotters = new WeakMap<HTMLCanvasElement, PlotEntry>();
 const plotNodes = new WeakMap<Plotter, HTMLCanvasElement>();
 
@@ -39,7 +40,7 @@ function loadPlotModule(): Promise<PlotModule> {
 export function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
   let entry = plotters.get(node);
   if (entry == null) {
-    entry = { promise: null as unknown as Promise<Plotter>, plot: null };
+    entry = { promise: null as unknown as Promise<Plotter>, plot: null, released: false };
     const held = entry;
     const promise = loadPlotModule().then(async (wasm) => {
       const plot = await wasm.WebPlot.create(node);
@@ -48,6 +49,14 @@ export function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
       // can observe the plot before they exist.
       plotNodes.set(plot, node);
       held.plot = plot;
+      // A release that landed while create was pending gave up on this
+      // canvas — unless a later acquire reclaimed the entry, the plot is
+      // orphaned the moment it exists. Free it here (freePlotter evicts the
+      // entry) so the next acquire starts clean instead of racing a second
+      // WebPlot onto the same canvas.
+      if (held.released) {
+        freePlotter(plot);
+      }
       return plot;
     });
     held.promise = promise;
@@ -59,6 +68,10 @@ export function plotterFor(node: HTMLCanvasElement): Promise<Plotter> {
         plotters.delete(node);
       }
     });
+  } else {
+    // A pending create that was released behind our back is still this
+    // canvas's one WebPlot — reclaim it rather than spawning a second.
+    entry.released = false;
   }
   return entry.promise;
 }
@@ -100,10 +113,18 @@ export function freePlotter(plot: Plotter): void {
 
 export function releasePlotter(node: HTMLCanvasElement): void {
   const entry = plotters.get(node);
-  if (entry != null) {
-    plotters.delete(node);
-    entry.promise.then((plot) => freePlotter(plot)).catch(() => {});
+  if (entry == null) {
+    return;
   }
+  if (entry.plot == null) {
+    // Create still in flight — deleting the entry here would let a remount
+    // start a second WebPlot on the same canvas. Keep it marked released;
+    // the create chain frees the plot if nobody reclaims it first.
+    entry.released = true;
+    return;
+  }
+  plotters.delete(node);
+  entry.promise.then((plot) => freePlotter(plot)).catch(() => {});
 }
 
 export function parseColor(value: string): [number, number, number, number] {
