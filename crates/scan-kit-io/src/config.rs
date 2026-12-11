@@ -1019,12 +1019,20 @@ fn session_config_dir(data_dir: &str, session_id: &str) -> Option<PathBuf> {
 }
 
 fn session_present(root: &Path, session_id: &str) -> bool {
-    discover::read_session_file(root, session_id, "input_map.csv").is_some()
-        || discover::read_session_file(root, session_id, "spot_data.csv").is_some()
-        // Timeslice files live under layer-N/run-M/, not the root —
-        // a session holding only nested timeslices is still present.
-        || !discover::list_timeslice_paths(&discover::session_directory(root, session_id))
-            .is_empty()
+    // Err is present-but-unreadable, never absence — a faulted probe must
+    // not emit a false "session not found".
+    for name in ["input_map.csv", "spot_data.csv"] {
+        match discover::try_read_session_file(root, session_id, name) {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) => {}
+        }
+    }
+    // Timeslice files live under layer-N/run-M/, not the root —
+    // a session holding only nested timeslices is still present.
+    // ponytail: list_timeslice_paths cannot tell a walk fault from an empty
+    // session — a timeslice-only session behind a read_dir error still reads
+    // absent. Thread the walk's failed flag through if that shows up.
+    !discover::list_timeslice_paths(&discover::session_directory(root, session_id)).is_empty()
 }
 
 const MAX_WALK_DEPTH: usize = 32;
@@ -1521,6 +1529,27 @@ mod tests {
         assert_eq!(walk_files(&source).unwrap().len(), 1);
         copy_tree(&source, &root.join("dest"), 0).unwrap();
         assert!(!root.join("dest/linked/secret/leak.xml").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unreadable_session_archive_is_present_not_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-present-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // A faulted probe must not emit a false "session not found".
+        let bad = root.join("sess.zip");
+        fs::write(&bad, b"not a zip archive at all").unwrap();
+        assert!(session_present(&bad, "sess"));
+        // A readable store without the session's files is genuinely absent.
+        assert!(!session_present(&root, "sess"));
         let _ = fs::remove_dir_all(&root);
     }
 

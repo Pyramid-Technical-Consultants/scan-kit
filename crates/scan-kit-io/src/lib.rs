@@ -1296,6 +1296,11 @@ pub fn index_library(
             let done = (cached_count + hydrated).min(total);
             let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
                 last_preview = Instant::now();
+                // ponytail: preview rows keep raw session_id folder names —
+                // catalog_key dedup needs every library's rows in publish
+                // order, which a mid-hydration preview doesn't have. The
+                // driveTask callback ignores previews; a future consumer
+                // must re-key through the published catalog, not these ids.
                 Some(store::locked(|| {
                     Ok(json!({
                         "root": root,
@@ -1332,6 +1337,7 @@ pub fn index_library(
             let done = (cached_count + hydrated).min(total);
             let preview = if done < total && last_preview.elapsed() >= Duration::from_millis(250) {
                 last_preview = Instant::now();
+                // Same raw-session_id caveat as the local branch above.
                 Some(store::locked(|| {
                     Ok(json!({
                         "root": root,

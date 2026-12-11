@@ -935,6 +935,9 @@ fn open_frames(root: &Path, session: &str, family: Family) -> Option<Arc<Frames>
     let map = map_sheet(root, session);
     let energies = unique_seen(column(&map, "energy", &[]));
     let (kind, keep) = family_parse(family);
+    // ponytail: timeslice read faults still surface as empty frames — walk
+    // and archive errors are not threaded through the frame/table caches,
+    // so a corrupt session reads as missing columns, not a read error.
     let (layers, sheets) = if key.dir.is_dir() {
         let listed = discover::list_timeslice_paths(&key.dir);
         if listed.is_empty() {
@@ -4854,6 +4857,9 @@ struct Tail {
     /// Read buffers, moved in. A later family joins them. The first family does not copy.
     pieces: Vec<Arc<Vec<u8>>>,
     joined: Option<Arc<Vec<u8>>>,
+    /// Record bytes held back because the chunk ended inside a quoted cell.
+    /// Prepended to the next chunk so the record parses whole.
+    pending: Vec<u8>,
 }
 
 struct FileWindow {
@@ -5029,6 +5035,7 @@ fn empty_tail(stamp: u128) -> Tail {
         file: None,
         pieces: Vec::new(),
         joined: None,
+        pending: Vec::new(),
     }
 }
 
@@ -5607,12 +5614,33 @@ fn fold_window(tail: &mut Tail, chunk: Vec<u8>, pred: fn(&str) -> bool, file_eof
     } else {
         &stored[end..]
     };
+    // A chunk boundary can land inside a quoted cell — its `\n`s are cell
+    // text, not record breaks. Hold the unterminated tail for the next
+    // chunk instead of publishing it split across two rows.
+    let mut held = Vec::new();
+    let body: &[u8] = if tail.pending.is_empty() {
+        body
+    } else {
+        held.extend_from_slice(&tail.pending);
+        held.extend_from_slice(body);
+        tail.pending.clear();
+        &held
+    };
     let text = String::from_utf8_lossy(body);
+    let text = text.as_ref();
+    let hold = if file_eof {
+        None
+    } else {
+        unterminated_record_start(text)
+    };
     let extra = sheet_from(
         layout.names,
-        slots_from_body(text.as_ref(), &layout.kinds),
+        slots_from_body(&text[..hold.unwrap_or(text.len())], &layout.kinds),
         layout.block,
     );
+    if let Some(at) = hold {
+        tail.pending.extend_from_slice(&text.as_bytes()[at..]);
+    }
     tail.rows += finished_rows(&extra);
     extend_shared(&mut tail.sheet, &extra);
     tail.cursor += len;
@@ -5767,16 +5795,32 @@ fn body_parts(body: &str) -> Vec<&str> {
     let bytes = body.as_bytes();
     let mut starts = vec![0usize];
     let step = body.len() / workers;
-    for index in 1..workers {
-        let mut at = index * step;
-        while at < bytes.len() && bytes[at] != b'\n' {
-            at += 1;
+    if body.contains('"') {
+        // A `\n` inside a quoted cell is cell text — splitting there opens
+        // the next part mid-record. Land each start on a record boundary.
+        let mut pos = 0usize;
+        let mut index = 1usize;
+        while index < workers && pos < bytes.len() {
+            if pos >= index * step {
+                if pos > *starts.last().unwrap_or(&0) {
+                    starts.push(pos);
+                }
+                index += 1;
+            }
+            pos = scan_record(bytes, pos).0;
         }
-        if at < bytes.len() {
-            at += 1;
-        }
-        if at > *starts.last().unwrap_or(&0) && at < bytes.len() {
-            starts.push(at);
+    } else {
+        for index in 1..workers {
+            let mut at = index * step;
+            while at < bytes.len() && bytes[at] != b'\n' {
+                at += 1;
+            }
+            if at < bytes.len() {
+                at += 1;
+            }
+            if at > *starts.last().unwrap_or(&0) && at < bytes.len() {
+                starts.push(at);
+            }
         }
     }
     let mut parts = Vec::new();
@@ -5881,20 +5925,123 @@ fn clear_slots(slots: &mut [Slot]) {
     }
 }
 
+/// End (just past the `\n`) of the CSV record starting at `start`, and
+/// whether the input ended inside an unclosed quote. Quote rules match
+/// `next_cell`: `"` opens a cell only at a cell start, `""` inside quotes is
+/// an escaped quote, and a `\n` inside quotes is cell text, not a record
+/// break.
+fn scan_record(bytes: &[u8], start: usize) -> (usize, bool) {
+    let mut i = start;
+    // `cell` is a cell start, where `"` opens a quoted cell; `junk` is past
+    // a closing quote, skipped to the next `,` the way next_cell does.
+    let mut cell = true;
+    let mut quoted = false;
+    let mut junk = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quoted {
+            if byte == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                quoted = false;
+                junk = true;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'\n' {
+            return (i + 1, false);
+        }
+        if junk {
+            if byte == b',' {
+                junk = false;
+                cell = true;
+            }
+            i += 1;
+            continue;
+        }
+        if cell {
+            cell = false;
+            if byte == b'"' {
+                quoted = true;
+                i += 1;
+                continue;
+            }
+        }
+        if byte == b',' {
+            cell = true;
+        }
+        i += 1;
+    }
+    (bytes.len(), quoted)
+}
+
+/// One CSV record per item — the physical lines `str::lines` yields, except
+/// a `\n` inside an unclosed quote joins the record instead of ending it.
+/// The record's line ending is not included.
+fn records(body: &str) -> impl Iterator<Item = &str> + '_ {
+    let mut rest = body;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        // `"` is the only byte that can keep a record open past its line
+        // break — a line without one ends at its `\n`.
+        let line_end = rest.find('\n').map(|at| at + 1).unwrap_or(rest.len());
+        let end = if rest[..line_end].contains('"') {
+            scan_record(bytes, 0).0
+        } else {
+            line_end
+        };
+        let mut content_end = end;
+        if content_end > 0 && bytes[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        if content_end > 0 && bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        let record = &rest[..content_end];
+        rest = &rest[end..];
+        Some(record)
+    })
+}
+
+/// Where the last record starts when `body` ends inside an unclosed quote —
+/// the bytes a streaming reader holds for the next chunk. `None` when the
+/// body ends on a record boundary.
+fn unterminated_record_start(body: &str) -> Option<usize> {
+    if !body.contains('"') {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (end, open) = scan_record(bytes, pos);
+        if open {
+            return Some(pos);
+        }
+        pos = end;
+    }
+    None
+}
+
 fn fill_rows_general(body: &str, slots: &mut [Slot]) {
     let mut seen = vec![0u32; slots.len()];
     let mut row = 1u32;
-    for line in body.lines() {
-        if line.trim().is_empty() {
+    for record in records(body) {
+        if record.trim().is_empty() {
             continue;
         }
         let mut cursor = 0usize;
         let mut index = 0usize;
         while index < slots.len() {
-            let Some((start, end, next)) = next_cell(line, cursor) else {
+            let Some((start, end, next)) = next_cell(record, cursor) else {
                 break;
             };
-            push_cell(&mut slots[index], line, start, end);
+            push_cell(&mut slots[index], record, start, end);
             seen[index] = row;
             index += 1;
             if next <= cursor {
@@ -6560,6 +6707,63 @@ b,2
         assert!(quoted.num["dose"][1].is_nan());
         let (names, _, _) = header_schema(r#""spot ""A""",dose"#, &|_| true);
         assert_eq!(names[0].as_deref(), Some(r#"spot "A""#));
+    }
+
+    #[test]
+    fn a_quoted_cell_keeps_its_embedded_newlines_in_one_record() {
+        // RFC-4180: a `\n` inside quotes is cell text. Splitting on every
+        // physical line used to publish the continuation as a phantom row
+        // and shift every later column.
+        let sheet = read_sheet(
+            b"name,note,x\nalpha,\"line one\nline two\",7\nbeta,\"say \"\"hi\"\"\nthere\",8\n",
+        );
+        assert_eq!(sheet.num["x"], vec![7.0, 8.0]);
+        assert_eq!(sheet.num["name"].len(), 2);
+        assert_eq!(sheet.num["note"].len(), 2);
+    }
+
+    #[test]
+    fn a_quoted_cell_spanning_a_parallel_split_stays_one_record() {
+        // body_parts must not cut inside a quoted cell — a split on the
+        // cell's embedded `\n` opens the next part mid-record. The cell
+        // covers the middle of the body so every worker count puts a split
+        // inside it.
+        let pre = "1,2,3\n".repeat(80_000);
+        let cell = format!("\"{}\"", "y\n".repeat(1_800_000));
+        let mut text = String::from("a,b,c\n");
+        text.push_str(&pre);
+        text.push_str("9,");
+        text.push_str(&cell);
+        text.push_str(",8\n");
+        text.push_str(&pre);
+        assert!(text.len() > PARALLEL_BYTES);
+        let sheet = read_sheet(text.as_bytes());
+        let rows = 2 * 80_000 + 1;
+        assert_eq!(sheet.num["a"].len(), rows);
+        assert_eq!(sheet.num["a"][80_000], 9.0);
+        assert_eq!(sheet.num["c"][80_000], 8.0);
+        assert_eq!(sheet.num["b"].len(), rows);
+    }
+
+    #[test]
+    fn a_chunk_ending_inside_a_quoted_cell_holds_the_record_for_the_next_chunk() {
+        // The incremental reader counts physical `\n`s — one can land inside
+        // a quoted cell. The unterminated tail waits for the next chunk
+        // instead of publishing a phantom row.
+        let mut tail = empty_tail(0);
+        fold_window(&mut tail, b"a,b\n1,\"x\n".to_vec(), |_| true, false);
+        assert_eq!(tail.rows, 0, "the split record is held, not parsed");
+        fold_window(&mut tail, b"y\",2\n3,4\n".to_vec(), |_| true, true);
+        assert_eq!(tail.rows, 2);
+        assert_eq!(
+            tail.sheet.num.get("a").map(Vec::as_slice),
+            Some([1.0, 3.0].as_slice())
+        );
+        // The held record is `1,"x\ny",2` — b is the quoted text cell
+        // (non-numeric), and the trailing `2` has no third column.
+        let b = tail.sheet.num.get("b").map(Vec::as_slice).unwrap();
+        assert!(b[0].is_nan());
+        assert_eq!(b[1], 4.0);
     }
 
     #[test]
