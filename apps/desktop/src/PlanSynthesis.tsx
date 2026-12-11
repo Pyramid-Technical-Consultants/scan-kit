@@ -478,14 +478,15 @@ export function PlanSynthesis() {
               <ButtonSegmentGroup
                 orientation="vertical"
                 label="Template"
+                emitId
                 options={catalog.templates.map((item) => ({
                   id: item.id,
                   label: item.name,
                   detail: item.description,
                 }))}
                 value={template.id}
-                onChange={(name) => {
-                  const next = catalog.templates.find((item) => item.name === name);
+                onChange={(picked) => {
+                  const next = catalog.templates.find((item) => item.id === picked);
                   if (next != null) {
                     selectTemplate(next.id);
                   }

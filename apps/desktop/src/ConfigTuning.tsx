@@ -231,8 +231,14 @@ export function ConfigTuning({
   const workflow = catalog?.workflows.find((item) => item.id === workflowId) ?? catalog?.workflows[0];
   const picksSessions = workflow?.sessions === true;
   const sessionIds = useMemo(
-    () => selectedIds.filter((id) => !excluded.includes(stableKeys.get(id) ?? id)),
-    [excluded, selectedIds, stableKeys],
+    // Exclusions only apply when the workflow picks sessions — a leftover
+    // exclusion from a sessions workflow would otherwise drop ids here and
+    // change which config opens via anchorId.
+    () =>
+      picksSessions
+        ? selectedIds.filter((id) => !excluded.includes(stableKeys.get(id) ?? id))
+        : selectedIds,
+    [excluded, picksSessions, selectedIds, stableKeys],
   );
   // An exclusion of a no-longer-selected session must not linger — the view
   // is kept mounted, so a re-selected id would arrive still excluded.
@@ -866,6 +872,7 @@ export function ConfigTuning({
               <FormTree
                 nodes={form.nodes}
                 hideUnused={hideUnused}
+                disabled={busy || opening}
                 onField={changeField}
                 onCell={changeCell}
               />
@@ -950,14 +957,15 @@ export function ConfigTuning({
             <ButtonSegmentGroup
               orientation="vertical"
               label="Workflow"
+              emitId
               options={(catalog?.workflows ?? []).map((item) => ({
                 id: item.id,
                 label: item.name,
                 detail: item.description,
               }))}
               value={workflow?.id ?? ""}
-              onChange={(name) => {
-                const next = catalog?.workflows.find((item) => item.name === name);
+              onChange={(picked) => {
+                const next = catalog?.workflows.find((item) => item.id === picked);
                 if (next == null) {
                   return;
                 }

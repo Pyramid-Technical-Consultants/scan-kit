@@ -96,6 +96,75 @@ it("presses Monte Carlo and reports that label", () => {
   expect(monteCarlo()?.getAttribute("aria-pressed")).toBe("true");
 });
 
+it("reports the option id when emitId is set", () => {
+  // Callers whose value is the id (workflows, templates) must not have to
+  // map the emitted label back — a label that is not the id would resolve
+  // to the wrong record or none at all.
+  const host = document.createElement("div");
+  document.body.append(host);
+  const chosen: string[] = [];
+  function Harness() {
+    const [value, setValue] = useState("wf-a");
+    return (
+      <ButtonSegmentGroup
+        emitId
+        options={[
+          { id: "wf-a", label: "First Workflow" },
+          { id: "wf-b", label: "Second Workflow" },
+        ]}
+        value={value}
+        onChange={(next) => {
+          chosen.push(next);
+          setValue(next);
+        }}
+      />
+    );
+  }
+  act(() => {
+    root = createRoot(host);
+    root.render(<Harness />);
+  });
+  const other = () =>
+    [...host.querySelectorAll("button")].find((node) => node.textContent?.includes("Second Workflow"));
+  act(() => {
+    other()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  expect(chosen).toEqual(["wf-b"]);
+});
+
+it("falls back to the label when the picked option has no id", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const chosen: string[] = [];
+  function Harness() {
+    const [value, setValue] = useState("a");
+    return (
+      <ButtonSegmentGroup
+        emitId
+        options={[
+          { id: "a", label: "Alpha" },
+          { label: "Beta" },
+        ]}
+        value={value}
+        onChange={(next) => {
+          chosen.push(next);
+          setValue(next);
+        }}
+      />
+    );
+  }
+  act(() => {
+    root = createRoot(host);
+    root.render(<Harness />);
+  });
+  const beta = () =>
+    [...host.querySelectorAll("button")].find((node) => node.textContent?.includes("Beta"));
+  act(() => {
+    beta()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  expect(chosen).toEqual(["Beta"]);
+});
+
 it("uses the compact select height and corner radius", () => {
   const host = render("Both");
   const group = host.querySelector("[data-slot='toggle-group']");

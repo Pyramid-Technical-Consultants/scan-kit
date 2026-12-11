@@ -491,3 +491,130 @@ it("does not stack a save dialog on an open browse dialog", async () => {
     openMock.mockReset();
   }
 });
+
+// changeField/changeCell drop edits while busy || opening — the inputs must
+// look disabled too, or the user types into a void.
+it("disables the config form while a browse dialog owns the file", async () => {
+  const dialog = await import("@tauri-apps/plugin-dialog");
+  const openMock = vi.mocked(dialog.open);
+  let release: (() => void) | null = null;
+  openMock.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve(null);
+      }),
+  );
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      );
+    });
+    // Wait for the auto-open to load devices.xml — the form fields appear.
+    const formInputs = () => [
+      ...(document.querySelector("[data-form-scroll]")?.querySelectorAll("input") ?? []),
+    ];
+    for (let spin = 0; spin < 30 && formInputs().length === 0; spin += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    expect(formInputs().length).toBeGreaterThan(0);
+    expect(formInputs().every((input) => !(input as HTMLInputElement).disabled)).toBe(true);
+
+    const browse = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Browse");
+    await act(async () => {
+      browse?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    // busy arms with the dialog — every form control must look disabled.
+    expect(formInputs().every((input) => (input as HTMLInputElement).disabled)).toBe(true);
+    await act(async () => {
+      release?.();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(formInputs().every((input) => !(input as HTMLInputElement).disabled)).toBe(true);
+  } finally {
+    openMock.mockReset();
+  }
+});
+
+// A leftover exclusion from a sessions workflow must not filter sessionIds
+// (and so the config anchor) when the picked workflow does not use sessions.
+it("ignores leftover session exclusions when the workflow does not pick sessions", async () => {
+  const original = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_config_catalog") {
+      const catalog = (await original?.(command, args)) as { workflows: Array<Record<string, unknown>> };
+      return {
+        ...catalog,
+        workflows: [
+          ...catalog.workflows,
+          {
+            id: "plain_tune",
+            name: "Plain Tune",
+            description: "Tunes without picking sessions",
+            sessions: false,
+            params: [],
+          },
+        ],
+      };
+    }
+    return await original?.(command, args);
+  });
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <ConfigTuning
+          active
+          folder="C:/data"
+          sessions={[
+            { id: "sess", note: "" },
+            { id: "other", note: "" },
+          ]}
+          selectedIds={["sess", "other"]}
+        />,
+      );
+    });
+    const opens = () =>
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === "scan_kit_config_open")
+        .map(([, args]) => (args as { sessionId?: string } | undefined)?.sessionId);
+    const settle = async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    };
+    // The anchor is the first selected session.
+    await settle();
+    expect(opens()[opens().length - 1]).toBe("sess");
+    // Exclude the anchor — the sessions workflow re-anchors on "other".
+    await act(async () => {
+      document.querySelector("[aria-label='Include sess']")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await settle();
+    expect(opens()[opens().length - 1]).toBe("other");
+    // A workflow that does not pick sessions must ignore the exclusion —
+    // the anchor returns to the first selected session.
+    const plain = [...document.body.querySelectorAll("button")].find((item) =>
+      item.textContent?.includes("Plain Tune"),
+    );
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await settle();
+    expect(opens()[opens().length - 1]).toBe("sess");
+  } finally {
+    if (original != null) {
+      vi.mocked(invoke).mockImplementation(original);
+    }
+  }
+});

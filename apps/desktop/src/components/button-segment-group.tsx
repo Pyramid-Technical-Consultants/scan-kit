@@ -39,6 +39,7 @@ export function ButtonSegmentGroup({
   label,
   className,
   orientation = "horizontal",
+  emitId = false,
   onChange,
 }: {
   options: readonly SegmentOption[];
@@ -47,6 +48,9 @@ export function ButtonSegmentGroup({
   label?: string;
   className?: string;
   orientation?: "horizontal" | "vertical";
+  // Emit the option's id instead of its label when the picked option has
+  // one — callers whose value is the id (not the visible text) need this.
+  emitId?: boolean;
   onChange: (value: string) => void;
 }) {
   const matched = options.find((option) => sameChoice(option, value));
@@ -66,9 +70,15 @@ export function ButtonSegmentGroup({
       value={selected == null ? [] : [selected]}
       onValueChange={(next) => {
         const picked = next.find((item) => item !== selected) ?? next[0];
-        if (picked != null) {
-          onChange(picked);
+        if (picked == null) {
+          return;
         }
+        const option = options.find((item) => optionText(item) === picked);
+        onChange(
+          emitId && option != null && typeof option !== "string" && option.id != null && option.id.length > 0
+            ? option.id
+            : picked,
+        );
       }}
     >
       {options.map((option) => {
