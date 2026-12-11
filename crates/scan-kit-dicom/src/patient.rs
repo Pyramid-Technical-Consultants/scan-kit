@@ -98,6 +98,38 @@ pub struct PatientStudy {
     pub structures_uid: String,
 }
 
+/// Total element/item nodes one parsed dataset may hold, across every
+/// nesting level. The 256 MiB file cap still admits ~33M minimal 8-byte
+/// elements — several GB of `Elem` nodes — while real datasets carry
+/// thousands of elements and tens of items per sequence.
+const MAX_NODES: usize = 4_000_000;
+
+/// Decoded image samples (voxels) one study load may hold at once — the
+/// same bound `stack` applies to the finished volume. Per-file caps bound
+/// one decode, not the accumulation across every file in the folder.
+const MAX_VOXELS: usize = 1 << 28;
+
+/// Decoded spots one plan may carry — the same 1M budget scan-kit's plan
+/// documents use. A spot is ~6x its FL source bytes, so the 256 MiB file
+/// cap alone would still allow ~1.5 GB of spot structs.
+const MAX_SPOTS: usize = 1_000_000;
+
+/// Contours and contour points one structure may carry. RTSTRUCT ROIs are
+/// tens of contours of hundreds of points — the mask rasterizes once per
+/// distinct plane and retains a bitmap per plane, so both counts feed
+/// attacker-sized work and allocations downstream.
+const MAX_STRUCTURE_CONTOURS: usize = 4096;
+const MAX_STRUCTURE_POINTS: usize = 4_000_000;
+
+/// `structure_mask` rasterization ceilings, in addition to the input caps
+/// above: retained plane bitmaps scale with planes×(nx·ny) cells —
+/// `Vec<bool>` spends a byte per cell — and edge-row/fill-column work
+/// with the raster estimate — both reach absurd sizes on a max-extent CT
+/// even under the contour caps. Past these the mask degrades to empty
+/// rather than aborting on the allocation.
+const MAX_MASK_CELLS: usize = 1 << 30;
+const MAX_RASTER_WORK: usize = 1 << 28;
+
 struct Elem {
     tag: u32,
     /// The explicit-VR code, or [0, 0] under implicit VR — the coercion
@@ -136,6 +168,12 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
     // in sorted order — a merged folder can hold more than one patient.
     let mut identities: std::collections::BTreeMap<String, (String, String, String)> =
         std::collections::BTreeMap::new();
+    // Decoded slice samples held per class — per-file caps bound one
+    // decode, not the accumulation before each volume's stack() check
+    // runs. CT and dose get a budget each: a large CT+dose pair that fit
+    // their own volumes before must not fail on the shared sum.
+    let mut decoded_ct = 0usize;
+    let mut decoded_dose = 0usize;
     for file in crate::dicom_files(path)? {
         // Unreadable files and oversized files are loud failures — an I/O
         // error that silently skipped a CT slice would drop it from the
@@ -207,6 +245,10 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
             let (sops, bucket) = ct_by_series.entry(uid).or_default();
             sops.push(text_tag(&elems, tag(0x0008, 0x0018)));
             for slice in image_slices(&elems, 1.0)? {
+                decoded_ct = decoded_ct.saturating_add(slice.values.len());
+                if decoded_ct > MAX_VOXELS {
+                    return Err("decoded CT data exceeds the voxel bound".into());
+                }
                 bucket.push((frame.clone(), slice));
             }
         } else if class == "1.2.840.10008.5.1.4.1.1.481.8" {
@@ -256,6 +298,10 @@ pub fn load_study(path: &Path) -> Result<PatientStudy, String> {
                 return Err(format!("dose units {units:?} are not GY"));
             }
             for slice in image_slices(&elems, scale)? {
+                decoded_dose = decoded_dose.saturating_add(slice.values.len());
+                if decoded_dose > MAX_VOXELS {
+                    return Err("decoded dose data exceeds the voxel bound".into());
+                }
                 dose_slices.push((frame.clone(), slice));
             }
         }
@@ -387,6 +433,7 @@ pub fn read_ion_plan(path: &Path) -> Result<IonPlan, String> {
     }
     let label = text_tag(&elems, tag(0x300A, 0x0002));
     let mut spots = Vec::new();
+    let mut decoded_spots = 0usize;
     let mut plan_index = 0i32;
     let mut treatment_beams = 0;
     for beam in seq(&elems, tag(0x300A, 0x03A2)) {
@@ -433,6 +480,13 @@ pub fn read_ion_plan(path: &Path) -> Result<IonPlan, String> {
             // spot — any other count is corrupt input, like the position map.
             if !size.is_empty() && size.len() != 2 && size.len() != 2 * limit {
                 return Err("scan spot size count does not match the spot count".into());
+            }
+            // The position map bounds `limit` by the element's own bytes,
+            // but decoded spots are ~6x their FL source — count declared
+            // spots against the plan budget, like read_plan does.
+            decoded_spots = decoded_spots.saturating_add(limit);
+            if decoded_spots > MAX_SPOTS {
+                return Err("the plan declares more spots than the spot budget".into());
             }
             // Scan Mode is Type 1C only for MODULATED beams — absent on a
             // MODULATED beam is the loud error read_plan already makes; on a
@@ -1026,7 +1080,7 @@ fn stack(slices: &mut [Slice]) -> Result<CtVolume, String> {
     else {
         return Err("CT volume is too large".into());
     };
-    if voxels > (1 << 28) {
+    if voxels > MAX_VOXELS {
         return Err("CT volume exceeds the voxel bound".into());
     }
     let mut hu = vec![0.0; voxels];
@@ -1103,6 +1157,9 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
         }
     }
     let mut beams = Vec::new();
+    // Declared spots pool across every beam and control point — the file
+    // cap bounds each position map, not their sum.
+    let mut decoded_spots = 0usize;
     for beam in seq(elems, tag(0x300A, 0x03A2)) {
         // SETUP beams are imaging or verification fields — they carry no dose
         // and no meterset, so a plan with setup fields would fail its check.
@@ -1319,6 +1376,14 @@ fn read_plan(elems: &[Elem], frame: String, ct_position: &str) -> Result<Plan, S
                 ));
             }
             let limit = n;
+            // Decoded spots are ~6x their FL source bytes — the file cap
+            // alone would allow ~1.5 GB across the plan's maps.
+            decoded_spots = decoded_spots.saturating_add(limit);
+            if decoded_spots > MAX_SPOTS {
+                return Err(format!(
+                    "beam {number} declares more spots than the {MAX_SPOTS} spot budget"
+                ));
+            }
             if has_weights && weights.len() != limit {
                 return Err(format!(
                     "beam {number}: meterset weights do not match the spot count"
@@ -1485,6 +1550,7 @@ fn read_structures(elems: &[Elem]) -> Result<Vec<Structure>, String> {
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| format!("ROI {number}"));
         let mut contour = Vec::new();
+        let mut points = 0usize;
         for item in seq(roi, tag(0x3006, 0x0040)) {
             // An OPEN_PLANAR item would grow a phantom closing edge in the
             // even-odd test — only closed rings rasterize. A missing tag
@@ -1523,7 +1589,16 @@ fn read_structures(elems: &[Elem]) -> Result<Vec<Structure>, String> {
                 .map(|point| [point[0], point[1], point[2]])
                 .collect();
             if !plane.is_empty() {
+                points += plane.len();
                 contour.push(plane);
+                // Bound both attacker-sized counts at the input — the mask
+                // cost grows with contours (planes) and points.
+                if contour.len() > MAX_STRUCTURE_CONTOURS {
+                    return Err("a structure declares too many contours".into());
+                }
+                if points > MAX_STRUCTURE_POINTS {
+                    return Err("a structure declares too many contour points".into());
+                }
             }
         }
         if !contour.is_empty() {
@@ -1636,6 +1711,13 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     let mut planes: Vec<(f32, Vec<&Vec<[f32; 3]>>)> = Vec::new();
     let mut plane_lo = f32::INFINITY;
     let mut plane_hi = f32::NEG_INFINITY;
+    // Rasterize work estimate, in two parts: edge scans visit the voxel
+    // rows each edge's y extent covers (points × row-span, clamped to the
+    // image), and the fill+stamp passes cost ~2 × xy per plane — pooled
+    // intersections can pair across coplanar contours, so per-contour x
+    // extents would undercount the fill. Skipped (straddling) contours
+    // cost nothing downstream and stay out of the estimate.
+    let mut raster_work = 0usize;
     for contour in &structure.contour {
         let Some(z0) = contour.first().map(|point| point[2]) else {
             continue;
@@ -1650,6 +1732,17 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
         }
         plane_lo = plane_lo.min(z0);
         plane_hi = plane_hi.max(z0);
+        let (y_lo, y_hi) = contour
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[1]), hi.max(p[1]))
+            });
+        // spacing is validated positive but can be denormal-tiny — the
+        // float→int cast saturates, and +3 must not wrap it back small.
+        let rows = (((y_hi - y_lo) / ct.spacing[1]).ceil() as usize)
+            .saturating_add(3)
+            .min(ny);
+        raster_work = raster_work.saturating_add(contour.len().saturating_mul(rows));
         match planes.iter_mut().find(|(z, _)| (z0 - *z).abs() <= tol) {
             Some((_, group)) => group.push(contour),
             None => planes.push((z0, vec![contour])),
@@ -1668,6 +1761,24 @@ pub fn structure_mask(study: &PatientStudy, structure: &Structure) -> Mask {
     // across the whole group. A voxel is inside a span when its center x is
     // in [lo, hi), the fill rule the ray-cast parity implies.
     let xy = nx * ny;
+    // The fill's row-pair spans and the stamp both cost ~xy per plane —
+    // charge them into the work estimate (edge scans were counted per
+    // contour above).
+    raster_work = raster_work.saturating_add(planes.len().saturating_mul(xy).saturating_mul(2));
+    // plane_rows retains one xy-bitmap per distinct plane — its size
+    // scales with the CT's extent, which the contour caps cannot see.
+    // Degrade to an empty mask past the ceilings rather than abort on the
+    // allocation.
+    // ponytail: empty-mask degradation silently zeroes this structure's
+    // downstream volume/DVH — upgrade path is a fallible mask API or a
+    // structure-level Err surfaced through load_study.
+    if planes.len().saturating_mul(xy) > MAX_MASK_CELLS || raster_work > MAX_RASTER_WORK {
+        return Mask {
+            voxels: mask,
+            lo,
+            hi,
+        };
+    }
     let rasterize = |group: &[&Vec<[f32; 3]>]| -> (Vec<bool>, Option<([usize; 2], [usize; 2])>) {
         let mut hits: Vec<Vec<f32>> = vec![Vec::new(); ny];
         for contour in group {
@@ -1932,7 +2043,8 @@ fn tag(group: u16, element: u16) -> u32 {
 
 fn parse_file(bytes: &[u8]) -> Result<Vec<Elem>, String> {
     let (offset, implicit) = crate::dataset_offset(bytes);
-    let elems = parse_dataset_mode(&bytes[offset..], implicit?, 0)?;
+    let mut nodes = 0usize;
+    let elems = parse_dataset_mode(&bytes[offset..], implicit?, 0, &mut nodes)?;
     check_charset(&elems)?;
     Ok(elems)
 }
@@ -1959,10 +2071,16 @@ fn check_charset(elems: &[Elem]) -> Result<(), String> {
 
 #[cfg(test)]
 fn parse_dataset(bytes: &[u8]) -> Result<Vec<Elem>, String> {
-    parse_dataset_mode(bytes, false, 0)
+    let mut nodes = 0;
+    parse_dataset_mode(bytes, false, 0, &mut nodes)
 }
 
-fn parse_dataset_mode(bytes: &[u8], implicit: bool, depth: u32) -> Result<Vec<Elem>, String> {
+fn parse_dataset_mode(
+    bytes: &[u8],
+    implicit: bool,
+    depth: u32,
+    nodes: &mut usize,
+) -> Result<Vec<Elem>, String> {
     let mut elems = Vec::new();
     // HashSet lookup — a per-element linear scan is O(n^2) on crafted input.
     let mut seen = std::collections::HashSet::new();
@@ -2038,12 +2156,12 @@ fn parse_dataset_mode(bytes: &[u8], implicit: bool, depth: u32) -> Result<Vec<El
         // is present a failed parse is a corrupt sequence, not plain bytes
         // that happen to share it — demoting would silently empty the SQ.
         let (items, seq) = if !implicit && vr == *b"SQ" {
-            (parse_items(value, false, depth + 1)?, true)
+            (parse_items(value, false, depth + 1, nodes)?, true)
         } else if (implicit || vr == *b"UN")
             && tag(group, element) != tag(0x7FE0, 0x0010)
             && looks_like_items(value)?
         {
-            (parse_items(value, implicit, depth + 1)?, true)
+            (parse_items(value, implicit, depth + 1, nodes)?, true)
         } else {
             (Vec::new(), false)
         };
@@ -2051,6 +2169,12 @@ fn parse_dataset_mode(bytes: &[u8], implicit: bool, depth: u32) -> Result<Vec<El
             return Err(format!(
                 "duplicate tag ({group:04X},{element:04X}) in one dataset"
             ));
+        }
+        // Every pushed Elem is a heap node — count them against the shared
+        // budget before allocating, like the depth ceiling on sequences.
+        *nodes += 1;
+        if *nodes > MAX_NODES {
+            return Err("the dataset has too many elements".into());
         }
         elems.push(Elem {
             tag: tag(group, element),
@@ -2086,7 +2210,12 @@ fn looks_like_items(value: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
-fn parse_items(bytes: &[u8], implicit: bool, depth: u32) -> Result<Vec<Vec<Elem>>, String> {
+fn parse_items(
+    bytes: &[u8],
+    implicit: bool,
+    depth: u32,
+    nodes: &mut usize,
+) -> Result<Vec<Vec<Elem>>, String> {
     // Defined-length SQs nest ~20 bytes per level — a hostile file can
     // recurse tens of thousands deep and overflow the stack before any
     // recoverable Err. Same ceiling as xml_dom.
@@ -2123,7 +2252,18 @@ fn parse_items(bytes: &[u8], implicit: bool, depth: u32) -> Result<Vec<Vec<Elem>
         if end > bytes.len() {
             return Err("a sequence item is short".into());
         }
-        items.push(parse_dataset_mode(&bytes[start..end], implicit, depth)?);
+        // An item is a Vec<Elem> allocation of its own — it spends the same
+        // node budget as the elements inside it.
+        *nodes += 1;
+        if *nodes > MAX_NODES {
+            return Err("a sequence has too many items".into());
+        }
+        items.push(parse_dataset_mode(
+            &bytes[start..end],
+            implicit,
+            depth,
+            nodes,
+        )?);
         cursor = end;
     }
     // Same tail rule as parse_dataset_mode — a defined-length SQ that ends
@@ -4167,6 +4307,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dataset_past_the_node_budget_errors_instead_of_allocating() {
+        // ~8-byte explicit elements — the 256 MiB file cap would otherwise
+        // materialize ~33M Elem nodes (~2 GB). Distinct tags dodge the
+        // duplicate-tag check so the node budget is what fires.
+        let mut bytes = Vec::with_capacity((MAX_NODES + 1) * 8);
+        for i in 0..=MAX_NODES {
+            bytes.extend_from_slice(&((i >> 16) as u16).to_le_bytes());
+            bytes.extend_from_slice(&(i as u16).to_le_bytes());
+            bytes.extend_from_slice(b"LO");
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut nodes = 0;
+        let err = match parse_dataset_mode(&bytes, false, 0, &mut nodes) {
+            Err(err) => err,
+            Ok(_) => panic!("the node budget must fire"),
+        };
+        assert!(err.contains("elements"), "{err}");
+    }
+
+    #[test]
     fn sequence_nesting_has_a_ceiling() {
         // 300 nested defined-length sequences — explicit VR element +
         // item wrapper per level — must Err, not overflow the stack.
@@ -4182,7 +4342,8 @@ mod tests {
             level.extend_from_slice(&inner);
             inner = level;
         }
-        let err = match parse_dataset_mode(&inner, false, 0) {
+        let mut nodes = 0;
+        let err = match parse_dataset_mode(&inner, false, 0, &mut nodes) {
             Err(err) => err,
             Ok(_) => panic!("nesting must fail past the depth cap"),
         };
@@ -4508,12 +4669,13 @@ mod tests {
         let mut bytes = vec![0xFE, 0xFF, 0x00, 0xE0];
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&[0xFE, 0xFF, 0x00]); // half an item header
-        assert!(parse_items(&bytes, true, 0).is_err());
+        let mut nodes = 0;
+        assert!(parse_items(&bytes, true, 0, &mut nodes).is_err());
         // An all-zero tail stays tolerated padding.
         let mut padded = vec![0xFE, 0xFF, 0x00, 0xE0];
         padded.extend_from_slice(&0u32.to_le_bytes());
         padded.extend_from_slice(&[0, 0, 0]);
-        assert!(parse_items(&padded, true, 0).is_ok());
+        assert!(parse_items(&padded, true, 0, &mut nodes).is_ok());
     }
 
     #[test]
@@ -4605,11 +4767,12 @@ mod tests {
         iv(&mut bytes, 0x0008, 0x0016, &even("1.2"));
         let mut junk = bytes.clone();
         junk.extend_from_slice(&[0x10, 0x00, 0x20]);
-        assert!(parse_dataset_mode(&junk, true, 0).is_err());
+        let mut nodes = 0;
+        assert!(parse_dataset_mode(&junk, true, 0, &mut nodes).is_err());
         // Zero padding after the last element is tolerated.
         let mut padded = bytes;
         padded.extend_from_slice(&[0; 5]);
-        assert!(parse_dataset_mode(&padded, true, 0).is_ok());
+        assert!(parse_dataset_mode(&padded, true, 0, &mut nodes).is_ok());
     }
 
     #[test]
@@ -4860,5 +5023,115 @@ mod tests {
         let parsed = read_plan(&parse_dataset(&plan).unwrap(), "f".into(), "HFS").unwrap();
         assert!((parsed.beams[0].spots[0].spot_size_mm - 4.0).abs() < 1e-4);
         assert!((parsed.beams[0].spots[1].spot_size_mm - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_structure_past_the_contour_budget_is_an_error() {
+        // RTSTRUCT ROIs are tens of contours — thousands is already
+        // generous. Each minimal contour is a 3-point ring so only the
+        // count trips the cap.
+        let mut items = Vec::new();
+        for _ in 0..=MAX_STRUCTURE_CONTOURS {
+            let mut item = Vec::new();
+            ds(&mut item, 0x3006, 0x0050, &[0.0; 9]).unwrap();
+            items.push(item);
+        }
+        let mut roi = Vec::new();
+        sq(&mut roi, 0x3006, 0x0040, &items).unwrap();
+        let mut bytes = Vec::new();
+        sq(&mut bytes, 0x3006, 0x0039, &[roi]).unwrap();
+        let elems = parse_dataset(&bytes).unwrap();
+        let err = read_structures(&elems).unwrap_err();
+        assert!(err.contains("contours"), "{err}");
+    }
+
+    #[test]
+    fn a_structure_past_the_point_budget_is_an_error() {
+        // One ContourData element holds the whole budget's worth of points.
+        // OD doubles keep the fixture buildable — zeroed bytes decode as
+        // 0.0, finite and on the xyz grid.
+        let floats = (MAX_STRUCTURE_POINTS + 1) * 3;
+        let mut item = Vec::new();
+        push_elem(&mut item, 0x3006, 0x0050, b"OD", &vec![0u8; floats * 8]).unwrap();
+        let mut roi = Vec::new();
+        sq(&mut roi, 0x3006, 0x0040, &[item]).unwrap();
+        let mut bytes = Vec::new();
+        sq(&mut bytes, 0x3006, 0x0039, &[roi]).unwrap();
+        let elems = parse_dataset(&bytes).unwrap();
+        let err = read_structures(&elems).unwrap_err();
+        assert!(err.contains("points"), "{err}");
+    }
+
+    #[test]
+    fn a_plan_past_the_spot_budget_is_an_error() {
+        // Decoded spots run ~6x their source bytes — the file cap bounds
+        // each position map, not their sum across control points. The
+        // budget must fire before the spot loop allocates them.
+        let mut ref_beam = Vec::new();
+        is(&mut ref_beam, 0x300C, 0x0006, 1).unwrap();
+        ds(&mut ref_beam, 0x300A, 0x0086, &[10.0]).unwrap();
+        let mut group = Vec::new();
+        is(&mut group, 0x300A, 0x0078, 1).unwrap();
+        sq(&mut group, 0x300C, 0x0004, &[ref_beam]).unwrap();
+        let mut cp = Vec::new();
+        ds(&mut cp, 0x300A, 0x0114, &[100.0]).unwrap();
+        ds(&mut cp, 0x300A, 0x011E, &[0.0]).unwrap();
+        ds(&mut cp, 0x300A, 0x0122, &[0.0]).unwrap();
+        ds(&mut cp, 0x300A, 0x012C, &[0.0, 0.0, 0.0]).unwrap();
+        is(&mut cp, 0x300A, 0x0392, (MAX_SPOTS + 1) as i32).unwrap();
+        // OF carries the 2n position map as raw f32 — zeroed bytes decode
+        // as finite 0.0 pairs, so only the declared count matters.
+        push_elem(
+            &mut cp,
+            0x300A,
+            0x0394,
+            b"OF",
+            &vec![0u8; (MAX_SPOTS + 1) * 2 * 4],
+        )
+        .unwrap();
+        let mut beam = Vec::new();
+        is(&mut beam, 0x300A, 0x00C0, 1).unwrap();
+        ds(&mut beam, 0x300A, 0x010E, &[1.0]).unwrap();
+        is(&mut beam, 0x300C, 0x006A, 1).unwrap();
+        sq(&mut beam, 0x300A, 0x03A8, &[cp]).unwrap();
+        let mut plan = Vec::new();
+        sq(&mut plan, 0x300A, 0x0070, &[group]).unwrap();
+        sq(&mut plan, 0x300A, 0x03A2, &[beam]).unwrap();
+        let err = read_plan(&parse_dataset(&plan).unwrap(), "f".into(), "HFS")
+            .err()
+            .unwrap();
+        assert!(err.contains("spot budget"), "{err}");
+    }
+
+    #[test]
+    fn decoded_slices_across_files_share_the_voxel_budget() {
+        // Two series of 12000x12000 8-bit single frames — 144M samples
+        // each. Either alone stacks under the 1<<28 voxel bound; decoded
+        // together they must not both sit in memory waiting for stack().
+        let root = std::env::temp_dir().join(format!("scan-kit-voxcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, series) in [("a.dcm", "1.2.3.1"), ("b.dcm", "1.2.3.2")] {
+            let mut bytes = preamble();
+            ui(&mut bytes, 0x0008, 0x0016, "1.2.840.10008.5.1.4.1.1.2").unwrap();
+            ui(&mut bytes, 0x0008, 0x0018, "1.2.3.4.5").unwrap();
+            cs(&mut bytes, 0x0008, 0x0060, "CT").unwrap();
+            ui(&mut bytes, 0x0020, 0x000E, series).unwrap();
+            us(&mut bytes, 0x0028, 0x0010, 12000).unwrap();
+            us(&mut bytes, 0x0028, 0x0011, 12000).unwrap();
+            ds(&mut bytes, 0x0028, 0x0030, &[1.0, 1.0]).unwrap();
+            ds(&mut bytes, 0x0020, 0x0032, &[0.0, 0.0, 0.0]).unwrap();
+            us(&mut bytes, 0x0028, 0x0100, 8).unwrap();
+            ob(&mut bytes, 0x7FE0, 0x0010, &vec![0x80u8; 144_000_000]).unwrap();
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        // Without the aggregate cap both files decode and stack() accepts
+        // the winning series — the load must fail at decode time instead.
+        let err = match load_study(&root) {
+            Err(err) => err,
+            Ok(_) => panic!("the voxel budget must fire"),
+        };
+        assert!(err.contains("voxel bound"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

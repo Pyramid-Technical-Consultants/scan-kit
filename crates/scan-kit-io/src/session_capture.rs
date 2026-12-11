@@ -39,6 +39,13 @@ use crate::{runner, tables};
 /// Per-device meta columns that lead every G3 table block.
 const META: [&str; 4] = ["spot_no", "layer_id", "timesliceNumber", "timestamp"];
 
+/// Advisory metadata probes — the device map and per-device session ids —
+/// already degrade to warnings or skipped devices on failure, so each is
+/// bounded on a short deadline: http()'s ~2min exchange budget would stall
+/// the capture behind a peer that accepts TCP but never answers. The table
+/// and log fetches keep the long deadline — they carry the payload.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `/root/config/*.json` storage files copied into `config/nozzle/<DEV>/`.
 const NOZZLE_FILES: [&str; 8] = [
     "accumulation.json",
@@ -120,8 +127,9 @@ fn meta_id(meta: &str) -> String {
 
 /// Read the current session id from the RCI's timeslice table metadata.
 /// `None` when the device has never run a session.
-/// `live_session_id` on a bounded deadline — for the status poll, where an
-/// unresponsive file server must not freeze the health check behind it.
+/// `live_session_id_timed` on a bounded deadline — for the status poll and
+/// connect's advisory read, where an unresponsive file server must not
+/// freeze the caller behind it.
 pub fn live_session_id_timed(host: &str, timeout: Duration) -> Option<String> {
     runner::http_json_timed(
         host,
@@ -131,13 +139,6 @@ pub fn live_session_id_timed(host: &str, timeout: Duration) -> Option<String> {
     .and_then(|value| value.as_str().map(str::to_owned))
     .map(|meta| meta_id(&meta))
     .filter(|id| !id.is_empty())
-}
-
-pub fn live_session_id(host: &str) -> Option<String> {
-    table_io(host, "rci", "timeslice_table", "file_header_meta")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .map(|meta| meta_id(&meta))
-        .filter(|id| !id.is_empty())
 }
 
 /// Enumerate the RCI plus every map-manager device client that has an address.
@@ -152,7 +153,8 @@ fn devices(
         host: rci_host.to_owned(),
         config_target: "/root/config/control/RCI.xml".into(),
     }];
-    let Some(children) = runner::http_json_file(rci_host, "rci/map_manager", "children.json")
+    let Some(children) =
+        runner::http_json_file_timed(rci_host, "rci/map_manager", "children.json", PROBE_TIMEOUT)
     else {
         warnings.push("map_manager did not list device clients".into());
         return Ok(out);
@@ -181,7 +183,7 @@ fn devices(
     for client in names {
         let base = format!("rci/map_manager/{client}");
         let field = |leaf: &str| {
-            runner::http_json_file(rci_host, &format!("{base}/{leaf}"), "value.json")
+            runner::http_json_timed(rci_host, &format!("{base}/{leaf}"), PROBE_TIMEOUT)
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_default()
         };
@@ -316,10 +318,10 @@ fn client_name(client: &str) -> String {
 }
 
 fn table_io(host: &str, io_root: &str, table: &str, io: &str) -> Option<Value> {
-    runner::http_json_file(
+    runner::http_json_timed(
         host,
         &format!("{io_root}/control_point_table/{table}/{io}"),
-        "value.json",
+        PROBE_TIMEOUT,
     )
 }
 
@@ -336,16 +338,33 @@ fn fetch_sheet(host: &str, io_root: &str, table: &str) -> Result<Option<Sheet>, 
     Ok(parse_sheet(&bytes))
 }
 
+/// Real device tables run to thousands of rows and tens of columns — the
+/// caps only stop a hostile or corrupt stream expanding the 64 MiB wire
+/// body into unbounded `Vec<String>` storage ("a\n" rows would otherwise
+/// parse to ~30M records). The kept prefix stays usable; `truncated`
+/// tells callers the tail is missing.
+#[cfg(not(test))]
+const MAX_SHEET_ROWS: usize = 1 << 20;
+#[cfg(test)]
+const MAX_SHEET_ROWS: usize = 1024;
+#[cfg(not(test))]
+const MAX_SHEET_COLS: usize = 4096;
+#[cfg(test)]
+const MAX_SHEET_COLS: usize = 64;
+
 fn parse_sheet(bytes: &[u8]) -> Option<Sheet> {
     // Banner lines strip manually — a `#`-first data row or header is real
     // content, not a comment (see columns::strip_csv_banner).
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(crate::columns::strip_csv_banner(bytes));
-    let header: Vec<String> = reader
-        .headers()
-        .ok()?
+    let header_record = reader.headers().ok()?;
+    // The header is cloned into every layer slice — cap its width so one
+    // hostile line cannot multiply across blocks.
+    let header_wide = header_record.len() > MAX_SHEET_COLS;
+    let header: Vec<String> = header_record
         .iter()
+        .take(MAX_SHEET_COLS)
         .enumerate()
         .map(|(index, name)| {
             // A UTF-8 BOM is not whitespace — a BOM'd first header would
@@ -361,14 +380,23 @@ fn parse_sheet(bytes: &[u8]) -> Option<Sheet> {
     let mut rows = Vec::new();
     // A close-delimited reply has no length to check - a body that does not
     // end in a newline was cut mid-record even though the parse is clean.
-    let mut truncated = !bytes.is_empty() && !matches!(bytes.last(), Some(&10) | Some(&13));
+    let mut truncated =
+        header_wide || (!bytes.is_empty() && !matches!(bytes.last(), Some(&10) | Some(&13)));
     for record in reader.records() {
         let Ok(record) = record else {
             truncated = true;
             break;
         };
-        let cells = record
+        if rows.len() >= MAX_SHEET_ROWS {
+            truncated = true;
+            break;
+        }
+        // Cells past the header width are never read — every consumer is
+        // positional under header.len() — so a wide row cannot grow the
+        // sheet past its column count.
+        let mut cells = record
             .iter()
+            .take(header.len())
             .map(|cell| cell.trim().to_owned())
             .collect::<Vec<_>>();
         // A repeated header line is a banner, not a data row — keeping it
@@ -378,9 +406,21 @@ fn parse_sheet(bytes: &[u8]) -> Option<Sheet> {
                 .iter()
                 .zip(header.iter())
                 .all(|(cell, name)| cell.eq_ignore_ascii_case(name));
-        if !repeated {
-            rows.push(cells);
+        if repeated {
+            continue;
         }
+        // A ragged slice of that banner survives the full-row check; its
+        // header words are not data. Blank each cell repeating its own
+        // column's name so the joins inherit/skip it like an empty cell
+        // instead of emitting "layer_id" verbatim — a data cell literally
+        // equal to its column name is indistinguishable from a fragment,
+        // so blanking is the honest read.
+        for (cell, name) in cells.iter_mut().zip(header.iter()) {
+            if cell.eq_ignore_ascii_case(name) {
+                cell.clear();
+            }
+        }
+        rows.push(cells);
     }
     if rows.is_empty() {
         None
@@ -438,8 +478,18 @@ fn blocks(sheet: &Sheet, layer_of: &mut HashMap<String, usize>) -> Vec<Block> {
             // A leading ragged run has no previous id — it belongs to the
             // layer that opens it, not a phantom "" layer.
             let prev_id = prev_eff.clone().or_else(|| id.clone()).unwrap_or_default();
-            let next = layer_of.len();
-            let layer = *layer_of.entry(prev_id.clone()).or_insert(next);
+            // prev_id is "" only when the whole sheet carried no real
+            // layer_id cell — minting it would consume a shared ordinal
+            // and shift every later layer's folder number. The rows still
+            // file, under a sentinel no real layer id can collide with.
+            // i64::MAX (not usize::MAX) so the `layer-N` folder name still
+            // parses through number_after and sorts last downstream.
+            let layer = if prev_id.is_empty() {
+                i64::MAX as usize
+            } else {
+                let next = layer_of.len();
+                *layer_of.entry(prev_id.clone()).or_insert(next)
+            };
             let run = runs_of.entry(prev_id).or_insert(0);
             out.push(Block {
                 layer,
@@ -2982,5 +3032,80 @@ mod tests {
         )
         .unwrap();
         assert!(cut.truncated);
+    }
+
+    #[test]
+    fn a_sheet_stops_at_the_row_cap_and_flags_truncated() {
+        // "a\n" pairs would expand the 64 MiB wire body into ~30M records —
+        // the cap keeps the prefix and marks the sheet incomplete.
+        let mut text = String::from("a,b\n");
+        for _ in 0..MAX_SHEET_ROWS + 8 {
+            text.push_str("1,2\n");
+        }
+        let parsed = parse_sheet(text.as_bytes()).unwrap();
+        assert!(parsed.truncated);
+        assert_eq!(parsed.rows.len(), MAX_SHEET_ROWS);
+    }
+
+    #[test]
+    fn a_sheet_stops_at_the_column_cap() {
+        // Same exposure across the width axis — and the header is cloned
+        // into every layer slice, so an unbounded one multiplies.
+        let width = MAX_SHEET_COLS + 4;
+        let header = (0..width)
+            .map(|index| format!("c{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let row = (0..width).map(|_| "1").collect::<Vec<_>>().join(",");
+        let parsed = parse_sheet(format!("{header}\n{row}\n").as_bytes()).unwrap();
+        assert!(parsed.truncated);
+        assert_eq!(parsed.header.len(), MAX_SHEET_COLS);
+        assert_eq!(parsed.rows[0].len(), MAX_SHEET_COLS);
+    }
+
+    #[test]
+    fn a_ragged_header_fragment_blanks_header_words_but_keeps_data() {
+        // A sliced banner row is not a full repeat, so it survives as a
+        // data row — but its header words must not land in the output.
+        let parsed = sheet("spot_no,layer_id,total_dose\n1,0,3.5\n,layer_id,9\n2,0,4.0\n");
+        assert_eq!(parsed.rows[1], ["", "", "9"]);
+        // End to end through the timeslice join: the fragment inherits
+        // layer/spot like an empty cell and its dose still lands.
+        let rci = sheet(
+            "spot_no,layer_id,timesliceNumber,timestamp(ms),r_beamOk\n1,0,1,10,true\n1,0,2,20,false\n",
+        );
+        let ic = sheet(
+            "spot_no,layer_id,timesliceNumber,timestamp(ms),ic1_total_dose_spot(nC)\n1,0,1,10,3.5\n,layer_id,2,20,4.1\n",
+        );
+        let parts = vec![(device("RCI"), rci), (device("IX256_1"), ic)];
+        let text = join_timeslices(&refs(&parts), &mut Vec::new()).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            assert!(
+                !row.split(',').any(|cell| cell == "layer_id"),
+                "header word leaked into output: {row}"
+            );
+        }
+        assert!(rows.iter().any(|row| row.contains("4.1")), "{rows:?}");
+    }
+
+    #[test]
+    fn an_unlayered_sheet_keeps_its_rows_without_a_phantom_ordinal() {
+        // layer_id column present but every cell ragged: the block still
+        // files (the rows are real data) under a sentinel that cannot
+        // shift real layers' folder ordinals in the shared map.
+        let mut layer_of = HashMap::new();
+        let unlayered = sheet("spot_no,layer_id\n1\n2\n");
+        let got = blocks(&unlayered, &mut layer_of);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].start, got[0].end), (0, 2));
+        assert_eq!(got[0].layer, i64::MAX as usize);
+        assert!(layer_of.is_empty(), "phantom layer minted: {layer_of:?}");
+        // A real layer seen afterwards still gets ordinal 0 — no shift.
+        let real = sheet("spot_no,layer_id\n1,0\n2,0\n");
+        let got = blocks(&real, &mut layer_of);
+        assert_eq!(got[0].layer, 0);
+        assert_eq!(layer_of.get("0"), Some(&0));
     }
 }

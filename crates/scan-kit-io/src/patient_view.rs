@@ -190,7 +190,9 @@ pub fn patient_inputs(
             )
         }
         Some(file) => {
-            let text_src = std::fs::read_to_string(&file)
+            // Same capped read as BeamModel::read — a `bdl` option naming a
+            // multi-GB file must error, not buffer it whole.
+            let text_src = super::beam::read_bdl_text(Path::new(&file))
                 .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
             let model = BeamModel::parse_validated(&text_src)
                 .map_err(|err| format!("the beam model {shown:?}: {err}"))?;
@@ -239,15 +241,19 @@ pub fn patient_inputs(
         Some(RbeModel::parse(rbe_key))
     };
     // An unlisted but physical value ("3.7") is legitimate for a continuum
-    // parameter - only non-numeric or non-positive strings fall back.
-    let alpha_beta = pick(options, "alpha_beta", "2", AB_PAIRS)
-        .parse::<f64>()
-        .ok()
+    // parameter - only non-numeric or non-positive strings fall back. The
+    // raw option must be read first: pick() maps every miss to a pair id (or
+    // the "2" default) and every id parses as f64, so a pick-first chain
+    // never reached the custom value. Labels ("10 Gy") fail the numeric
+    // parse and still resolve through pick().
+    let alpha_beta = options
+        .get("alpha_beta")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
         .or_else(|| {
-            options
-                .get("alpha_beta")
-                .and_then(Value::as_str)
-                .and_then(|raw| raw.trim().parse::<f64>().ok())
+            pick(options, "alpha_beta", "2", AB_PAIRS)
+                .parse::<f64>()
+                .ok()
         })
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(DEFAULT_ALPHA_BETA);
@@ -2709,6 +2715,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // [req:SK-SFTW-024]
+    #[test]
+    fn a_custom_alpha_beta_reaches_the_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-ab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        scan_kit_dicom::write_water_study(&root).unwrap();
+        let alpha_beta = |raw: &str| {
+            super::patient_inputs(
+                &root,
+                &[],
+                &serde_json::json!({
+                    "study": root.to_string_lossy(),
+                    "alpha_beta": raw,
+                }),
+            )
+            .map(|inputs| inputs.alpha_beta)
+        };
+        // An unlisted physical value must survive — pick() maps every miss
+        // to a pair id and every id parses as f64, so a pick-first chain
+        // silently rewrote custom values to the "2" default.
+        assert_eq!(alpha_beta("3.7"), Ok(3.7));
+        assert_eq!(alpha_beta(" 3.7 "), Ok(3.7));
+        // Pair ids, labels, and junk keep their fallbacks.
+        assert_eq!(alpha_beta("5"), Ok(5.0));
+        assert_eq!(alpha_beta("10 Gy"), Ok(10.0));
+        assert_eq!(
+            alpha_beta("nonsense"),
+            Ok(scan_kit_core::DEFAULT_ALPHA_BETA)
+        );
+        assert_eq!(alpha_beta("-3"), Ok(scan_kit_core::DEFAULT_ALPHA_BETA));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_gamma_cell_truncates_and_marks_unscored() {
         assert_eq!(super::gamma_rate_cell(f32::NAN), "—");
@@ -2763,6 +2809,37 @@ h
             Err(err) => err,
         };
         assert!(err.contains("ProtonsMU"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // [req:SK-SFTW-040]
+    #[test]
+    fn an_oversized_custom_beam_model_is_rejected_not_buffered() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-bdlcap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        scan_kit_dicom::write_water_study(&root).unwrap();
+        let file = root.join("huge-bdl.txt");
+        // One byte past the shared cap — the read must refuse instead of
+        // buffering whatever a user-picked path points at.
+        std::fs::write(&file, vec![b'#'; (crate::beam::MAX_BDL_BYTES + 1) as usize]).unwrap();
+        let err = super::patient_inputs(
+            &root,
+            &[],
+            &serde_json::json!({
+                "study": root.to_string_lossy(),
+                "bdl": file.to_string_lossy(),
+            }),
+        )
+        .err()
+        .expect("an over-cap BDL must not parse");
+        assert!(err.contains("expands past"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

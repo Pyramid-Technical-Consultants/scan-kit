@@ -95,6 +95,9 @@ pub fn index_study(path: &Path) -> Result<Vec<DicomEntry>, String> {
             || file_is_dicom(&file)
         {
             if let Some(entry) = read_entry(&file) {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err("the study index exceeds the entry bound".into());
+                }
                 entries.push(entry);
             }
         }
@@ -336,6 +339,10 @@ pub(crate) fn dicom_files(root: &Path) -> Result<Vec<std::path::PathBuf>, String
 
 const PEEK_CAP: usize = 4 * 1024 * 1024;
 
+/// Entries one study index may hold — each carries a path plus four text
+/// fields, so an unbounded folder walk would accumulate without limit.
+const MAX_ENTRIES: usize = 100_000;
+
 /// Header fields read from one file, stopping at the pixel-data tag.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StudyPeek {
@@ -441,6 +448,15 @@ fn dicom_text(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// UI fields cap at 64 characters and CS at 16 — a crafted element can
+/// carry MiBs of text where a UID belongs; the index keeps the head.
+fn clip_text(text: String, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
 fn read_entry(path: &Path) -> Option<DicomEntry> {
     // The index only scans header elements (stops at pixel data) — a
     // whole-file read would let one huge/crafted file OOM the process.
@@ -483,10 +499,10 @@ fn read_entry(path: &Path) -> Option<DicomEntry> {
         }
         let text = dicom_text(&bytes[start..end]);
         match (group, element) {
-            (0x0008, 0x0016) => sop_class = text,
-            (0x0008, 0x0060) => modality = text,
-            (0x0020, 0x000D) => study_uid = text,
-            (0x0020, 0x000E) => series_uid = text,
+            (0x0008, 0x0016) => sop_class = clip_text(text, 64),
+            (0x0008, 0x0060) => modality = clip_text(text, 16),
+            (0x0020, 0x000D) => study_uid = clip_text(text, 64),
+            (0x0020, 0x000E) => series_uid = clip_text(text, 64),
             _ => {}
         }
         cursor = end;
@@ -913,6 +929,47 @@ mod tests {
         push_tag(&mut bytes, 0x0020, 0x000D, b"UI", "1.2.3");
         let peek = peek_study(&bytes);
         assert_eq!(peek.study_uid, "1.2.3");
+    }
+
+    #[test]
+    fn oversized_identity_fields_are_clamped_to_the_vr_limits() {
+        // A crafted element can carry MiBs of text where a 64-char UI or
+        // 16-char CS belongs — the index keeps the head, not the payload.
+        let dir = std::env::temp_dir().join(format!("scan-kit-clamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ct.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        push_tag(
+            &mut bytes,
+            0x0008,
+            0x0016,
+            b"UI",
+            &format!("1.2.{}", "9".repeat(500)),
+        );
+        push_tag(&mut bytes, 0x0008, 0x0060, b"CS", &"C".repeat(500));
+        push_tag(
+            &mut bytes,
+            0x0020,
+            0x000D,
+            b"UI",
+            &format!("1.{}", "2".repeat(500)),
+        );
+        push_tag(
+            &mut bytes,
+            0x0020,
+            0x000E,
+            b"UI",
+            &format!("3.{}", "4".repeat(500)),
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = read_entry(&path).unwrap();
+        assert_eq!(entry.sop_class.chars().count(), 64);
+        assert_eq!(entry.modality.chars().count(), 16);
+        assert_eq!(entry.study_uid.chars().count(), 64);
+        assert_eq!(entry.series_uid.chars().count(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
