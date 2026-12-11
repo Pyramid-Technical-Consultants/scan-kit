@@ -371,6 +371,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn session_log_overview_counts_every_line_not_just_parsed() {
+        let root = std::env::temp_dir().join(format!("scan-kit-log-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        std::fs::create_dir_all(&session).unwrap();
+        // Wrapped and stray lines do not match the LEVEL [ts] pattern — the
+        // Overview row must still report the file's full line count.
+        std::fs::write(
+            session.join("SessionLogFile.log"),
+            "2026-01-01 00:00:00,000 INFO [dcs] START MAP FOR LAYER: 1 - TIMELINE(begin): T=0.1s\n\
+             wrapped continuation of the previous entry\n\
+             2026-01-01 00:00:01,000 ERROR [dcs] fault\n\
+             \n\
+             another stray line\n",
+        )
+        .unwrap();
+        let scene =
+            analysis_scene("session_log_compare", &root, &["sess".into()], &json!({})).unwrap();
+        let table = scene.table.unwrap();
+        let overview = table
+            .rows
+            .iter()
+            .find(|row| row[1] == "Overview" && row[2].ends_with("lines"))
+            .expect("overview line count");
+        assert_eq!(overview[2], "5 lines");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn scene_of(view: &str) -> PlotScene {
         opened(view, view, &json!({}))
     }

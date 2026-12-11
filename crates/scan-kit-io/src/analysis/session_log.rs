@@ -13,7 +13,9 @@ pub(super) fn session_log(root: &Path, session_ids: &[String]) -> PlotScene {
         rows.push(vec![
             session.clone(),
             "Overview".into(),
-            format!("{} lines", log.lines),
+            // parse_session_log.lines counts only LEVEL [ts] rows — the
+            // overview reports the file's real line count instead.
+            format!("{} lines", text.lines().count()),
         ]);
         for (level, count) in &log.level_counts {
             rows.push(vec![
