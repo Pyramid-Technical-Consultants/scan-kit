@@ -885,7 +885,7 @@ fn tune_kmu(
         };
         scales[family] = scale;
         let skip_primary = family == primary && mode == "unchanged";
-        if n < 8 {
+        if n < 8 && !skip_primary {
             warnings.push(format!(
                 "{}: {n} valid spots; need 8 to write K_MU.",
                 ["IC1", "IC2", "IC3"][family]
@@ -1708,6 +1708,56 @@ mod tests {
         let xml = result["xml"].as_str().unwrap();
         assert!(!xml.contains("NaN"), "{xml}");
         assert!(xml.contains("K_MU=\"2\""), "{xml}");
+    }
+
+    #[test]
+    fn an_unchanged_primary_with_few_spots_does_not_warn_about_writing_kmu() {
+        // Under primary_mode "unchanged" the primary's K_MU is never written,
+        // so the per-family "need 8 to write K_MU" warning would describe an
+        // impossible write. The reference-data pre-warning still fires.
+        let xml = r#"
+            <devices>
+              <ion_chamber><device name="IC_1_X"/><gain_conversion in_units="MU" K_MU="2"/></ion_chamber>
+              <ion_chamber><device name="IC_2_X"/><gain_conversion in_units="MU" K_MU="3"/></ion_chamber>
+            </devices>
+        "#;
+        let mut spots = empty_spots();
+        spots.mu[0] = vec![1.0; 4];
+        spots.mu[1] = vec![1.0; 8];
+        let warnings_of = |params: Value| {
+            run_tune("kmu_tuning", xml, &spots, &params, "one session").unwrap()["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|warning| warning.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let warnings = warnings_of(json!({"primary_ic": "ic1", "primary_mode": "unchanged"}));
+        assert!(
+            warnings.iter().all(|warning| {
+                !(warning.starts_with("IC1:") && warning.contains("need 8 to write K_MU"))
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("too few valid spots")),
+            "{warnings:?}"
+        );
+
+        // A writable mode with the same sparse primary still warns.
+        let warnings = warnings_of(json!({
+            "primary_ic": "ic1",
+            "primary_mode": "known_mu",
+            "known_mu": 12.0
+        }));
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with("IC1:") && warning.contains("need 8 to write K_MU")
+            }),
+            "{warnings:?}"
+        );
     }
 
     #[test]

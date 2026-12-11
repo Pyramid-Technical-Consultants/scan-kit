@@ -111,6 +111,11 @@ pub fn grid_from(
     if n == 0 || values.len() < n {
         return None;
     }
+    // A non-positive or non-finite spacing would silently become 1e-3 mm in
+    // the volume; reject it instead of inventing a lattice pitch.
+    if spacing.iter().any(|mm| !mm.is_finite() || *mm <= 0.0) {
+        return None;
+    }
     let mut values = values;
     values.truncate(n);
     let volume = Volume {
@@ -996,5 +1001,56 @@ mod tests {
             None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_non_positive_or_non_finite_spacing_is_rejected() {
+        // A zero or negative pitch would be silently clamped to 1e-3 mm;
+        // inventing a lattice spacing is worse than refusing the grid.
+        for spacing in [
+            [0.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, f32::NAN],
+            [f32::INFINITY, 1.0, 1.0],
+        ] {
+            assert!(
+                grid_from(
+                    vec![0.0, 1.0],
+                    Vec::new(),
+                    Vec::new(),
+                    [2, 1, 1],
+                    [0.0; 3],
+                    spacing,
+                    0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    1.0,
+                    0,
+                    0,
+                    None,
+                )
+                .is_none(),
+                "spacing {spacing:?} must be rejected"
+            );
+        }
+        let grid = grid_from(
+            vec![0.0, 1.0],
+            Vec::new(),
+            Vec::new(),
+            [2, 1, 1],
+            [0.0; 3],
+            [0.5, 2.0, 1.0],
+            0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(grid.volume.spacing, [0.5, 2.0, 1.0]);
     }
 }

@@ -4259,7 +4259,10 @@ impl Plot {
                     pass.set_bind_group(0, &self.uniform_groups[index], &[offset]);
                     pass.set_bind_group(2, volume, &[]);
                     if ramp_n > 0 {
-                        if let Some(texture) = dose_heat_index(self, cell.panel) {
+                        // A dose plane without a tagged slice quad still owns
+                        // the atlas — its last row is the ramp the bar reads.
+                        if let Some(texture) = dose_heat_index(self, cell.panel).or(self.dose_atlas)
+                        {
                             pass.set_bind_group(1, &marks.heats[texture].group, &[]);
                             pass.set_vertex_buffer(0, buffer.slice(color_cursor * QUAD_STRIDE..));
                             pass.draw(0..6, 0..1);
@@ -14348,6 +14351,69 @@ mod tests {
         assert!(
             runs > stripes * 3 / 4 && runs < stripes + stripes / 4,
             "nearest should show one stripe per deposited voxel, got {runs} for {stripes}"
+        );
+    }
+
+    #[test]
+    fn a_dose_plane_without_a_heat_quad_still_draws_the_color_ramp() {
+        // The ramp bar reads the dose atlas's last row. A dose panel with no
+        // tagged slice quad (no Heatmap series) used to skip the ramp quad on
+        // the GPU path while the CPU fallback painted it — parity break.
+        let mut scene = line_scene();
+        scene.panels.truncate(1);
+        scene.panels[0].title = "Axial".into();
+        scene.panels[0].equal = true;
+        scene.panels[0].xmin = 0.0;
+        scene.panels[0].xmax = 8.0;
+        scene.panels[0].ymin = 0.0;
+        scene.panels[0].ymax = 8.0;
+        scene.panels[0].series = Vec::new();
+        scene.columns = 1;
+        scene.volume = scan_kit_core::VolumeMark {
+            values: vec![1.0; 64],
+            shape: [4, 4, 4],
+            voxel: 1.0,
+            ramp: 1,
+            hi: 1.0,
+            ..scan_kit_core::VolumeMark::default()
+        };
+        let Ok(gpu) = crate::native_gpu() else {
+            eprintln!("skipping: no usable GPU adapter");
+            return;
+        };
+        let (width, height) = (320u32, 240u32);
+        let mut plot = Plot::new(&scene, [0.1, 0.1, 0.1, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        plot.apply(width, height, &PlotInput::default());
+        let frame = plot.paint_offscreen(gpu, width, height).unwrap();
+        let layout = plot.layout(width, height);
+        let scale = color_scale(&plot, &layout[0], 0.0).expect("a dose color axis");
+        assert!(
+            dose_heat_index(&plot, 0).is_none(),
+            "the panel must have no tagged slice quad"
+        );
+        assert!(plot.dose_atlas.is_some());
+        let bar = scale.bar;
+        let mut filled = 0usize;
+        let mut total = 0usize;
+        // Inset past the 1px frame; the ramp fills the whole interior.
+        for y in (bar.y + 2.0) as i32..(bar.y + bar.h - 2.0) as i32 {
+            for x in (bar.x + 2.0) as i32..(bar.x + bar.w - 2.0) as i32 {
+                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                    continue;
+                }
+                total += 1;
+                let index = (y as usize * width as usize + x as usize) * 4;
+                let pixel = [frame[index], frame[index + 1], frame[index + 2]];
+                // The 0.1 background is ~26 per channel; ramp ink is far off it.
+                if pixel.iter().any(|channel| channel.abs_diff(26) > 24) {
+                    filled += 1;
+                }
+            }
+        }
+        assert!(total > 0, "the color bar must land inside the frame");
+        assert!(
+            filled * 2 > total,
+            "the ramp bar should be painted, got {filled}/{total} pixels"
         );
     }
 

@@ -105,4 +105,45 @@ describe("releasePlotter", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(plot.free).toHaveBeenCalledTimes(1);
   });
+
+  it("reacquiring while create is pending reuses the same WebPlot", async () => {
+    // StrictMode's mount-cleanup-mount lands while WebPlot.create is still
+    // in flight. Deleting the cache entry on release used to let the second
+    // mount start a second create on the same canvas — two wgpu surfaces
+    // then raced surface.configure on one GPUCanvasContext.
+    const node = document.createElement("canvas");
+    const first = plotterFor(node);
+    releasePlotter(node);
+    const second = plotterFor(node);
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toBe(b);
+    // One canvas, one create — frees collects one entry per WebPlot.create.
+    expect(frees).toHaveLength(1);
+  });
+
+  it("frees a plot whose create outlived its release", async () => {
+    // Nobody reclaimed the canvas — the orphaned plot must not leak a wgpu
+    // device, and the next acquire starts clean.
+    const node = document.createElement("canvas");
+    const pending = plotterFor(node);
+    releasePlotter(node);
+    const plot = await pending;
+    expect(plot.free).toHaveBeenCalledTimes(1);
+    const fresh = await plotterFor(node);
+    expect(fresh).not.toBe(plot);
+    expect(frees).toHaveLength(2);
+  });
+
+  it("frees when the last release lands before create resolves", async () => {
+    // Reclaim then release again while still pending — the final state is
+    // released-and-unclaimed, so the resolved plot is freed, not kept.
+    const node = document.createElement("canvas");
+    const pending = plotterFor(node);
+    releasePlotter(node);
+    plotterFor(node);
+    releasePlotter(node);
+    const plot = await pending;
+    expect(plot.free).toHaveBeenCalledTimes(1);
+    expect(frees).toHaveLength(1);
+  });
 });

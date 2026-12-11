@@ -618,3 +618,64 @@ it("ignores leftover session exclusions when the workflow does not pick sessions
     }
   }
 });
+
+// A hide write that lands behind a newer click still persisted — when the
+// newest invoke fails, the toggle must keep that accepted value, not snap
+// back to the stale pre-click state.
+it("keeps the last accepted hide flag when a queued toggle write fails", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  let hideCalls = 0;
+  invokeMock.mockImplementation(async (command: string, args?: Parameters<typeof invoke>[1]) => {
+    if (command === "scan_kit_config_hide") {
+      hideCalls += 1;
+      if (hideCalls === 2) {
+        throw new Error("hide write failed");
+      }
+      return null;
+    }
+    return await original?.(command, args);
+  });
+
+  try {
+    const host = document.createElement("div");
+    document.body.append(host);
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
+      );
+    });
+    const toggle = () =>
+      document.querySelector<HTMLButtonElement>("[aria-label='Hide unused map2map XML']");
+    const settle = async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    };
+    // Wait for the auto-open so the catalog's hide_unused has landed.
+    const save = () => document.querySelector<HTMLButtonElement>("[aria-label='Save folder']");
+    for (let spin = 0; spin < 40 && (save()?.disabled ?? true); spin += 1) {
+      await settle();
+    }
+    expect(save()?.disabled).toBe(false);
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("false");
+
+    // Two clicks while the toggle still shows off both ask for on: the
+    // first write lands backend-side, the second fails. The UI must show
+    // the accepted value (on) — the stale off would disagree with the
+    // persisted flag until the next catalog load.
+    await act(async () => {
+      toggle()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      toggle()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await settle();
+    await settle();
+    expect(hideCalls).toBe(2);
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
