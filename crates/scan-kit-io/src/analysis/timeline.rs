@@ -439,6 +439,13 @@ fn gated(samples: &[f32], keep: &[bool]) -> Vec<f32> {
 
 pub(super) fn hv_transient(root: &Path, session_ids: &[String]) -> PlotScene {
     let groups = crate::tables::map_sessions(session_ids, |session| {
+        // Two sessions overlaying one device list need their titles to say
+        // which is which; a single session keeps the bare device title.
+        let prefix = if session_ids.len() > 1 {
+            format!("{session} ")
+        } else {
+            String::new()
+        };
         let mut panels = Vec::new();
         for device in ["IC1", "IC2", "IC3"] {
             let path = format!("ic_hv_toggle/{device}_HCC.csv");
@@ -515,7 +522,7 @@ pub(super) fn hv_transient(root: &Path, session_ids: &[String]) -> PlotScene {
             let grade = overall.unwrap_or_else(|| "ungraded".into());
             let fails = flags.iter().filter(|flag| flag.as_str() == "fail").count();
             panels.push(line_panel(
-                format!("{device} {grade}"),
+                format!("{prefix}{device} {grade}"),
                 &time,
                 current,
                 MARK,
@@ -534,8 +541,10 @@ pub(super) fn hv_transient(root: &Path, session_ids: &[String]) -> PlotScene {
             let ymax = counts.iter().copied().fold(1.0f32, f32::max);
             panels.push(panel(
                 measured
-                    .map(|measured| format!("{device} {measured:.1} pF fails {fails}"))
-                    .unwrap_or_else(|| format!("{device} capacitance not measured, fails {fails}")),
+                    .map(|measured| format!("{prefix}{device} {measured:.1} pF fails {fails}"))
+                    .unwrap_or_else(|| {
+                        format!("{prefix}{device} capacitance not measured, fails {fails}")
+                    }),
                 0.0,
                 (counts.len()) as f32,
                 0.0,
@@ -680,6 +689,62 @@ mod tests {
     use scan_kit_core::robust_limits;
 
     use super::*;
+
+    #[test]
+    fn multi_session_hv_titles_carry_the_session_prefix() {
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-hv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for id in ["sessA", "sessB"] {
+            let dir = root.join(id).join("ic_hv_toggle");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("IC1_HCC.csv"),
+                "time,current
+0,0
+1,1
+2,0
+",
+            )
+            .unwrap();
+        }
+        let ids = vec!["sessA".to_string(), "sessB".to_string()];
+        let scene = super::hv_transient(&root, &ids);
+        let titles: Vec<&str> = scene
+            .panels
+            .iter()
+            .map(|panel| panel.title.as_str())
+            .collect();
+        assert!(
+            titles.iter().any(|title| title.starts_with("sessA IC1")),
+            "titles {titles:?}"
+        );
+        assert!(
+            titles.iter().any(|title| title.starts_with("sessB IC1")),
+            "titles {titles:?}"
+        );
+        let one = super::hv_transient(&root, &["sessA".to_string()]);
+        let single: Vec<&str> = one
+            .panels
+            .iter()
+            .map(|panel| panel.title.as_str())
+            .collect();
+        assert!(
+            single.iter().any(|title| title.starts_with("IC1")),
+            "single-session titles stay bare: {single:?}"
+        );
+        assert!(
+            single.iter().all(|title| !title.starts_with("sessA")),
+            "no redundant prefix: {single:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn layer_grain_metrics_omit_the_fft_toggle() {

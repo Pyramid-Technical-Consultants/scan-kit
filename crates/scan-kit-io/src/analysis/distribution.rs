@@ -801,7 +801,9 @@ fn column_scene(
             } else if let Some(full) = stripped.as_deref() {
                 let timed = kept_pairs(table, x_key, y_key, z_key, full, true);
                 if timed.3.is_empty() {
-                    kept_pairs(table, x_key, y_key, z_key, segments, false)
+                    // An all-NaN clock has no meaningful playhead window —
+                    // masking it by the time_s range would wipe the session.
+                    kept_pairs(table, x_key, y_key, z_key, full, false)
                 } else {
                     timed
                 }
@@ -1353,6 +1355,68 @@ mod tests {
             points.1,
             points.2
         );
+    }
+
+    #[test]
+    fn a_session_without_finite_clock_rows_survives_the_playhead() {
+        // Row 0 is beam-off with the only finite timestamp; the beam-on rows
+        // have NaN clocks. Under a playhead the live pass finds no timed
+        // pairs, and the fallback must not re-apply the time range — that
+        // would wipe the beam-on rows whose clock never logged.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-noclock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let session = root.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("input_map.csv"),
+            "energy,charge_req,position_x,position_y,layer_id
+70,1,0,0,1
+70,1,1,1,1
+70,1,2,2,1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            session.join("spot_data.csv"),
+            "layer_id,ic1_total_dose_spot,timestamp,beam_on,r_ic1_x_spot_position,r_ic1_y_spot_position,r_ic2_x_spot_position,r_ic2_y_spot_position
+1,1,1000,0,0.5,0.5,0.5,0.5
+1,1,,1,1.0,1.0,1.0,1.0
+1,1,,1,2.0,2.0,2.0,2.0
+",
+        )
+        .unwrap();
+        let ids = ["s".to_string()];
+        let segments = vec![
+            scan_kit_core::Segment::Beam {
+                state: scan_kit_core::BeamGate::On,
+            },
+            scan_kit_core::Segment::Range {
+                column: "time_s".to_string(),
+                lo: 0.0,
+                hi: 100.0,
+            },
+        ];
+        let (panels, ..) = column_scene(
+            &root, &ids, "position", "spot", &segments, "scatter", "turbo", 5.0, true, true, false,
+            32, false, true, None, "Off",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let points = panels
+            .iter()
+            .flat_map(|panel| &panel.series)
+            .filter_map(|series| match series {
+                scan_kit_core::Series::Points { xs, .. } => Some(xs.len()),
+                _ => None,
+            })
+            .sum::<usize>();
+        assert!(points > 0, "the beam-on rows must still draw: {panels:?}");
     }
 
     #[test]
