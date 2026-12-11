@@ -44,3 +44,15 @@ it("copies the log and clears it", async () => {
   expect(written.some((text) => text.includes("beam on"))).toBe(true);
   expect(document.body.textContent).not.toContain("beam on");
 });
+
+it("exposes the log to the keyboard and assistive technology", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<DebugLog />);
+  });
+  const pre = host.querySelector("pre");
+  expect(pre?.getAttribute("role")).toBe("log");
+  expect(pre?.tabIndex).toBe(0);
+});

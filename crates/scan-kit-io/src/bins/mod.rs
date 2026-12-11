@@ -19,7 +19,7 @@ use super::tables::{
 };
 use glyphs::{
     begin_grown, binned_trend, box_series, contour_series, corr_panel, empty_slot_marks,
-    grown_violin, hist_panel, hline, interlock_guides, mean_series, note_panel, scatter_series,
+    grown_violin, hist_panel, interlock_guides, mean_series, note_panel, scatter_series,
     scatter_trend, violin_series,
 };
 
@@ -1223,12 +1223,15 @@ fn assemble_panel(
                 .and_then(|v| v.first().copied())
             {
                 if rate.is_finite() {
-                    drawn.push(hline(
-                        prepared.xmin,
-                        prepared.xmax,
-                        rate,
-                        [0.9, 0.75, 0.3, 1.0],
-                    ));
+                    // An alpha-0 polyline links the average-rate line to this
+                    // session's palette color, like the trend curves — a fixed
+                    // gold guide would lie about which session it belongs to.
+                    drawn.push(Series::Polyline {
+                        xs: vec![prepared.xmin, prepared.xmax],
+                        ys: vec![rate, rate],
+                        color: [0.9, 0.75, 0.3, 0.0],
+                        thickness: 1.5,
+                    });
                 }
             }
         }
@@ -1878,6 +1881,61 @@ mod tests {
             .find(|panel| panel.title == "IC1 X")
             .unwrap();
         assert!(rect_ys(chamber_x).iter().any(|value| value.abs() < 1e-2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_average_rate_line_wears_the_session_palette_color() {
+        let root =
+            std::env::temp_dir().join(format!("scan-kit-binned-rate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (id, span) in [("a", 2), ("b", 1)] {
+            let session = root.join(id);
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::write(
+                session.join("input_map.csv"),
+                "energy,charge_req,layer_id
+70,1,1
+70,1,1
+",
+            )
+            .unwrap();
+            std::fs::write(
+                session.join("spot_data.csv"),
+                format!(
+                    "layer_id,ic1_total_dose_spot,time_s
+1,1,0
+1,1,{span}
+"
+                ),
+            )
+            .unwrap();
+        }
+        let ids = ["a".to_string(), "b".to_string()];
+        let scene = bins(
+            &root,
+            &ids,
+            &serde_json::json!({"metric": "Dose Rate (MU/s)", "trend": "Linear"}),
+        );
+        let mut rates = Vec::new();
+        for panel in &scene.panels {
+            for series in &panel.series {
+                if let Series::Polyline { xs, ys, color, .. } = series {
+                    if xs.len() == 2 && ys.len() == 2 && (ys[0] - ys[1]).abs() < 1e-9 && ys[0] > 0.0
+                    {
+                        assert_eq!(
+                            color[3], 0.0,
+                            "the rate line must be alpha-0 so apply_palette links it"
+                        );
+                        rates.push(ys[0]);
+                    }
+                }
+            }
+        }
+        rates.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        assert_eq!(rates.len(), 2, "one average-rate line per session");
+        assert!((rates[0] - 1.0).abs() < 0.1, "rates {rates:?}");
+        assert!((rates[1] - 2.0).abs() < 0.1, "rates {rates:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

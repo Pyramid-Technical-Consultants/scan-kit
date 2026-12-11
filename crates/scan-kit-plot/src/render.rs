@@ -1113,8 +1113,9 @@ fn over_guides(color: vec4<f32>, cam: RayCam, origin: vec3<f32>, extent: vec3<f3
 fn march_color(uv: vec2<f32>, plot_h: f32) -> vec4<f32> {
     let spacing = grid_spacing();
     let voxel = march_step();
-    let dims = max(u.dose6.xyz, vec3<f32>(1.0));
-    let extent = dims * spacing;
+    // dose6.xyz is the true unpadded lattice extent in millimetres — the
+    // pooled atlas shape would round the box up by up to one pooled voxel.
+    let extent = max(u.dose6.xyz, vec3<f32>(1e-6));
     let origin = u.dose4.xyz;
     let gantry = u.dose3.w;
     var box_o = origin;
@@ -2117,9 +2118,9 @@ impl Plot {
         let dose6 = if plane == 3 {
             let sides = axis_sides(&grid.volume, dose_ray(self, grid, aspect));
             [
-                march_shape[0],
-                march_shape[1],
-                march_shape[2],
+                full_nx as f32 * grid.volume.spacing[0],
+                full_ny as f32 * grid.volume.spacing[1],
+                full_nz as f32 * grid.volume.spacing[2],
                 (sides[0] + sides[1] * 2 + sides[2] * 4) as f32,
             ]
         } else if integral > 0.0 {
@@ -11252,6 +11253,26 @@ mod tests {
         assert!((one.volume_orbit.azimuth - alone.volume_orbit.azimuth).abs() < 1.0e-6);
         one.set_dose_cursor([9, 0, 40]);
         assert_eq!(one.cursor, [1, 0, 15]);
+    }
+
+    #[test]
+    fn the_march_box_uses_the_true_lattice_extent_not_the_pooled_shape() {
+        let Ok(_gpu) = crate::native_gpu() else {
+            return;
+        };
+        let mut scene = dose_scene(5, vec![1.0; 125], 1, 0);
+        scene.volume.voxel = 2.0;
+        let bytes = crate::encode_plot(&scene, [0.0; 4], [1.0; 4]).unwrap();
+        let mut plot = Plot::from_payload(&bytes).unwrap();
+        plot.set_solo(Some(1));
+        plot.draw(64, 64, &PlotInput::default()).unwrap();
+        // Simulate a pooled upload: div_ceil(5, 2) = 3 cells at 4 mm pad the
+        // march box out to 12 mm where the lattice really spans 10 mm.
+        let draw = plot.volume_draw.as_mut().unwrap();
+        draw.shape = [3.0, 3.0, 3.0];
+        draw.spacing = [4.0, 4.0, 4.0];
+        let uniform = plot.dose_uniform(1, 1.0, 0.0);
+        assert_eq!(uniform[6][..3], [10.0, 10.0, 10.0]);
     }
 
     #[test]

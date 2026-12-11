@@ -508,7 +508,15 @@ impl Camera {
             (&mut self.xmin, &mut self.xmax, x),
             (&mut self.ymin, &mut self.ymax, y),
         ] {
-            let floor = anchor.abs().max(1.0) * f32::EPSILON;
+            // The anti-wedge floor must scale with the axis itself, not with
+            // 1.0: on a nanometre-scale axis the fixed floor outspans the
+            // whole window and zooming in blows the camera outward.
+            let scale = anchor
+                .abs()
+                .max(lo.abs())
+                .max(hi.abs())
+                .max(f32::MIN_POSITIVE);
+            let floor = scale * f32::EPSILON * 2.0;
             if *hi - *lo < floor {
                 *lo = anchor - floor * 0.5;
                 *hi = anchor + floor * 0.5;
@@ -644,8 +652,11 @@ pub fn project(matrix: [f32; 16], point: [f32; 3], width: f32, height: f32) -> [
 /// 1-2-5 tick values that cover `lo` to `hi`.
 pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-    if !lo.is_finite() || !hi.is_finite() || hi == lo {
-        return vec![lo];
+    if !lo.is_finite() || !hi.is_finite() {
+        return Vec::new();
+    }
+    if hi == lo {
+        return vec![if lo == 0.0 { 0.0 } else { lo }];
     }
     let raw = (hi - lo) / 4.0;
     let mag = 10.0f32.powf(raw.abs().log10().floor());
@@ -678,6 +689,9 @@ pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
             break;
         }
         let snapped = (value / step).round() * step;
+        // A snapped zero must be positive — "-0" labels read as a negative
+        // axis crossing and f32 renders -0.0 with the sign.
+        let snapped = if snapped == 0.0 { 0.0 } else { snapped };
         if snapped >= lo - step * 1.0e-3
             && snapped <= hi + step * 1.0e-3
             // Snapping collapses sub-ulp steps onto one float — dedup like
@@ -693,7 +707,7 @@ pub fn ticks(lo: f32, hi: f32) -> Vec<f32> {
         k = next;
     }
     if out.is_empty() {
-        vec![lo]
+        vec![if lo == 0.0 { 0.0 } else { lo }]
     } else {
         out
     }
@@ -705,6 +719,7 @@ pub fn format_tick(value: f32) -> String {
     if !value.is_finite() {
         return String::new();
     }
+    let value = if value == 0.0 { 0.0 } else { value };
     if value != 0.0 && (value.abs() < 0.01 || value.abs() >= 1.0e6) {
         format!("{value:e}")
     } else {
@@ -825,6 +840,38 @@ mod tests {
         assert!(camera.xmax - camera.xmin > 0.0);
         camera.zoom_at(1.7e12, 0.0, 0.5);
         assert!(camera.xmax - camera.xmin > 0.0);
+    }
+
+    #[test]
+    fn snapped_zero_ticks_are_positive_and_never_label_minus_zero() {
+        let out = ticks(-0.1, 0.5);
+        assert!(out.contains(&0.0), "no zero tick: {out:?}");
+        for tick in &out {
+            if *tick == 0.0 {
+                assert!(!tick.is_sign_negative(), "negative zero tick in {out:?}");
+            }
+            assert_ne!(format_tick(*tick), "-0");
+        }
+        assert_eq!(format_tick(-0.0), "0");
+    }
+
+    #[test]
+    fn non_finite_tick_bounds_emit_no_ticks() {
+        assert!(ticks(f32::NAN, 1.0).is_empty());
+        assert!(ticks(0.0, f32::INFINITY).is_empty());
+    }
+
+    #[test]
+    fn zoom_in_on_a_nanometre_axis_does_not_blow_outward() {
+        // The anti-wedge floor must scale with the axis: a fixed ~1e-7 floor
+        // is 100x the whole 1e-9 window, so zooming in jumped the span out.
+        let mut camera = Camera::new(0.0, 1.0e-9, 0.0, 1.0);
+        camera.zoom_at(5.0e-10, 0.5, 2.0);
+        assert!(
+            (camera.xmax - camera.xmin - 5.0e-10).abs() < 1.0e-12,
+            "span {} after zooming in",
+            camera.xmax - camera.xmin
+        );
     }
 
     #[test]

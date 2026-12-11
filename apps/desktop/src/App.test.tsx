@@ -66,6 +66,7 @@ vi.mock("@tauri-apps/api/window", () => ({
     isMaximized: async () => false,
     isFullscreen: async () => false,
     outerSize: async () => ({ width: 1200, height: 800 }),
+    innerSize: async () => ({ width: 1184, height: 761 }),
     outerPosition: async () => ({ x: 80, y: 80 }),
     setSize: async () => {},
     setPosition: async () => {},
@@ -414,6 +415,236 @@ it("does not undo a note edit from the Exams tab", async () => {
   } finally {
     rectSpy.mockRestore();
     gridHooks.editor = null;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+// setSize takes inner dimensions - persisting outerSize would grow the
+// window by the frame thickness on every restart.
+it("persists the inner window size, not the outer frame", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_data_dirs") {
+      return [];
+    }
+    if (command === "scan_kit_read_catalog") {
+      return { locations: [], rows: [], exams: [], selected: [] };
+    }
+    if (command === "scan_kit_last_main_tab") {
+      return null;
+    }
+    if (command === "scan_kit_window_geometry") {
+      return { width: 1200, height: 800, x: 80, y: 80 };
+    }
+    if (command === "scan_kit_start") {
+      throw new Error("no indexing in this test");
+    }
+    return null;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    root = createRoot(host);
+    await act(async () => {
+      root?.render(<App />);
+    });
+    vi.useFakeTimers();
+    try {
+      windowHooks.save?.();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(450);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    const writes = invokeMock.mock.calls.filter(([command]) => command === "scan_kit_set_window_geometry");
+    expect(writes.length).toBeGreaterThan(0);
+    const geometry = writes[writes.length - 1][1] as { width: number; height: number };
+    expect(geometry.width).toBe(1184);
+    expect(geometry.height).toBe(761);
+  } finally {
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+// The Edit menu must not offer note rewrites the keyboard handler would
+// refuse - same flag, same gate.
+it("disables Edit menu undo on the Exams catalog even with an undo entry", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  const libraryRow = {
+    session_id: "s1",
+    folder_id: "f1",
+    library: "C:/data",
+    storage_path: "C:/data/s1",
+    selected: false,
+    note: "",
+    date: "date",
+    date_iso: "2020-01-02",
+    mu: "1",
+    mu_value: 1,
+    extent: "2",
+    extent_value: 2,
+    layers: "3",
+    layers_value: 3,
+    time: "4",
+    time_value: 4,
+    room: "5",
+    room_value: 5,
+    config: "cfg",
+  };
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_data_dirs") {
+      return ["C:/data"];
+    }
+    if (command === "scan_kit_read_catalog") {
+      return { locations: ["C:/data"], rows: [libraryRow], exams: [], selected: [] };
+    }
+    if (command === "scan_kit_last_main_tab") {
+      return null;
+    }
+    if (command === "scan_kit_window_geometry") {
+      return { width: 1200, height: 800, x: 80, y: 80 };
+    }
+    if (command === "scan_kit_start") {
+      throw new Error("no indexing in this test");
+    }
+    return null;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 600,
+        width: 800, height: 600,
+        toJSON() { return {}; },
+      }) as DOMRect,
+  );
+  try {
+    root = createRoot(host);
+    const shell = root;
+    await act(async () => {
+      shell.render(<App />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    await act(async () => {
+      gridHooks.editor?.onCellActivated([9, 0]);
+      gridHooks.editor?.onCellEdited([9, 0], { kind: "text", data: "hello" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const editItem = (label: string) =>
+      [...document.body.querySelectorAll("[role='menuitem'], [data-slot='menubar-item']")].find(
+        (node) => node.textContent?.includes(label),
+      );
+    const openEdit = async () => {
+      const edit = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("Edit"));
+      await act(async () => {
+        edit?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    };
+    await openEdit();
+    const undoOnSessions = editItem("Undo");
+    expect(undoOnSessions).toBeDefined();
+    const enabledOnSessions =
+      undoOnSessions?.getAttribute("aria-disabled") !== "true" &&
+      (undoOnSessions as HTMLElement)?.dataset.disabled === undefined;
+    expect(enabledOnSessions).toBe(true);
+    await act(async () => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    const exams = [...document.body.querySelectorAll("button")].find((item) => item.textContent === "Exams");
+    await act(async () => {
+      exams?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await openEdit();
+    const undoOnExams = editItem("Undo");
+    expect(undoOnExams).toBeDefined();
+    const disabled =
+      undoOnExams?.getAttribute("aria-disabled") === "true" ||
+      (undoOnExams as HTMLElement)?.dataset.disabled !== undefined;
+    expect(disabled).toBe(true);
+  } finally {
+    rectSpy.mockRestore();
+    gridHooks.editor = null;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
+
+// File -> Refresh Sessions must match F5 - every saved location re-indexes,
+// not only the first.
+it("refreshes every saved location from the File menu", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_data_dirs") {
+      return ["C:/d1", "C:/d2"];
+    }
+    if (command === "scan_kit_read_catalog") {
+      return { locations: ["C:/d1", "C:/d2"], rows: [], exams: [], selected: [] };
+    }
+    if (command === "scan_kit_last_main_tab") {
+      return null;
+    }
+    if (command === "scan_kit_window_geometry") {
+      return { width: 1200, height: 800, x: 80, y: 80 };
+    }
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command === "scan_kit_poll") {
+      throw new Error("stop the task");
+    }
+    if (command === "scan_kit_cancel") {
+      return null;
+    }
+    return null;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  try {
+    root = createRoot(host);
+    await act(async () => {
+      root?.render(<App />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    const file = [...document.body.querySelectorAll("button")].find((item) => item.textContent?.includes("File"));
+    await act(async () => {
+      file?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const refresh = [...document.body.querySelectorAll("[role='menuitem'], [data-slot='menubar-item']")].find(
+      (node) => node.textContent?.includes("Refresh Sessions"),
+    );
+    expect(refresh).toBeDefined();
+    const disabled =
+      refresh?.getAttribute("aria-disabled") === "true" ||
+      (refresh as HTMLElement)?.dataset.disabled !== undefined;
+    expect(disabled).toBe(false);
+    invokeMock.mock.calls.length = 0;
+    await act(async () => {
+      refresh?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    const paths = invokeMock.mock.calls
+      .filter(([command]) => command === "scan_kit_start")
+      .map(([, args]) => (args as { path?: string })?.path);
+    expect(paths).toContain("C:/d1");
+    expect(paths).toContain("C:/d2");
+  } finally {
     if (original != null) {
       invokeMock.mockImplementation(original);
     }

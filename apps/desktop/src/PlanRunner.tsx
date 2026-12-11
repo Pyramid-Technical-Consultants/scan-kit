@@ -185,7 +185,15 @@ export function PlanRunner() {
             // view after a few consecutive failures.
             statusFailures.current += 1;
             if (statusFailures.current >= 3) {
-              setView((current) => ({ ...current, connected: false }));
+              // Offline means the live readouts are stale — reset them with
+              // the controls instead of leaving Start/Stop clickable lies.
+              setView((current) => ({
+                ...IDLE,
+                host: current.host,
+                version: current.version,
+                device_type: current.device_type,
+                session_id: current.session_id,
+              }));
             }
             // Toast the transitions (lost contact, went offline) — a
             // persistent failure logs without re-toasting every interval.

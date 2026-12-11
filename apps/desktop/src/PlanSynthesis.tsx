@@ -317,6 +317,7 @@ export function PlanSynthesis() {
     setPlan(null);
     setPreview(null);
     setPreviewError(null);
+    setError(null);
     setValues((current) => ({ ...current, [key]: value }));
   }
 
@@ -464,6 +465,7 @@ export function PlanSynthesis() {
     setPlan(null);
     setPreview(null);
     setPreviewError(null);
+    setError(null);
     setValues((current) => ({ ...current, ...next }));
   };
   return (
