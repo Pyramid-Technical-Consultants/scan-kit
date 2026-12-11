@@ -12,6 +12,7 @@ import {
 
 import { useResizableColumns } from "@/grid-theme";
 import { selectedSessionIds, selectWholeRows } from "@/grid-selection";
+import { notifyError } from "@/notify";
 import { sessionColor } from "@/session-colors";
 import { drawSessionCheckbox, type CheckPaint } from "@/session-checkbox";
 import { sessionMenuPoint } from "@/session-menu";
@@ -299,7 +300,13 @@ export function LibraryTable({
       const [col, rowIndex] = cell;
       const source = order[rowIndex];
       const row = source == null ? undefined : rows[source];
-      if (row == null || folder == null) {
+      if (row == null) {
+        // The row vanished mid-edit (catalog refresh, trash) — the typed
+        // text has nowhere to land; dropping it silently loses the input.
+        notifyError("The session was removed before the edit could be saved", "note-edit");
+        return;
+      }
+      if (folder == null) {
         return;
       }
       if (col === 0 && newValue.kind === GridCellKind.Boolean) {

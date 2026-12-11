@@ -147,11 +147,13 @@ export function editCell(nodes: FormNode[], id: string, row: number, column: num
 export function FormTree({
   nodes,
   hideUnused,
+  disabled = false,
   onField,
   onCell,
 }: {
   nodes: FormNode[];
   hideUnused: boolean;
+  disabled?: boolean;
   onField: (id: string, value: string) => void;
   onCell: (id: string, cell: Item, value: string) => void;
 }) {
@@ -162,6 +164,7 @@ export function FormTree({
           key={`${node.kind}-${node.id ?? node.title}-${index}`}
           node={node}
           hideUnused={hideUnused}
+          disabled={disabled}
           onField={onField}
           onCell={onCell}
         />
@@ -173,11 +176,13 @@ export function FormTree({
 function FormNodeView({
   node,
   hideUnused,
+  disabled,
   onField,
   onCell,
 }: {
   node: FormNode;
   hideUnused: boolean;
+  disabled: boolean;
   onField: (id: string, value: string) => void;
   onCell: (id: string, cell: Item, value: string) => void;
 }) {
@@ -185,7 +190,9 @@ function FormNodeView({
     return null;
   }
   if (node.kind === "section") {
-    return <FormSection node={node} hideUnused={hideUnused} onField={onField} onCell={onCell} />;
+    return (
+      <FormSection node={node} hideUnused={hideUnused} disabled={disabled} onField={onField} onCell={onCell} />
+    );
   }
   if (node.kind === "fields") {
     const fields = (node.fields ?? []).filter((field) => !(hideUnused && field.dead));
@@ -199,6 +206,7 @@ function FormNodeView({
             <Field key={field.id} orientation="horizontal" className={fieldBoxClass(field)}>
               <Checkbox
                 id={field.id}
+                disabled={disabled}
                 checked={field.value.toLowerCase() === "true"}
                 onCheckedChange={(next) => onField(field.id, next === true ? "true" : "false")}
               />
@@ -209,7 +217,11 @@ function FormNodeView({
           ) : (
             <Field key={field.id} className={fieldBoxClass(field)}>
               <FieldLabel title={field.tooltip}>{field.label}</FieldLabel>
-              <Input value={field.value} onChange={(event) => onField(field.id, event.target.value)} />
+              <Input
+                disabled={disabled}
+                value={field.value}
+                onChange={(event) => onField(field.id, event.target.value)}
+              />
             </Field>
           ),
         )}
@@ -224,6 +236,7 @@ function FormNodeView({
         columns={node.columns ?? []}
         rows={node.rows ?? []}
         hideUnused={hideUnused}
+        disabled={disabled}
         onCell={onCell}
       />
     );
@@ -234,11 +247,13 @@ function FormNodeView({
 function FormSection({
   node,
   hideUnused,
+  disabled,
   onField,
   onCell,
 }: {
   node: FormNode;
   hideUnused: boolean;
+  disabled: boolean;
   onField: (id: string, value: string) => void;
   onCell: (id: string, cell: Item, value: string) => void;
 }) {
@@ -246,7 +261,13 @@ function FormSection({
   const body =
     !node.collapsible || open ? (
       <CardContent>
-        <FormTree nodes={node.nodes ?? []} hideUnused={hideUnused} onField={onField} onCell={onCell} />
+        <FormTree
+          nodes={node.nodes ?? []}
+          hideUnused={hideUnused}
+          disabled={disabled}
+          onField={onField}
+          onCell={onCell}
+        />
       </CardContent>
     ) : null;
   return (
@@ -278,6 +299,7 @@ function XmlGrid({
   columns,
   rows,
   hideUnused,
+  disabled,
   onCell,
 }: {
   id: string;
@@ -285,6 +307,7 @@ function XmlGrid({
   columns: FormColumn[];
   rows: string[][];
   hideUnused: boolean;
+  disabled: boolean;
   onCell: (id: string, cell: Item, value: string) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -303,8 +326,9 @@ function XmlGrid({
         title: item.column.label,
         id: `${item.column.name}#${item.index}`,
         width: Math.min(180, Math.max(88, item.column.label.length * 9 + 28)),
+        readonly: disabled,
       })),
-    [shown],
+    [shown, disabled],
   );
   const { columns: gridColumns, onColumnResize } = useResizableColumns(baseColumns);
   useEffect(() => {
@@ -347,6 +371,11 @@ function XmlGrid({
             height={height}
             columns={gridColumns}
             rows={rows.length}
+            // gridHeight budgets 36px of header + 28px rows — without these
+            // the grid falls back to its own defaults and clips differently
+            // from the sibling grids that pass them explicitly.
+            rowHeight={28}
+            headerHeight={36}
             getCellContent={getCell}
             theme={theme}
             rowMarkers="number"

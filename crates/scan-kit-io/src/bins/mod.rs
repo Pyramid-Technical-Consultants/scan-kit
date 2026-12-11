@@ -1373,14 +1373,25 @@ fn controls(
         )
         .grouped("Plot Style"),
     );
+    // A stored cutoff is any percent — a hand-edited config keeps e.g. 7,
+    // which matches no preset and would render the select blank while the
+    // contour still uses it. Offer the live value alongside the presets.
+    let cutoff_value = cutoff.round().to_string();
+    let mut cutoff_options: Vec<String> = ["0", "5", "10", "20"]
+        .iter()
+        .map(|option| (*option).to_string())
+        .collect();
+    if !cutoff_options.contains(&cutoff_value) {
+        cutoff_options.push(cutoff_value.clone());
+    }
+    cutoff_options.sort_by(|left, right| {
+        left.parse::<f32>()
+            .unwrap_or(f32::INFINITY)
+            .total_cmp(&right.parse::<f32>().unwrap_or(f32::INFINITY))
+    });
     controls.push(
-        control(
-            "cutoff",
-            "Contour Cutoff",
-            &["0", "5", "10", "20"],
-            &cutoff.round().to_string(),
-        )
-        .grouped("Plot Style"),
+        Control::plain("cutoff", "Contour Cutoff", cutoff_options, cutoff_value)
+            .grouped("Plot Style"),
     );
     controls.push(
         control("hist", "Show Panel", &["Off", "On"], on(hist))
@@ -2544,6 +2555,36 @@ mod tests {
         );
         assert!(scene.controls.iter().any(|control| control.id == "bins"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contour_cutoff_offers_a_stored_value_outside_the_presets() {
+        // A hand-edited cutoff like 7 matches no preset — the select must
+        // still show it or it renders blank while the contour uses 7%.
+        let scene = bins(
+            std::path::Path::new("."),
+            &[],
+            &serde_json::json!({"glyph": "Contour", "cutoff": "7"}),
+        );
+        let cutoff = scene
+            .controls
+            .iter()
+            .find(|control| control.id == "cutoff")
+            .expect("contour keeps the cutoff control");
+        assert_eq!(cutoff.value, "7");
+        assert_eq!(cutoff.labels(), vec!["0", "5", "7", "10", "20"]);
+        // A preset value stays put — no duplicate option appears.
+        let preset = bins(
+            std::path::Path::new("."),
+            &[],
+            &serde_json::json!({"glyph": "Contour", "cutoff": "10"}),
+        );
+        let control = preset
+            .controls
+            .iter()
+            .find(|control| control.id == "cutoff")
+            .unwrap();
+        assert_eq!(control.labels(), vec!["0", "5", "10", "20"]);
     }
 
     #[test]

@@ -28,6 +28,19 @@ export type CatalogParam = {
 
 const BESIDE_LABEL = "w-28 shrink-0 flex-none! leading-snug";
 
+function catalogNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  // catalogInputNumber keeps non-canonical text ("1.0", "1e2") as a string —
+  // an empty or non-numeric string must not parse to a match.
+  if (typeof value === "string" && value.trim() !== "") {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+  return null;
+}
+
 export function catalogShown(
   param: { visible_when?: CatalogParam["visible_when"] },
   values: Record<string, unknown>,
@@ -36,7 +49,17 @@ export function catalogShown(
     return true;
   }
   return Object.entries(param.visible_when).every(([key, allowed]) =>
-    allowed.some((item) => item === values[key]),
+    allowed.some((item) => {
+      if (item === values[key]) {
+        return true;
+      }
+      // Strict equality hides a param whose controlling value is numerically
+      // equal but typed differently ("1.0" vs 1) — compare as numbers when
+      // both sides parse. Booleans never parse, so true stays distinct from 1.
+      const a = catalogNumber(item);
+      const b = catalogNumber(values[key]);
+      return a != null && b != null && a === b;
+    }),
   );
 }
 

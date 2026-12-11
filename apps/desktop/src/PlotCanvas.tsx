@@ -14,6 +14,13 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const plotter = useRef<Plotter | null>(null);
   const creating = useRef<HTMLCanvasElement | null>(null);
+  // Set only when WebPlot.create itself rejected — the one state where a
+  // later fit may try again. A trap after a successful create retires the
+  // plot on purpose and must not be rebuilt on a suspect wasm heap.
+  const createFailed = useRef(false);
+  // The mount effect's create closure, so fitCanvas can retry a rejected
+  // create with the same `live` guard instead of duplicating the sequence.
+  const acquire = useRef<(() => void) | null>(null);
   const frame = useRef(0);
   const [epoch, setEpoch] = useState(0);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -62,6 +69,11 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
       node.width = next.width;
       node.height = next.height;
     }
+    // A rejected WebPlot.create leaves the canvas blank: the cache evicts
+    // the failure, so the next fit retries through the effect's closure.
+    if (plotter.current == null && creating.current !== node && createFailed.current) {
+      acquire.current?.();
+    }
     if (plotter.current != null) {
       try {
         plotter.current.resize(next.width, next.height);
@@ -89,29 +101,37 @@ export function PlotCanvas({ bytes }: { bytes: Uint8Array }) {
     observer.observe(node);
     const unwatchDpr = watchDpr(fitCanvas);
     fitCanvas();
-    creating.current = node;
-    plotterFor(node)
-      .then((plot) => {
-        if (creating.current === node) {
-          creating.current = null;
-        }
-        if (!live) {
-          return;
-        }
-        plotter.current = plot;
-        setEpoch((value) => value + 1);
-        fitCanvas();
-      })
-      .catch((reason: unknown) => {
-        if (creating.current === node) {
-          creating.current = null;
-        }
-        if (live) {
-          setRuntimeError(messageOf(reason));
-        }
-      });
+    const create = () => {
+      creating.current = node;
+      plotterFor(node)
+        .then((plot) => {
+          if (creating.current === node) {
+            creating.current = null;
+          }
+          createFailed.current = false;
+          if (!live) {
+            return;
+          }
+          plotter.current = plot;
+          setEpoch((value) => value + 1);
+          fitCanvas();
+        })
+        .catch((reason: unknown) => {
+          if (creating.current === node) {
+            creating.current = null;
+          }
+          createFailed.current = true;
+          if (live) {
+            setRuntimeError(messageOf(reason));
+          }
+        });
+    };
+    acquire.current = create;
+    createFailed.current = false;
+    create();
     return () => {
       live = false;
+      acquire.current = null;
       observer.disconnect();
       unwatchDpr();
       creating.current = null;

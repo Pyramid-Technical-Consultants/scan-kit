@@ -375,6 +375,13 @@ export function AnalysisView({
   // The canvas whose WebPlot.create is in flight — a width write while the
   // surface is being configured resets the only context it will ever get.
   const creating = useRef<HTMLCanvasElement | null>(null);
+  // Set only when WebPlot.create itself rejected — the one state where a
+  // later fit may try again. A fatal trap retires the plot on purpose (the
+  // shared wasm heap is untrusted) and never sets this flag.
+  const createFailed = useRef(false);
+  // The mount effect's create closure, so fitCanvas can retry a rejected
+  // create with the same `live` guard instead of duplicating the sequence.
+  const acquire = useRef<(() => void) | null>(null);
   const payload = useRef<Uint8Array | null>(null);
   const hold = useRef(0);
   const taskId = useRef(0);
@@ -596,6 +603,11 @@ export function AnalysisView({
     if (plotter.current == null && creating.current !== node && (node.width !== next.width || node.height !== next.height)) {
       node.width = next.width;
       node.height = next.height;
+    }
+    // A rejected WebPlot.create leaves the canvas blank: the cache evicts
+    // the failure, so the next fit retries through the effect's closure.
+    if (plotter.current == null && creating.current !== node && createFailed.current) {
+      acquire.current?.();
     }
     const plot = plotter.current;
     if (plot != null) {
@@ -869,29 +881,37 @@ export function AnalysisView({
     observer.observe(node);
     const unwatchDpr = watchDpr(fitCanvas);
     fitCanvas();
-    creating.current = node;
     const settle = () => {
       if (creating.current === node) {
         creating.current = null;
       }
     };
-    plotterFor(node)
-      .then((plot) => {
-        settle();
-        if (!live) {
-          return;
-        }
-        plotter.current = plot;
-        setPlotEpoch((epoch) => epoch + 1);
-        fitCanvas();
-        loadPayload();
-      })
-      .catch((reason: unknown) => {
-        settle();
-        notifyError(messageOf(reason), "analysis");
-      });
+    const create = () => {
+      creating.current = node;
+      plotterFor(node)
+        .then((plot) => {
+          settle();
+          createFailed.current = false;
+          if (!live) {
+            return;
+          }
+          plotter.current = plot;
+          setPlotEpoch((epoch) => epoch + 1);
+          fitCanvas();
+          loadPayload();
+        })
+        .catch((reason: unknown) => {
+          settle();
+          createFailed.current = true;
+          notifyError(messageOf(reason), "analysis");
+        });
+    };
+    acquire.current = create;
+    createFailed.current = false;
+    create();
     return () => {
       live = false;
+      acquire.current = null;
       observer.disconnect();
       unwatchDpr();
       creating.current = null;

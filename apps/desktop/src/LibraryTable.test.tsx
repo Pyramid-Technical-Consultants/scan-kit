@@ -8,8 +8,10 @@ import {
   compareRows,
   LibraryTable,
   type LibraryRow,
+  type Sort,
   type SortKey,
 } from "./LibraryTable";
+import { notifyError } from "@/notify";
 
 type EditorProps = {
   getCellContent: (cell: readonly [number, number]) => GridCell;
@@ -54,6 +56,12 @@ vi.mock("@glideapps/glide-data-grid", () => ({
     return <div data-grid="" />;
   },
   GridCellKind: { Text: "text", Boolean: "boolean" },
+}));
+
+vi.mock("@/notify", () => ({
+  notify: vi.fn(),
+  notifyError: vi.fn(),
+  logError: vi.fn(),
 }));
 
 function row(id: string, extra: Partial<LibraryRow> = {}): LibraryRow {
@@ -368,4 +376,50 @@ it("shows the pending note text while the commit is still in flight", async () =
   await act(async () => {
     release?.();
   });
+});
+
+// A catalog refresh can drop the row while its note editor is open — the
+// typed text has nowhere to land, and silently discarding it loses input.
+it("tells the user when a note edit lands on a vanished row", async () => {
+  vi.mocked(notifyError).mockClear();
+  const commits: string[] = [];
+  const props = {
+    displayIds: ["s1"],
+    sort: { key: "session_id", direction: "asc" } as Sort,
+    theme: {} as Theme,
+    width: 640,
+    height: 240,
+    checks: paint,
+    selectedIds: [] as string[],
+    folder: "library",
+    gridSelection: selection,
+    onGridSelectionChange: () => {},
+    onSort: () => {},
+    onRowCheck: () => {},
+    onHeaderCheck: () => {},
+    onCommitNote: (edit: { after: string }) => {
+      commits.push(edit.after);
+      return Promise.resolve(true);
+    },
+    onOpenMenu: () => {},
+    pendingNotes: { current: new Map() },
+  };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<LibraryTable rows={[row("s1")]} order={[0]} {...props} />);
+  });
+  // The refresh removes the session — the grid stays mounted with no rows.
+  await act(async () => {
+    root?.render(<LibraryTable rows={[]} order={[]} {...props} />);
+  });
+  await act(async () => {
+    editor?.onCellEdited([9, 0], { kind: "text", data: "typed" });
+  });
+  expect(vi.mocked(notifyError)).toHaveBeenCalledWith(
+    "The session was removed before the edit could be saved",
+    "note-edit",
+  );
+  expect(commits).toEqual([]);
 });

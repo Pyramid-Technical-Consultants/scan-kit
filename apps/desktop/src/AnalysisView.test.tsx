@@ -9,7 +9,7 @@ import { logLines } from "./debug-log";
 import { PageLoad } from "./page-load";
 import { sessionColor } from "./session-colors";
 
-const { followPlot, paintPlot, plotBrick, plotTrap, plotFail, plotFrames, plotGate, plotInits, plotRecords } = vi.hoisted(() => {
+const { followPlot, paintPlot, plotBrick, plotTrap, plotFail, plotFrames, plotGate, plotInits, plotRecords, plotCreateFail } = vi.hoisted(() => {
   let ready: Promise<void> = Promise.resolve();
   let release: () => void = () => {};
   return {
@@ -31,6 +31,7 @@ const { followPlot, paintPlot, plotBrick, plotTrap, plotFail, plotFrames, plotGa
       cursor: number[];
     }[],
     plotFail: { at: 0, loads: 0 },
+    plotCreateFail: { count: 0 },
     plotBrick: { on: false },
     plotTrap: { doseAction: false, doseCursor: false, resize: false, paint: false, setLine: false, follow: false },
     plotGate: {
@@ -245,6 +246,10 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
   },
   WebPlot: {
     create: async (node: HTMLCanvasElement) => {
+      if (plotCreateFail.count > 0) {
+        plotCreateFail.count -= 1;
+        throw new Error("no context yet");
+      }
       const record = {
         width: node.width,
         height: node.height,
@@ -354,6 +359,7 @@ afterEach(() => {
   plotRecords.splice(0);
   plotFail.at = 0;
   plotFail.loads = 0;
+  plotCreateFail.count = 0;
   plotBrick.on = false;
   plotTrap.doseAction = false;
   plotTrap.doseCursor = false;
@@ -1462,6 +1468,58 @@ it("retires a plot whose resize traps instead of throwing out of the observer", 
     expect(logLines().join("\n")).toContain("plot renderer crashed");
   } finally {
     plotTrap.resize = false;
+    restoreBox();
+    globalThis.ResizeObserver = PreviousObserver;
+  }
+});
+
+it("retries a rejected plot create on the next resize", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const restoreBox = canvasBox(640, 480);
+  const queued: ResizeObserverCallback[] = [];
+  const PreviousObserver = globalThis.ResizeObserver;
+  class RecordingObserver {
+    constructor(callback: ResizeObserverCallback) {
+      queued.push(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = RecordingObserver as unknown as typeof ResizeObserver;
+  plotCreateFail.count = 1;
+  try {
+    await act(() => {
+      root = createRoot(host);
+      root.render(
+        <AnalysisView
+          viewId="bins"
+          folder="C:/data"
+          sessions={[{ id: "a", note: "" }]}
+          onBack={() => undefined}
+          onOpenView={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    // The rejected create is reported once — and without the resize retry
+    // nothing ever calls plotterFor again, leaving the canvas blank forever.
+    expect(plotRecords).toHaveLength(0);
+    expect(logLines().join("\n")).toContain("no context yet");
+    expect(queued.length).toBeGreaterThan(0);
+    await act(async () => {
+      for (const callback of queued) {
+        callback([], {} as ResizeObserver);
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(plotRecords).toHaveLength(1);
+    expect(plotRecords[0]?.loads ?? 0).toBeGreaterThan(0);
+  } finally {
+    plotCreateFail.count = 0;
     restoreBox();
     globalThis.ResizeObserver = PreviousObserver;
   }

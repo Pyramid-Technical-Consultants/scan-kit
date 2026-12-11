@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlotCanvas } from "@/PlotCanvas";
 
 const mocks = vi.hoisted(() => ({
+  failCreates: 0,
   failLoad: false,
   plots: [] as Array<{
     load: ReturnType<typeof vi.fn>;
@@ -22,6 +23,10 @@ vi.mock("@/wasm/scan_kit_plot.js", () => ({
   default: async () => undefined,
   WebPlot: {
     create: async () => {
+      if (mocks.failCreates > 0) {
+        mocks.failCreates -= 1;
+        throw new Error("no context yet");
+      }
       const plot = {
         backend: () => "test",
         load: vi.fn(() => {
@@ -53,6 +58,7 @@ afterEach(() => {
   root = null;
   document.body.replaceChildren();
   mocks.plots.length = 0;
+  mocks.failCreates = 0;
   mocks.failLoad = false;
 });
 
@@ -129,6 +135,52 @@ describe("PlotCanvas", () => {
     await vi.waitFor(() => {
       expect(host.textContent ?? "").not.toContain("surface lost");
     });
+  });
+
+  it("retries a rejected plot create on the next resize", async () => {
+    mocks.failCreates = 1;
+    const resized: ResizeObserverCallback[] = [];
+    const realObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: ResizeObserverCallback) {
+        resized.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const rectSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect")
+      .mockImplementation(() => new DOMRect(0, 0, 200, 100));
+    const host = document.createElement("div");
+    document.body.append(host);
+    try {
+      root = createRoot(host);
+      await act(async () => {
+        root?.render(<PlotCanvas bytes={new Uint8Array([1, 2, 3])} />);
+      });
+      // The rejected create reports through the overlay — and nothing else
+      // ever calls plotterFor again, so without the resize retry the canvas
+      // would stay blank forever.
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain("no context yet");
+      });
+      expect(mocks.plots).toHaveLength(0);
+      await act(async () => {
+        for (const callback of resized) {
+          callback([], {} as ResizeObserver);
+        }
+      });
+      await flush();
+      await flush();
+      expect(mocks.plots).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(mocks.plots[0]?.load).toHaveBeenCalled();
+      });
+    } finally {
+      globalThis.ResizeObserver = realObserver;
+      rectSpy.mockRestore();
+    }
   });
 
   it("retires a plot when loading traps the wasm instance", async () => {
