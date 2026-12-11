@@ -1036,7 +1036,21 @@ export default function App() {
             invoke("scan_kit_select_sessions", { path: root, sessionIds }),
           );
           selectionChain.current = run.catch(() => undefined);
-          await run;
+          try {
+            await run;
+          } catch (error: unknown) {
+            // Expired remote credentials open the password dialog like
+            // indexLocation does — a raw "authentication required" toast
+            // would leave the user stuck. The optimistic local selection
+            // stays; the re-index after the password lands reconciles the
+            // catalog, and the remaining roots still get their writes.
+            if (authenticationRequired(error)) {
+              setPassword("");
+              setPasswordFor(root);
+              continue;
+            }
+            throw error;
+          }
         }
         if (next.capped) {
           notify("At most five sessions can be selected.", "selection");

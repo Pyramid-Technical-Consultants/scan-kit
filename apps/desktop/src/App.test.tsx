@@ -650,3 +650,102 @@ it("refreshes every saved location from the File menu", async () => {
     }
   }
 });
+
+// Expired remote credentials must open the password dialog like indexing
+// does — a raw "authentication required" toast leaves the user stuck, and
+// rolling back the optimistic checkmark loses the selection they just made.
+it("opens the password dialog when session selection hits expired credentials", async () => {
+  const invokeMock = vi.mocked(invoke);
+  const original = invokeMock.getMockImplementation();
+  const libraryRow = {
+    session_id: "s1",
+    folder_id: "f1",
+    library: "C:/data",
+    storage_path: "C:/data/s1",
+    selected: false,
+    note: "",
+    date: "date",
+    date_iso: "2020-01-02",
+    mu: "1",
+    mu_value: 1,
+    extent: "2",
+    extent_value: 2,
+    layers: "3",
+    layers_value: 3,
+    time: "4",
+    time_value: 4,
+    room: "5",
+    room_value: 5,
+    config: "cfg",
+  };
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === "scan_kit_data_dirs") {
+      return ["C:/data"];
+    }
+    if (command === "scan_kit_read_catalog") {
+      return { locations: ["C:/data"], rows: [libraryRow], exams: [], selected: [] };
+    }
+    if (command === "scan_kit_last_main_tab") {
+      return null;
+    }
+    if (command === "scan_kit_window_geometry") {
+      return { width: 1200, height: 800, x: 80, y: 80 };
+    }
+    if (command === "scan_kit_about") {
+      return null;
+    }
+    if (command === "scan_kit_start") {
+      throw new Error("no indexing in this test");
+    }
+    if (command === "scan_kit_select_sessions") {
+      throw new Error("authentication required: credentials expired");
+    }
+    return null;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 600,
+        width: 800, height: 600,
+        toJSON() { return {}; },
+      }) as DOMRect,
+  );
+  try {
+    root = createRoot(host);
+    const shell = root;
+    await act(async () => {
+      shell.render(<App />);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    const shots = (window as unknown as { __scanKitShots?: { selectSessions?: (ids: string[]) => void } })
+      .__scanKitShots;
+    expect(shots?.selectSessions).toBeDefined();
+    await act(async () => {
+      shots?.selectSessions?.(["s1"]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const writes = invokeMock.mock.calls.filter(([command]) => command === "scan_kit_select_sessions");
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).toMatchObject({ path: "C:/data", sessionIds: ["f1"] });
+    // The password dialog opens for the failing root instead of a bare toast.
+    expect(document.body.textContent).toContain("needs a password");
+    expect(document.body.textContent).toContain("Password");
+    // The optimistic local selection stays checked — no rollback.
+    const cell = (
+      gridHooks.editor as unknown as {
+        getCellContent?: (cell: readonly [number, number]) => { data?: unknown };
+      }
+    )?.getCellContent?.([0, 0]);
+    expect(cell?.data).toBe(true);
+  } finally {
+    rectSpy.mockRestore();
+    gridHooks.editor = null;
+    if (original != null) {
+      invokeMock.mockImplementation(original);
+    }
+  }
+});
