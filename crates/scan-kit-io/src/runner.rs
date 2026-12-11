@@ -139,12 +139,21 @@ pub fn connect(db: &Path, host: &str) -> Result<Value, String> {
     if DISCONNECTS.load(Ordering::Acquire) != generation {
         return Err(connection_gone(live()));
     }
-    let version = http_json(&host, "admin/version").unwrap_or(Value::Null);
-    let device_type = http_json(&host, "admin/device_type").unwrap_or(Value::Null);
-    let session_directory = http_json(&host, SESSION_DIRECTORY)
+    // Advisory GETs — every result is discard-on-error, so bound each on
+    // a short deadline. http()'s ~2min exchange budget would freeze
+    // connect behind a file server that accepts TCP but never answers.
+    #[cfg(test)]
+    const ADVISORY_TIMEOUT: Duration = Duration::from_millis(200);
+    #[cfg(not(test))]
+    const ADVISORY_TIMEOUT: Duration = Duration::from_secs(2);
+    let version = http_json_timed(&host, "admin/version", ADVISORY_TIMEOUT).unwrap_or(Value::Null);
+    let device_type =
+        http_json_timed(&host, "admin/device_type", ADVISORY_TIMEOUT).unwrap_or(Value::Null);
+    let session_directory = http_json_timed(&host, SESSION_DIRECTORY, ADVISORY_TIMEOUT)
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| DEFAULT_SESSION_ROOT.into());
-    let session_id = session_capture::live_session_id(&host).unwrap_or_default();
+    let session_id =
+        session_capture::live_session_id_timed(&host, ADVISORY_TIMEOUT).unwrap_or_default();
     if DISCONNECTS.load(Ordering::Acquire) != generation {
         return Err(connection_gone(live()));
     }
@@ -1139,20 +1148,21 @@ fn rmp_from_json(value: &Value) -> rmpv::Value {
     }
 }
 
-fn http_json(host: &str, path: &str) -> Option<Value> {
-    http_json_file(host, path, "value.json")
-}
-
-/// JSON read on a short deadline, for subnet discovery probes.
+/// JSON read on a short deadline, for subnet discovery probes and other
+/// best-effort lookups that must not wait out http()'s exchange budget.
 pub(crate) fn http_json_timed(host: &str, path: &str, timeout: Duration) -> Option<Value> {
-    let url = io_url(host, path, "value.json").ok()?;
-    let body = http_tuned(&url, "GET", None, timeout, timeout).ok()?;
-    serde_json::from_slice(&body).ok()
+    http_json_file_timed(host, path, "value.json", timeout)
 }
 
-pub(crate) fn http_json_file(host: &str, path: &str, file_name: &str) -> Option<Value> {
+/// `value.json`-style read on a caller-set deadline, for advisory lookups.
+pub(crate) fn http_json_file_timed(
+    host: &str,
+    path: &str,
+    file_name: &str,
+    timeout: Duration,
+) -> Option<Value> {
     let url = io_url(host, path, file_name).ok()?;
-    let body = http(&url, "GET", None).ok()?;
+    let body = http_tuned(&url, "GET", None, timeout, timeout).ok()?;
     serde_json::from_slice(&body).ok()
 }
 
@@ -1402,9 +1412,15 @@ fn final_response(raw: &[u8]) -> Option<(u16, usize, usize)> {
     let mut at = 0;
     loop {
         let split = raw.get(at..)?.windows(4).position(|w| w == b"\r\n\r\n")? + at;
-        let status: u16 = String::from_utf8_lossy(&raw[at..split])
-            .split_whitespace()
-            .nth(1)
+        let head = String::from_utf8_lossy(&raw[at..split]);
+        let mut tokens = head.split_whitespace();
+        // The version token must be HTTP/* — "X: 200 OK" would otherwise
+        // parse its second token as a status and accept a non-HTTP reply.
+        if !tokens.next().unwrap_or_default().starts_with("HTTP/") {
+            return None;
+        }
+        let status: u16 = tokens
+            .next()
             .and_then(|code| code.parse().ok())
             .unwrap_or(0);
         if (100..200).contains(&status) {
@@ -1813,7 +1829,7 @@ mod tests {
             http_response(404, "NO", b"")
         });
         let host = format!("127.0.0.1:{port}");
-        let value = http_json(&host, "admin/version").unwrap();
+        let value = http_json_timed(&host, "admin/version", Duration::from_secs(5)).unwrap();
         assert_eq!(value["n"], 1);
         let chunked = http(&format!("http://{host}/chunked-path"), "GET", None).unwrap();
         assert_eq!(chunked, b"hello");
@@ -2175,5 +2191,103 @@ mod tests {
         assert!(!live());
         assert_eq!(catalog(&db)["connected"], json!(false));
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_non_http_reply_is_not_a_response() {
+        // "X: 200 OK" yields 200 out of its second token — the version
+        // token must start with HTTP/ or the head is not a response.
+        assert!(final_response(b"X: 200 OK\r\n\r\nbody").is_none());
+        let (status, _, body_at) =
+            final_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"[body_at..],
+            b"body"
+        );
+        // A 1xx preamble still defers to the final response.
+        let raw = b"HTTP/1.1 103 Early Hints\r\n\r\nX: 200 OK\r\n\r\nbody";
+        assert!(final_response(raw).is_none());
+    }
+
+    // [req:SK-SFTW-032]
+    #[test]
+    fn connect_does_not_wait_out_a_silent_file_server() {
+        use std::net::TcpListener;
+        let _flag_guard = FLAG_LOCK.lock().unwrap();
+        let _live_guard = LIVE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        *lock() = None;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // One listener plays both roles: the first connection is the mpack
+        // socket (answered promptly), every later one is an advisory HTTP
+        // GET the server accepts and never answers.
+        let reply = {
+            let pairs: Vec<(rmpv::Value, rmpv::Value)> = STATUS_PATHS
+                .iter()
+                .map(|path| {
+                    (
+                        rmpv::Value::from(field_subscribe_key(path).as_str()),
+                        rmpv::Value::from(0),
+                    )
+                })
+                .collect();
+            rmpv::Value::Map(vec![
+                (rmpv::Value::from("event"), rmpv::Value::from("update")),
+                (rmpv::Value::from("data"), rmpv::Value::Map(pairs)),
+            ])
+        };
+        thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut socket = accept_mpack(stream);
+            for _ in 0..32 {
+                let Ok(Message::Binary(_)) = socket.read() else {
+                    break;
+                };
+                let mut bytes = Vec::new();
+                rmpv::encode::write_value(&mut bytes, &reply).unwrap();
+                if socket.send(Message::Binary(bytes.into())).is_err() {
+                    break;
+                }
+            }
+            // Advisory HTTP GETs land here — hold each connection open
+            // without ever answering.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                held.push(stream);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("sk_connect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        let host = format!("127.0.0.1:{port}");
+        // The untimed advisory GETs would sit ~2min each on this peer —
+        // the bounded join fails the test long before that if connect()
+        // does not route them through the timed variants.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_db = db.clone();
+        let worker_host = host.clone();
+        thread::spawn(move || {
+            let _ = tx.send(connect(&worker_db, &worker_host));
+        });
+        let body = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("connect hung behind a silent file server")
+            .expect("connect failed");
+        // Every advisory read fell back to its default — proof the timed
+        // variants ran (a peer that answered would have filled these in).
+        assert_eq!(body["version"].as_str(), Some(""));
+        assert_eq!(body["device_type"].as_str(), Some(""));
+        assert_eq!(body["session_id"].as_str(), Some(""));
+        assert_eq!(
+            body["session_directory"].as_str(),
+            Some("/root/reports/session")
+        );
+        disconnect();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

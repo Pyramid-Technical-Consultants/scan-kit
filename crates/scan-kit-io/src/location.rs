@@ -161,7 +161,17 @@ pub(crate) fn discover_remote(
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or("library");
-    if is_remote_session(&mut *fs, &remote.path, root_name)? {
+    // A failed probe degrades like the local walk — flag the walk and keep
+    // descending; only a cancel aborts the discovery.
+    let session_hit = match is_remote_session(&mut *fs, &remote.path, root_name) {
+        Ok(hit) => hit,
+        Err(err) if err == "cancelled" => return Err(err),
+        Err(_) => {
+            walk_failed = true;
+            false
+        }
+    };
+    if session_hit {
         discover::add_directory(
             &mut entries,
             &mut skipped,
@@ -172,29 +182,39 @@ pub(crate) fn discover_remote(
             },
             root_name,
         );
-    } else if let Some(exam) = remote_exam(
-        &mut *fs,
-        &remote.path,
-        root_name,
-        canonical,
-        &mut walk_failed,
-        keep,
-    )? {
-        discover::add_exam(&mut exams, &mut skipped, exam, root_name);
     } else {
-        walk_remote(
+        let exam = match remote_exam(
             &mut *fs,
-            canonical,
             &remote.path,
-            "",
-            0,
-            &mut entries,
-            &mut skipped,
-            &mut archives,
-            &mut exams,
+            root_name,
+            canonical,
             &mut walk_failed,
             keep,
-        )?;
+        ) {
+            Ok(exam) => exam,
+            Err(err) if err == "cancelled" => return Err(err),
+            Err(_) => {
+                walk_failed = true;
+                None
+            }
+        };
+        if let Some(exam) = exam {
+            discover::add_exam(&mut exams, &mut skipped, exam, root_name);
+        } else {
+            walk_remote(
+                &mut *fs,
+                canonical,
+                &remote.path,
+                "",
+                0,
+                &mut entries,
+                &mut skipped,
+                &mut archives,
+                &mut exams,
+                &mut walk_failed,
+                keep,
+            )?;
+        }
     }
     discover::add_archives(&mut entries, &mut skipped, archives);
     exams.sort_by(|left, right| left.folder_name.cmp(&right.folder_name));
@@ -227,7 +247,7 @@ pub(crate) fn try_read_remote_session_file(
 ) -> Result<Option<Vec<u8>>, String> {
     let remote = require_remote(session_url)?;
     if archive_name(&remote.path) {
-        let local = materialize(session_url, session_url)?;
+        let local = materialize(session_url, session_url, session_id)?;
         return discover::try_read_session_file(&local, session_id, filename);
     }
     let mut fs = crate::remote::connect(&remote, &password_of(&remote))?;
@@ -239,7 +259,9 @@ pub(crate) fn try_read_remote_session_file(
     // {id}/{id}/ dir with no input_map.csv cannot steal the read, the same
     // way the local session_directory gates nested on marker_file.
     let nested_marker = if discover::valid_session_id(session_id) {
-        fs.read(&format!("{base}/{session_id}/input_map.csv"))?
+        // stat answers the layout question — a read would download the
+        // whole marker file just to test that the nested tree exists.
+        fs.stat(&format!("{base}/{session_id}/input_map.csv"))?
             .is_some()
     } else {
         false
@@ -345,7 +367,7 @@ pub(crate) fn recorded_directory(library: &Path, session_id: &str) -> Option<Pat
     let key = library_key(library);
     let place = recorded(&key, session_id)?;
     let local = if is_remote_location(&place) {
-        materialize(&key, &place).ok()?
+        materialize(&key, &place, session_id).ok()?
     } else {
         let path = PathBuf::from(&place);
         if !path.exists() {
@@ -369,7 +391,7 @@ pub(crate) fn catalog_directory(library: &Path, session_id: &str) -> Option<Path
         map.get(session_id).cloned()
     }?;
     let local = if is_remote_location(&hit.place) {
-        materialize(&hit.library, &hit.place).ok()?
+        materialize(&hit.library, &hit.place, &hit.session_id).ok()?
     } else {
         let path = PathBuf::from(&hit.place);
         if !path.exists() {
@@ -464,7 +486,11 @@ fn copy_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|err| err.into_inner())
 }
 
-fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, String> {
+fn materialize(
+    library_canonical: &str,
+    session_url: &str,
+    session_id: &str,
+) -> Result<PathBuf, String> {
     let _copy = copy_lock();
     // A forget_data_dir or rescan can drop the binding between the caller's
     // lookup and this copy - re-check under the copy lock so an orphaned
@@ -502,7 +528,7 @@ fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, St
         return Err("remote session path escapes the cache directory".into());
     }
     let dest = cache_dest(library_canonical, &relative);
-    let stamp_text = remote_stamp(&session)?;
+    let stamp_text = remote_stamp(&session, session_id)?;
     let stamp_path = stamp_file(&dest);
     // "0\n0" means the remote could not be stat'ed (a HEAD-less HTTP server,
     // an FTP dir with no MLST facts, or a deleted session) — it carries no
@@ -570,30 +596,38 @@ fn materialize(library_canonical: &str, session_url: &str) -> Result<PathBuf, St
     Ok(dest)
 }
 
-fn remote_stamp(session: &Remote) -> Result<String, String> {
+fn remote_stamp(session: &Remote, session_id: &str) -> Result<String, String> {
     let mut fs = crate::remote::connect(session, &password_of(session))?;
     // The directory's mtime only moves on entry add/remove — a file rewritten
     // in place needs the marker's stat or the cache never refreshes. A nested
     // session keeps its markers under {base}/{id}/; probe both layouts, inner
     // dir before container — mirroring remote_fingerprint's candidates.
     let base = session.path.trim_end_matches('/');
-    let leaf = base.rsplit('/').next().unwrap_or(base);
+    // The nested tree keys on the session id, not the path leaf — the
+    // fingerprint and the session reader both probe {base}/{session_id},
+    // and a session parked at the server root has an empty leaf while its
+    // markers sit under /{id}/.
+    let nested = format!("{base}/{session_id}");
     let mut dir_stat = None;
     // Same resolved order remote_fingerprint and the local
     // storage_fingerprint use — the nested files first when the nested
     // marker exists, because that is the file the reader serves.
-    let inner_first = match fs.stat(&format!("{base}/{leaf}/input_map.csv")) {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err(err) => return Err(err),
+    let inner_first = if discover::valid_session_id(session_id) {
+        match fs.stat(&format!("{nested}/input_map.csv")) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => return Err(err),
+        }
+    } else {
+        false
     };
     // With the nested marker the nested tree is authoritative — probing
     // the flat markers would stamp bytes the reader never serves.
     let markers: Vec<String> = if inner_first {
         vec![
-            format!("{base}/{leaf}/termination_summary.txt"),
-            format!("{base}/{leaf}/input_map.csv"),
-            format!("{base}/{leaf}"),
+            format!("{nested}/termination_summary.txt"),
+            format!("{nested}/input_map.csv"),
+            nested,
             base.to_owned(),
         ]
     } else {
@@ -801,9 +835,14 @@ fn walk_remote(
                 sessions.push(name.clone());
             }
             Ok(false) => {}
-            Err(_) => {
+            Err(err) => {
+                // A failed probe is not a skipped dir — the local walk's
+                // probe_meta degrades the same way: flag the walk, then
+                // let the exam/descend loops below still reach the subtree.
+                if err == "cancelled" {
+                    return Err(err);
+                }
                 *walk_failed = true;
-                skipped.push(child_rel.clone());
             }
         }
     }
@@ -842,14 +881,13 @@ fn walk_remote(
             }
             Ok(None) => {}
             Err(err) => {
-                // remote_exam's keep() cancel is a real abort, not a
-                // skipped directory.
+                // remote_exam's keep() cancel is a real abort. Any other
+                // failure still descends — exam_in failing locally leaves
+                // the walk to recurse into the directory the same way.
                 if err == "cancelled" {
                     return Err(err);
                 }
                 *walk_failed = true;
-                skipped.push(child_rel);
-                continue;
             }
         }
         walk_remote(
@@ -1432,11 +1470,20 @@ fn query_of(remote: &Remote) -> String {
         .unwrap_or_default()
 }
 
+/// ponytail: presigned queries are live credentials — bound the map so a
+/// long session cannot accumulate them process-lifetime. When full, the
+/// longest (most-derived) key goes first: its URLs fall back to a shallower
+/// stored query or re-supply their own on the next parse.
+const MAX_QUERIES: usize = 64;
+
 fn store_query(remote: &Remote) {
-    queries()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(remote.canonical.clone(), remote.query.clone());
+    let mut map = queries().lock().unwrap_or_else(|err| err.into_inner());
+    if map.len() >= MAX_QUERIES && !map.contains_key(&remote.canonical) {
+        if let Some(key) = map.keys().max_by_key(|key| key.len()).cloned() {
+            map.remove(&key);
+        }
+    }
+    map.insert(remote.canonical.clone(), remote.query.clone());
 }
 
 fn passwords() -> &'static Mutex<HashMap<String, String>> {
@@ -1945,10 +1992,14 @@ pub(crate) fn delete_storage(root: &str, paths: &[String]) -> Result<Vec<String>
                     // prefix check while the server resolves it outside the
                     // root — reject it before the prefix test.
                     if child.path.split(['/', '\\']).any(|part| part == "..")
+                        // The connected root itself is not a delete target —
+                        // a marker at the remote root would recursively
+                        // remove the library. With a server-root library
+                        // (root_path "") the prefix check below is off, so
+                        // the equality must catch the root spec: child "/"
+                        // trims to the same "".
+                        || child.path.trim_end_matches('/') == root_path
                         || (!root_path.is_empty()
-                            // The connected root itself is not a delete
-                            // target — a marker at the remote root would
-                            // recursively remove the library.
                             && !child.path.starts_with(&format!("{root_path}/")))
                     {
                         errors.push(format!("{spec}: outside the connected root"));
@@ -2448,7 +2499,7 @@ mod tests {
         assert_eq!(size, "Configuration name: x\n".len() as i64);
 
         let remote = require_remote(&canonical).unwrap();
-        let stamp = remote_stamp(&remote).unwrap();
+        let stamp = remote_stamp(&remote, "sess").unwrap();
         assert_eq!(
             stamp,
             format!("1000000000\n{}", "Configuration name: x\n".len())
@@ -2481,7 +2532,7 @@ mod tests {
         let (mtime, size) = remote_fingerprint(&canonical, "sess").unwrap();
         assert_eq!((mtime, size), (1_000_000_000, 14)); // "nested-marker\n"
         let remote = require_remote(&canonical).unwrap();
-        assert_eq!(remote_stamp(&remote).unwrap(), "1000000000\n14");
+        assert_eq!(remote_stamp(&remote, "sess").unwrap(), "1000000000\n14");
     }
 
     #[test]
@@ -2532,7 +2583,7 @@ mod tests {
             try_read_remote_session_file(&canonical, "sess", "termination_summary.txt").is_err()
         );
         assert!(remote_fingerprint(&canonical, "sess").is_none());
-        assert!(remote_stamp(&remote).is_err());
+        assert!(remote_stamp(&remote, "sess").is_err());
     }
 
     #[test]
@@ -2955,5 +3006,205 @@ mod tests {
         assert!(local_under_root("C:/lib", "C:/lib/sess"));
         assert!(!local_under_root("C:/lib", "C:/lib/../victim"));
         assert!(!local_under_root("C:/lib", "C:/other/sess"));
+    }
+
+    #[test]
+    fn a_root_storage_spec_cannot_remove_the_connected_root() {
+        // A library opened at the server root has root_path "" — the prefix
+        // containment check is off, so a recorded spec pointing at the root
+        // itself must still be refused or fs.remove("/") wipes the whole
+        // visible filesystem.
+        let canonical = install_fixture(
+            "sftp://u@rootwipe.invalid",
+            &[
+                ("sess/input_map.csv", b"energy\n70\n"),
+                ("keep/notes.txt", b"keep\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        let errors = delete_storage(
+            &canonical,
+            &[
+                "sftp://u@rootwipe.invalid/".to_owned(),
+                "sftp://u@rootwipe.invalid/sess".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(errors.len(), 1, "only the root spec is refused: {errors:?}");
+        assert!(errors[0].contains("outside the connected root"));
+        // The child spec still deleted; the rest of the root survived.
+        let remote = require_remote(&canonical).unwrap();
+        let mut fs = crate::remote::connect(&remote, "").unwrap();
+        assert!(fs.stat("/sess/input_map.csv").unwrap().is_none());
+        assert!(fs.stat("/keep/notes.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_root_probe_still_discovers_the_sessions_below() {
+        // One unreadable marker at the library root must not sink the whole
+        // discovery — the walk flags itself partial and descends.
+        let url = format!(
+            "sftp://u@host.invalid/rootprobe/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/lib"),
+            &[("sess/input_map.csv", b"energy\n70\n")],
+            false,
+        )
+        .unwrap();
+        let remote = require_remote(&canonical).unwrap();
+        // The root's flat-marker stat fails — is_remote_session errors.
+        crate::remote::fail_fixture_read(
+            &remote.canonical,
+            &format!("{}/input_map.csv", remote.path.trim_end_matches('/')),
+        );
+        let mut keep = |_: u64, _: u64| true;
+        let found = discover_remote(&canonical, &mut keep).unwrap();
+        assert!(
+            found.entries.iter().any(|entry| entry.session_id == "sess"),
+            "the nested session is still discovered: {:?}",
+            found.entries
+        );
+        assert!(found.walk_failed, "the failed probe marks the walk partial");
+    }
+
+    #[test]
+    fn a_failed_session_probe_still_walks_the_subtree() {
+        // is_remote_session erroring on `group` must not hide the valid
+        // `sess` nested inside — the walk flags itself partial and descends.
+        let url = format!(
+            "sftp://u@host.invalid/groupprobe/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/lib"),
+            &[
+                ("group/sess/input_map.csv", b"energy\n70\n"),
+                ("group/notes.txt", b"not a dicom\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        let remote = require_remote(&canonical).unwrap();
+        // The nested-marker probe for `group` fails — only is_remote_session
+        // stats that path, so the exam/holds probes still succeed.
+        crate::remote::fail_fixture_read(
+            &remote.canonical,
+            &format!(
+                "{}/group/group/input_map.csv",
+                remote.path.trim_end_matches('/')
+            ),
+        );
+        let mut keep = |_: u64, _: u64| true;
+        let found = discover_remote(&canonical, &mut keep).unwrap();
+        assert!(
+            found.entries.iter().any(|entry| entry.session_id == "sess"),
+            "the session under the failed probe is still discovered: {:?}",
+            found.entries
+        );
+        assert!(found.walk_failed, "the failed probe marks the walk partial");
+    }
+
+    #[test]
+    fn a_root_session_stamp_tracks_the_nested_markers() {
+        // The session sits at the server root: base "" leaves no leaf for
+        // the old probe, so the stamp certified the flat root files while
+        // the reader serves /library/... — a nested rewrite went stale.
+        let tag = format!(
+            "rostamp{}{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let spec = format!("sftp://u@{tag}.invalid");
+        let canonical = install_fixture(
+            &spec,
+            &[
+                ("input_map.csv", b"flat\n"),
+                ("library/input_map.csv", b"energy\n70\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        materialize(&canonical, &canonical, "library").unwrap();
+        assert_eq!(fixture_copies(&canonical), 1);
+        // Rewrite only the nested marker — the flat files are untouched.
+        install_fixture(
+            &spec,
+            &[
+                ("input_map.csv", b"flat\n"),
+                ("library/input_map.csv", b"energy\n70\n1.0\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        materialize(&canonical, &canonical, "library").unwrap();
+        assert_eq!(
+            fixture_copies(&canonical),
+            1,
+            "the nested marker rewrite must invalidate the stamp"
+        );
+        let _ = fs::remove_dir_all(cache_directory(&canonical));
+    }
+
+    #[test]
+    fn the_nested_layout_probe_stats_instead_of_reading_the_marker() {
+        // input_map.csv as a *directory* is visible to stat but not to read
+        // — a read-based probe would call the layout flat and serve the
+        // stale flat marker where the stat probe serves the nested tree,
+        // matching remote_fingerprint.
+        let url = format!(
+            "sftp://u@host.invalid/statprobe/{}/{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let canonical = install_fixture(
+            &format!("{url}/sess"),
+            &[
+                ("termination_summary.txt", b"flat\n"),
+                ("sess/input_map.csv/junk.txt", b"x"),
+                ("sess/termination_summary.txt", b"nested\n"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            read_remote_session_file(&canonical, "sess", "termination_summary.txt")
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            Some("nested\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn stored_wire_queries_are_capped() {
+        // Presigned queries are live credentials — the process-lifetime
+        // map must stay bounded however many URLs get parsed.
+        for i in 0..(MAX_QUERIES + 20) {
+            let _ = classify(&format!(
+                "https://u@q{i}.invalid/{}/run.zip?sig={i}",
+                "a".repeat(80)
+            ));
+        }
+        let map = queries().lock().unwrap_or_else(|err| err.into_inner());
+        assert!(
+            map.len() <= MAX_QUERIES,
+            "queries map grew to {} entries",
+            map.len()
+        );
     }
 }

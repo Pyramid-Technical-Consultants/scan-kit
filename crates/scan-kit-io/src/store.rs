@@ -901,21 +901,33 @@ pub fn backfill_blank_notes(
     let Some(notes) = notes_raw.and_then(|value| value.as_object()) else {
         return Ok(());
     };
-    for (session_id, text) in notes {
-        let Some(text) = text.as_str() else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        conn.execute(
-            "UPDATE sessions SET note = ?1
-             WHERE library_id = ?2 AND session_id = ?3 AND note = ''",
-            params![text.trim(), lib_id, session_id],
-        )
+    // The fill is one transaction — per-row autocommits used to strand the
+    // remaining session_notes.json entries on a mid-loop crash: the next
+    // call saw filled > 0 and early-returned, never finishing the backfill.
+    conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|err| err.to_string())?;
+    let result = (|| {
+        for (session_id, text) in notes {
+            let Some(text) = text.as_str() else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            conn.execute(
+                "UPDATE sessions SET note = ?1
+                 WHERE library_id = ?2 AND session_id = ?3 AND note = ''",
+                params![text.trim(), lib_id, session_id],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+        return result;
     }
-    Ok(())
+    conn.execute_batch("COMMIT").map_err(|err| err.to_string())
 }
 
 pub fn prepare_library(
@@ -2476,6 +2488,76 @@ mod tests {
         assert_eq!(last_data_dir(&conn).unwrap().as_deref(), Some("/one"));
         forget_data_dir(&conn, "/one").unwrap();
         assert!(data_dirs(&conn).unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_notes_backfill_fills_every_blank_in_one_commit() {
+        let path = temp_db("backfill");
+        let conn = open_connection(&path).unwrap();
+        let root = path.with_file_name("lib").to_string_lossy().to_string();
+        let lib_id = ensure_library(&conn, &root).unwrap();
+        for id in ["s1", "s2", "s3"] {
+            conn.execute(
+                "INSERT INTO sessions(library_id, session_id) VALUES (?1, ?2)",
+                params![lib_id, id],
+            )
+            .unwrap();
+        }
+        backfill_blank_notes(
+            &conn,
+            lib_id,
+            Some(&json!({
+                "s1": "one",
+                "s2": "two",
+                "s3": "three",
+                "ghost": "no such session",
+            })),
+        )
+        .unwrap();
+        for (id, want) in [("s1", "one"), ("s2", "two"), ("s3", "three")] {
+            let note: String = conn
+                .query_row(
+                    "SELECT note FROM sessions WHERE library_id = ?1 AND session_id = ?2",
+                    params![lib_id, id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(note, want, "{id}");
+        }
+        // The fill must not leak its transaction — the next write sees
+        // autocommit again.
+        assert!(conn.is_autocommit());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_filled_note_still_suppresses_the_whole_backfill() {
+        let path = temp_db("backfill_skip");
+        let conn = open_connection(&path).unwrap();
+        let root = path.with_file_name("lib").to_string_lossy().to_string();
+        let lib_id = ensure_library(&conn, &root).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(library_id, session_id, note) VALUES (?1, 's1', 'mine')",
+            params![lib_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(library_id, session_id) VALUES (?1, 's2')",
+            params![lib_id],
+        )
+        .unwrap();
+        // filled > 0 is the "notes are managed now" signal — deleting one
+        // note must not let the JSON revive the rest, so the blanks stay.
+        backfill_blank_notes(&conn, lib_id, Some(&json!({"s2": "revive"}))).unwrap();
+        let note: String = conn
+            .query_row(
+                "SELECT note FROM sessions WHERE library_id = ?1 AND session_id = 's2'",
+                params![lib_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(note, "");
         let _ = std::fs::remove_file(&path);
     }
 

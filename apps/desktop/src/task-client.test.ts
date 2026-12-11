@@ -159,3 +159,27 @@ it("a stale finished report rejects rather than settling", async () => {
     "cancelled or superseded",
   );
 });
+
+it("a failed report with a null note still fails with the fallback", async () => {
+  const failed = {
+    task: 1,
+    generation: 1,
+    phase: "failed",
+    done: 2,
+    total: 2,
+    note: null,
+    finished: true,
+  } as unknown as Report;
+  vi.mocked(invoke).mockImplementation(async (command: string) => {
+    if (command === "scan_kit_start") {
+      return { task: 1, generation: 1 };
+    }
+    if (command === "scan_kit_poll") {
+      return frame(failed, null);
+    }
+    throw new Error(`unexpected invoke ${command}`);
+  });
+  // note: null used to TypeError on .length — the "failed" fallback is the
+  // contract a malformed frame must still honor.
+  await expect(driveTask({}, () => {}, () => false)).rejects.toThrow("failed");
+});

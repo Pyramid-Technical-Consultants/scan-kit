@@ -31,6 +31,22 @@ pub(crate) fn bdl_text(name: &str) -> &'static str {
     }
 }
 
+/// Real BDLs are a few KB of text (the bundled four are ~6 KB) — a
+/// registered or invoke-supplied path is user-picked, not trusted, so it
+/// reads through the same capped reader as every other file at the
+/// boundary. 1 MiB is hundreds of bundled tables' worth of headroom.
+pub(crate) const MAX_BDL_BYTES: u64 = 1 << 20;
+
+/// A BDL `.txt` on disk as text, capped — the error names the path like the
+/// `read_to_string` call it replaces, and `read_capped`'s overflow already
+/// carries the display path.
+pub(crate) fn read_bdl_text(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|err| format!("{path:?}: {err}"))?;
+    let bytes =
+        crate::discover::read_capped(&mut file, &path.display().to_string(), MAX_BDL_BYTES)?;
+    String::from_utf8(bytes).map_err(|err| format!("{path:?}: {err}"))
+}
+
 /// A parsed BDL machine: nozzle optics, energy rows, range-shifter defaults.
 pub struct BeamModel {
     pub nozzle: f32,
@@ -45,7 +61,7 @@ pub struct BeamModel {
 impl BeamModel {
     /// A BDL `.txt` on disk — the validator's `third_party/MCsquare/BDL` files.
     pub fn read(path: &Path) -> Result<BeamModel, String> {
-        let text = std::fs::read_to_string(path).map_err(|err| format!("{path:?}: {err}"))?;
+        let text = read_bdl_text(path)?;
         BeamModel::parse_validated(&text).map_err(|err| format!("{path:?}: {err}"))
     }
 
@@ -553,6 +569,20 @@ mod tests {
             .expect("empty parses")
             .protons_per_mu(100.0)
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_bdl_file_is_rejected_not_buffered() {
+        let dir = std::env::temp_dir().join(format!("scan-kit-bdl-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("huge.txt");
+        // One byte past the cap — the read must refuse instead of buffering
+        // whatever a user-picked path points at.
+        std::fs::write(&file, vec![b'#'; (MAX_BDL_BYTES + 1) as usize]).unwrap();
+        let err = BeamModel::read(&file).err().unwrap();
+        assert!(err.contains("expands past"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

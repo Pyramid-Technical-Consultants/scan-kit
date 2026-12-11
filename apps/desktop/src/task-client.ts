@@ -103,7 +103,13 @@ export async function driveTask(
     }
     if (parsed.report.finished) {
       if (parsed.report.phase === "failed") {
-        throw new Error(parsed.report.note.length > 0 ? parsed.report.note : "failed");
+        // A malformed frame can carry note: null — the fallback is the
+        // contract, a TypeError here would mask it.
+        throw new Error(
+          typeof parsed.report.note === "string" && parsed.report.note.length > 0
+            ? parsed.report.note
+            : "failed",
+        );
       }
       if (parsed.report.phase !== "done") {
         throw new Error(`the task ended ${parsed.report.phase}`);
