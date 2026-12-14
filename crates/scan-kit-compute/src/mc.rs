@@ -798,10 +798,18 @@ fn head_stuck(device: &wgpu::Device, gpu: &McGpu) -> bool {
     true
 }
 
-/// Record a submission for `head_stuck`. Bounded — a wedge stops pops,
-/// not pushes, so cap the deque and drop the oldest (losing an entry only
-/// makes the probe see a younger head, which errs toward waiting).
-fn record_submit(gpu: &McGpu, index: &wgpu::SubmissionIndex) {
+/// Submit on the shared queue and record it for `head_stuck` in one
+/// critical section. Separate submit/record calls let a sibling run record
+/// its later index first and invert the oldest-first deque — `head_stuck`
+/// would then judge a younger submission as the queue head. Bounded — a
+/// wedge stops pops, not pushes, so cap the deque and drop the oldest
+/// (losing an entry only makes the probe see a younger head, which errs
+/// toward waiting).
+fn submit(
+    gpu: &McGpu,
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+) -> wgpu::SubmissionIndex {
     let mut subs = gpu
         .submissions
         .lock()
@@ -809,7 +817,9 @@ fn record_submit(gpu: &McGpu, index: &wgpu::SubmissionIndex) {
     if subs.len() >= 128 {
         subs.pop_front();
     }
+    let index = queue.submit(Some(encoder.finish()));
     subs.push_back((index.clone(), Instant::now()));
+    index
 }
 
 /// One device and one compiled transport for the process. Opening a device and
@@ -1284,8 +1294,7 @@ impl Live {
                     pass.dispatch_workgroups(x, y, 1);
                 }
             }
-            let index = self.queue.submit(Some(encoder.finish()));
-            record_submit(&self.gpu, &index);
+            let index = submit(&self.gpu, &self.queue, encoder);
             self.inflight.push_back((index, count));
             self.next += count;
         }
@@ -1398,8 +1407,7 @@ impl Live {
                 (self.nvox * 16) as u64,
             );
         }
-        let index = self.queue.submit(Some(encoder.finish()));
-        record_submit(&self.gpu, &index);
+        let index = submit(&self.gpu, &self.queue, encoder);
         let (sender, receiver) = std::sync::mpsc::channel();
         staging
             .slice(..)
