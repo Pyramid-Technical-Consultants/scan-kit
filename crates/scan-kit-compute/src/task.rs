@@ -2187,16 +2187,21 @@ impl ExportStage {
                     // A removal that fails (a reader's lock, ACLs) leaves a
                     // complete artifact at dest — indistinguishable from a
                     // committed export — so name it instead of reporting a
-                    // clean cancel.
+                    // clean cancel. Try every artifact: a failed dest
+                    // removal must not skip the sidecar.
+                    let mut leftovers = Vec::new();
                     for artifact in artifacts {
                         if let Err(err) = std::fs::remove_file(&artifact) {
                             if err.kind() != std::io::ErrorKind::NotFound {
-                                return self.fail(format!(
-                                    "cancelled, but {} could not be removed: {err}",
-                                    artifact.display()
-                                ));
+                                leftovers.push(format!("{}: {err}", artifact.display()));
                             }
                         }
+                    }
+                    if !leftovers.is_empty() {
+                        return self.fail(format!(
+                            "cancelled, but artifacts could not be removed: {}",
+                            leftovers.join("; ")
+                        ));
                     }
                     self.report.phase = Phase::Cancelled;
                     return Poll::Cancelled;

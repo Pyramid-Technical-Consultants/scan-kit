@@ -121,7 +121,18 @@ fn timeline_event(message: &str) -> Option<LayerEvent> {
     } else {
         return None;
     };
-    let layer = between(message, "LAYER: ", " ")?.parse().ok()?;
+    // "LAYER: " can end the message — between() needs a trailing delimiter,
+    // so read the digit run and require it to end at a space or end-of-line.
+    let layer = {
+        let rest = &message[message.find("LAYER: ")? + "LAYER: ".len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 || !matches!(rest[end..].chars().next(), None | Some(' ')) {
+            return None;
+        }
+        rest[..end].parse().ok()?
+    };
     // The first "T=" can sit inside another token ("RESULT=2s") — only a
     // T= at a token boundary is the timestamp.
     let seconds = message
@@ -185,5 +196,20 @@ mod tests {
         assert_eq!(log.timeline.len(), 1);
         assert_eq!(log.timeline[0].layer, 3);
         assert!((log.timeline[0].seconds - 0.5).abs() < 1e-4);
+        // A layer tag at end-of-line has no trailing delimiter — it used to
+        // drop the whole event.
+        let log =
+            parse_session_log("2026-01-01 00:00:00,000 INFO [dcs] SCAN EXECUTING T=1.25s LAYER: 4");
+        assert_eq!(log.timeline.len(), 1);
+        assert_eq!(log.timeline[0].layer, 4);
+        assert!((log.timeline[0].seconds - 1.25).abs() < 1e-4);
+        // A non-digit run or a non-space boundary is still not a layer.
+        for bad in [
+            "SCAN EXECUTING LAYER: x T=1s\n",
+            "SCAN EXECUTING LAYER: 3.5 T=1s\n",
+            "SCAN EXECUTING LAYER: 3x T=1s\n",
+        ] {
+            assert!(parse_session_log(bad).timeline.is_empty(), "{bad}");
+        }
     }
 }
