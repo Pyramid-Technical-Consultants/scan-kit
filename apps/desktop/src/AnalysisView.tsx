@@ -163,7 +163,8 @@ function NumberField({
     <Field orientation="horizontal" className={disabled ? "opacity-50" : undefined}>
       <FieldLabel className="flex-none! shrink-0 whitespace-nowrap">{label}</FieldLabel>
       <Input
-        type="number"
+        type="text"
+        inputMode="decimal"
         className="w-24 flex-none"
         min={min}
         max={max}

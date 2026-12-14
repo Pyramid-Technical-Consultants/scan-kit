@@ -302,8 +302,17 @@ pub(crate) fn meta_sop_class(bytes: &[u8]) -> Option<String> {
 /// PACS and machine exports use. Symlinks are not followed, and the list is
 /// sorted so "last plan read wins" is deterministic.
 pub(crate) fn dicom_files(root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    dicom_files_capped(root, MAX_ENTRIES)
+}
+
+fn dicom_files_capped(root: &Path, max_files: usize) -> Result<Vec<std::path::PathBuf>, String> {
     const MAX_DEPTH: usize = 6;
-    fn visit(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    fn visit(
+        dir: &Path,
+        depth: usize,
+        max_files: usize,
+        out: &mut Vec<std::path::PathBuf>,
+    ) -> Result<(), String> {
         // An unreadable directory entry must not silently drop slices from a
         // volume — load_study makes per-file read errors loud for the same
         // reason.
@@ -324,23 +333,32 @@ pub(crate) fn dicom_files(root: &Path) -> Result<Vec<std::path::PathBuf>, String
                 if depth == 0 {
                     return Err(format!("{} is nested too deep to scan", path.display()));
                 }
-                visit(&path, depth - 1, out)?;
+                visit(&path, depth - 1, max_files, out)?;
             } else if kind.is_file() {
                 out.push(path);
+                // Both callers need the whole list or none of it — a
+                // truncated walk would drop slices from a volume silently.
+                if out.len() > max_files {
+                    return Err(format!(
+                        "{} holds more files than the scan bound",
+                        dir.display()
+                    ));
+                }
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    visit(root, MAX_DEPTH, &mut out)?;
+    visit(root, MAX_DEPTH, max_files, &mut out)?;
     out.sort();
     Ok(out)
 }
 
 const PEEK_CAP: usize = 4 * 1024 * 1024;
 
-/// Entries one study index may hold — each carries a path plus four text
-/// fields, so an unbounded folder walk would accumulate without limit.
+/// Bound on the files `dicom_files` returns and the entries `index_study`
+/// keeps — the walk must not accumulate an unbounded path list before a
+/// caller's own cap can reject it.
 const MAX_ENTRIES: usize = 100_000;
 
 /// Header fields read from one file, stopping at the pixel-data tag.
@@ -767,6 +785,27 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("ct.dcm"), [0u8; 4]).unwrap();
         assert!(dicom_files(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_past_the_file_bound_errors_instead_of_truncating() {
+        // load_study needs every file or none — a capped walk must fail
+        // loud, not hand back a partial volume's slice list. The injected
+        // cap keeps the test to three files instead of MAX_ENTRIES + 1.
+        let root = std::env::temp_dir().join(format!("scan-kit-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["f2.dcm", "f0.dcm", "f1.dcm"] {
+            std::fs::write(root.join(name), [0u8; 4]).unwrap();
+        }
+        assert!(dicom_files_capped(&root, 2).is_err());
+        let files = dicom_files_capped(&root, 3).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["f0.dcm", "f1.dcm", "f2.dcm"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

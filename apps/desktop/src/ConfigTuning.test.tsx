@@ -226,7 +226,7 @@ it("keeps decimal input text long enough to commit 1.05", async () => {
       <ConfigTuning active folder="C:/data" sessions={[{ id: "sess", note: "" }]} selectedIds={["sess"]} />,
     );
   });
-  const input = document.querySelector<HTMLInputElement>("[data-slot=input][type=number]");
+  const input = document.querySelector<HTMLInputElement>("[data-slot=input][inputmode=decimal]");
   expect(input).toBeTruthy();
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   const edit = async (value: string) => {

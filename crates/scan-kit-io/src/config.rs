@@ -344,8 +344,18 @@ pub fn tune(input: &Value) -> Result<Value, String> {
     if !params.is_object() {
         return Err("params must be an object".to_owned());
     }
-    let timeslice = workflow == "position_offset_tuning"
-        && params.get("data_source").and_then(Value::as_str) == Some("timeslice");
+    // The catalog declares only "spot" and "timeslice" — a typo must not
+    // silently read spot rows instead of timeslices.
+    let timeslice = workflow == "position_offset_tuning" && {
+        match params.get("data_source") {
+            None | Some(Value::Null) => false,
+            Some(value) => match value.as_str() {
+                Some("spot") => false,
+                Some("timeslice") => true,
+                _ => return Err("data_source must be \"spot\" or \"timeslice\"".into()),
+            },
+        }
+    };
     let spots = load_spots(root, &found, timeslice, &mut warnings);
     let label = if found.len() == 1 {
         found[0].clone()
@@ -1625,6 +1635,33 @@ mod tests {
             (after - 3.465).abs() < 0.02,
             "K0 {after} followed the processed sigma column"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_data_source_is_rejected() {
+        let root = std::env::temp_dir().join(format!("scan-kit-ds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let session = root.join("sess");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("input_map.csv"), "energy\n100\n").unwrap();
+        let xml = r#"<devices><ion_chamber><device name="IC_1_Y"/><zero_offset_at_iso_mm>1.0</zero_offset_at_iso_mm></ion_chamber></devices>"#;
+        let tune_with = |source: Value| {
+            tune(&json!({
+                "workflow": "position_offset_tuning",
+                "xml": xml,
+                "data_dir": root.to_string_lossy(),
+                "session_ids": ["sess"],
+                "params": { "data_source": source }
+            }))
+        };
+        // A typo errors instead of silently reading spot rows.
+        assert!(tune_with(json!("timeslic")).is_err());
+        assert!(tune_with(json!(5)).is_err());
+        // The declared sources and an absent param still run.
+        for source in [json!("spot"), json!("timeslice"), Value::Null] {
+            assert!(tune_with(source).is_ok());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

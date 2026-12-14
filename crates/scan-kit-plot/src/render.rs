@@ -3594,6 +3594,7 @@ impl Plot {
                 let camera = *self.cameras.get(index)?;
                 let panel = self.panels.get(index)?;
                 let plane = dose_plane(&panel.title);
+                let turns = self.turns.get(index).copied().unwrap_or(0);
                 let edge = font.line_height * 0.5 + 4.0;
                 let (mut left, top, bottom, right) = if plane == Some(3) {
                     (4.0, edge, edge, color_column_width())
@@ -3604,9 +3605,17 @@ impl Plot {
                     } else {
                         6.0
                     };
+                    // Odd turns draw the source-Y name on the bottom edge —
+                    // reserve that label's band, the swap `wider` makes on the
+                    // left gutter below.
+                    let bottom_name = if plane.is_some_and(|plane| plane < 3) && turns % 2 == 1 {
+                        &panel.y_label
+                    } else {
+                        &panel.x_label
+                    };
                     let bottom = font.line_height
                         + 10.0
-                        + if panel.x_label.is_empty() {
+                        + if bottom_name.is_empty() {
                             0.0
                         } else {
                             font.line_height + 4.0
@@ -3644,7 +3653,6 @@ impl Plot {
                     })
                 };
                 if plot.w > 0.0 && plane.is_some_and(|plane| plane < 3) {
-                    let turns = self.turns.get(index).copied().unwrap_or(0);
                     let fitted = fit_domain(camera, &plot, turns);
                     // Odd turns put source-X ticks and the x axis name on the
                     // left vertical edge — size the gutter for those, not the
@@ -7487,7 +7495,7 @@ fn labels_for(
             &mut out,
             y_label,
             [
-                cell.cell.x + axis_name_width(&panel.y_label) * 0.5,
+                cell.cell.x + axis_name_width(y_label) * 0.5,
                 cell.plot.y + cell.plot.h * 0.5,
             ],
             color,
@@ -7558,7 +7566,7 @@ fn labels_for(
             ],
             0.0,
             0.5,
-            [0.0, ink_center_shift(&panel.x_label)],
+            [0.0, ink_center_shift(x_label)],
             color,
         );
     }
@@ -14912,6 +14920,112 @@ mod tests {
         assert!(
             rotated > unrotated,
             "rotated {rotated} should exceed unrotated {unrotated} — source-Y is narrow"
+        );
+    }
+
+    #[test]
+    fn a_rotated_slice_labels_the_edges_it_draws() {
+        // Odd turns swap the drawn x/y names; anchors and ink shifts must
+        // follow the drawn label, not panel.x_label / panel.y_label.
+        let camera = Camera::new(0.0, 10.0, 0.0, 10.0);
+        let cell = Cell {
+            cell: PlotRect {
+                x: 8.0,
+                y: 4.0,
+                w: 180.0,
+                h: 140.0,
+            },
+            plot: PlotRect {
+                x: 70.0,
+                y: 16.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            panel: 0,
+        };
+        let bounds = [0.0, 10.0, 0.0, 10.0];
+        let ink = [1.0, 1.0, 1.0, 1.0];
+        let panel = Panel {
+            title: "Axial".into(),
+            y_label: String::new(),
+            x_label: String::new(),
+            xmin: 0.0,
+            xmax: 10.0,
+            ymin: 0.0,
+            ymax: 10.0,
+            series: Vec::new(),
+            x_labels: Vec::new(),
+            equal: false,
+            orbit: false,
+            zmin: 0.0,
+            zmax: 1.0,
+            z_label: String::new(),
+        };
+
+        // The rotated title is panel.x_label; center it in the strip layout
+        // reserves for that label even when panel.y_label is empty.
+        let mut side = panel.clone();
+        side.x_label = "X (mm)".into();
+        let glyphs = labels_for(&side, &camera, &cell, ink, false, Some((bounds, 1)));
+        let turned: Vec<_> = glyphs
+            .iter()
+            .filter(|glyph| glyph.anchor[2] > 0.5 && glyph.anchor[3] < 0.5)
+            .collect();
+        assert!(
+            !turned.is_empty(),
+            "the source-X name should run up the left edge"
+        );
+        let strip = cell.cell.x + axis_name_width(&side.x_label) * 0.5;
+        assert!(
+            turned
+                .iter()
+                .all(|glyph| (glyph.anchor[0] - strip).abs() < 0.01),
+            "rotated name must center on the drawn label's strip"
+        );
+
+        // The bottom name is panel.y_label; its ink centers on that string,
+        // not on panel.x_label's (empty here, which zeroed the shift).
+        let mut bottom = panel;
+        bottom.y_label = "Depth (cm)".into();
+        let glyphs = labels_for(&bottom, &camera, &cell, ink, false, Some((bounds, 1)));
+        let (stamps, _) = text::layout("Depth (cm)");
+        let names: Vec<_> = glyphs
+            .iter()
+            .filter(|glyph| {
+                glyph.anchor[2] < 0.5
+                    && glyph.anchor[3] < 0.5
+                    && (glyph.anchor[1] - x_axis_name_y(&cell.plot)).abs() < 0.5
+            })
+            .collect();
+        assert_eq!(names.len(), stamps.len(), "every bottom-name glyph");
+        let shift = ink_center_shift("Depth (cm)");
+        for (glyph, stamp) in names.iter().zip(stamps.iter()) {
+            assert!(
+                (glyph.offset[1] - stamp.y - shift).abs() < 0.01,
+                "bottom name ink must center on the drawn label"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rotated_slice_reserves_the_bottom_band_for_the_drawn_name() {
+        // Odd turns draw panel.y_label under the slice; the bottom gutter
+        // must reserve that name's band exactly as an unrotated x_label.
+        let mut scene = dose_scene(2, vec![0.0; 8], 1, 0);
+        scene.panels[0].x_label = "Depth (cm)".into();
+        let band = |plot: &Plot| {
+            let cell = &plot.layout(600, 480)[0];
+            cell.cell.y + cell.cell.h - cell.plot.y - cell.plot.h
+        };
+        let unrotated = band(&Plot::new(&scene, [0.0; 4], [1.0; 4]));
+        scene.panels[0].x_label.clear();
+        scene.panels[0].y_label = "Depth (cm)".into();
+        let mut plot = Plot::new(&scene, [0.0; 4], [1.0; 4]);
+        plot.turns[0] = 1;
+        let rotated = band(&plot);
+        assert!(
+            (rotated - unrotated).abs() <= 1.0,
+            "rotated bottom band {rotated} must fit the drawn name like unrotated {unrotated}"
         );
     }
 
