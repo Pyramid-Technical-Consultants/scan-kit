@@ -333,8 +333,12 @@ fn push_roi(
     color: [u8; 3],
     planes: Vec<Vec<Vec<f32>>>,
 ) -> Result<(), String> {
+    // A structure whose z-extent misses every CT slice used to drop
+    // silently — the study still reported success with the ROI absent.
     if planes.is_empty() {
-        return Ok(());
+        return Err(format!(
+            "{name} does not intersect any CT slice — reduce the slice spacing"
+        ));
     }
     let mut roi = Vec::new();
     patient::is(&mut roi, 0x3006, 0x0022, number)?;
@@ -1000,6 +1004,19 @@ mod tests {
         assert!(parse(&json!({"pixel": 1e40})).is_err());
         assert!(parse(&json!({"slice": 0.0})).is_err());
         assert!(parse(&json!({})).is_ok());
+    }
+
+    #[test]
+    fn a_structure_missed_by_the_slice_grid_is_an_error_not_a_silent_drop() {
+        // slice=100 gives two slices at z=±50 — PTV (±15), RING (±10), and
+        // the inserts (±30) intersect none of them. The write used to
+        // succeed with only BODY in the RTSTRUCT.
+        let dir =
+            std::env::temp_dir().join(format!("scan-kit-phantom-coarse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let err = write_phantom_study(&dir, &json!({"slice": 100.0})).unwrap_err();
+        assert!(err.contains("CT slice"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
