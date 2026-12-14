@@ -946,7 +946,15 @@ fn open_frames(root: &Path, session: &str, family: Family) -> Option<Arc<Frames>
         let layers = listed.iter().map(|(index, _)| *index).collect();
         (layers, parse_paths(&listed, kind, keep))
     } else {
-        let listed = discover::read_timeslice_frames(&key.dir, session);
+        // key.dir is a recorded archive path when one exists; when `path`
+        // itself was the archive, session_directory returns a join that
+        // cannot exist and the storage root is the archive to read.
+        let storage = if key.dir.exists() {
+            key.dir.as_path()
+        } else {
+            root
+        };
+        let listed = discover::read_timeslice_frames(storage, session);
         if listed.is_empty() {
             return None;
         }
