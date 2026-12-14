@@ -5,16 +5,16 @@ description: Sweep the codebase for latent bugs with rotating fresh-context hunt
 
 # Bug hunter swarm
 
-Each round runs a small swarm of read-only hunter subagents in parallel, each with a different lens and scope, then an orchestrator (you) verifies candidates, fixes the confirmed bugs with regression tests, and lands them as one PR. Rounds repeat with rotated lenses until the swarm goes quiet.
+Each round runs a small swarm of read-only hunter subagents in parallel — each with a different lens and scope — then the orchestrator (you) verifies candidates, fixes the confirmed bugs with regression tests, and lands them as one PR. Rounds repeat with rotated lenses until the swarm goes quiet.
 
 ## Round shape
 
-1. **Hunt** — launch 4-6 `subagent_explore` hunters **in parallel** (`is_background=true`). Each gets a scope (crate/files) and one lens. Give agents raw instructions and file paths, never prior findings — fresh context avoids anchoring.
-2. **Verify** — for every reported candidate, confirm it yourself against current `develop` before fixing: read the code path, and where possible write a failing test or a concrete reproduction. Reject anything that is a style nit, a guess, or intentional behavior. A "bug" you cannot reproduce or explain exactly is not confirmed.
-3. **Fix + regress** — implement the fix with the smallest correct diff (ponytail rules). Every confirmed bug gets a test that fails without the fix. Bug fixes belong to the crate that owns the behavior.
-4. **PR** — exactly **one PR per round**, targeting `develop`. All confirmed fixes go on a single `fix/bughunt-round-N` branch as a few focused commits (one per defect cluster). Do not split the round into per-scope or per-crate PRs — the extra CI runs and review cycles cost more than they isolate. Aim for ≤ ~10 fixes per round so the diff stays reviewable; carry the rest to the next round's log.
-5. **Review + merge** — run a fresh-context `subagent_explore` review of the fix PR (same pattern as other PRs), address findings, wait for the required **Test** check, merge, delete the branch.
-6. **Rotate** — next round uses different lenses and/or different scopes so the same ground is not re-trod. Keep notes in `ai-scratch/bug-hunt/` (git-ignored): confirmed bugs, rejected candidates, and why — the log dedupes future rounds and may be passed to hunters as a do-not-report list.
+1. **Hunt** — launch 4-6 `subagent_explore` hunters **in parallel** (`is_background=true`), each with one scope (crate/files) and one lens. Give agents raw instructions and file paths, never prior findings — fresh context avoids anchoring.
+2. **Verify** — confirm every candidate yourself against current `develop`: read the code path, and where possible write a failing test or concrete reproduction. Reject style nits, guesses, and intentional behavior. A bug you cannot reproduce or explain exactly is not confirmed.
+3. **Fix + regress** — smallest correct diff (ponytail rules), one regression test per confirmed bug that fails without the fix. Bug fixes belong to the crate that owns the behavior.
+4. **PR** — exactly **one PR per round** against `develop`, on a single `fix/bughunt-round-N` branch as a few focused commits (one per defect cluster). Do not split per scope or crate — CI runs and review cycles cost more than they isolate. Aim for ≤ ~10 fixes per round; carry the rest to the next round's log.
+5. **Review + merge** — fresh-context `subagent_explore` review of the fix PR, address findings, wait for the required **Test** check, merge, delete the branch.
+6. **Rotate** — next round uses different lenses and/or scopes so the same ground is not re-trod. Keep notes in `ai-scratch/bug-hunt/` (git-ignored): confirmed bugs, rejected candidates, and why — the log dedupes future rounds and may be passed to hunters as a do-not-report list.
 
 ## Hunter brief template
 
@@ -23,7 +23,7 @@ Each hunter gets one message with:
 - Repo path `C:\Users\MattNichols\Projects\scan-kit`, note it is read-only — no edits.
 - Its scope: a crate (`crates/scan-kit-io`), a module, or a file list — keep scopes disjoint so hunters do not collide.
 - Its lens (from the rotation below) with 2-3 concrete examples of what to look for.
-- Output contract: numbered findings, each with `file:line`, the exact defect, why it is wrong (not just suspicious), a suggested minimal fix, and a reproduction sketch (input or sequence that triggers it). Order by confidence. Explicitly tell it: report only defects it can explain end-to-end; "looks weird" is not a finding.
+- Output contract: numbered findings, each with `file:line`, the exact defect, why it is wrong (not just suspicious), a suggested minimal fix, and a reproduction sketch (input or sequence that triggers it). Order by confidence. Report only defects explainable end-to-end — "looks weird" is not a finding.
 
 ## Lens rotation
 
@@ -45,7 +45,7 @@ Pick 4-6 per round; do not repeat a lens+scope pair across consecutive rounds.
 
 ## Fix quality bar
 
-- Reproduce first. If a candidate cannot be turned into a failing test or a concrete trace, drop it for this round.
+- Reproduce first. If a candidate cannot become a failing test or concrete trace, drop it for this round.
 - Root cause at the shared function, not a per-caller patch.
 - One bug = one focused change. Do not refactor adjacent code in a bug PR.
 - No `#[allow]`, no skipped tests to get green.
