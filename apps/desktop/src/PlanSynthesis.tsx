@@ -636,7 +636,8 @@ function NumberInput({
       <InputGroupInput
         id={id}
         aria-label={prefix == null ? undefined : label}
-        type="number"
+        type="text"
+        inputMode="decimal"
         className="tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
         value={
           value == null || (typeof value === "number" && !Number.isFinite(value))

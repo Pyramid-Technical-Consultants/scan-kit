@@ -254,7 +254,7 @@ export function CatalogField({
   const control = (
     <div className="flex min-w-0 flex-1 items-center gap-2">
       <Input
-        type="number"
+        type="text"
         inputMode={finiteOnly ? undefined : "decimal"}
         min={param.minimum}
         max={param.maximum}
