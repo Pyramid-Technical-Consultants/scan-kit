@@ -146,11 +146,7 @@ pub fn invoke_flag(name: &str, input: &Value, cancel: &Cancel) -> Result<Value, 
             let dest = text(input, "dest")?;
             let mut options = object_arg(input, "options")?;
             if name == "scan_kit_write_dose" {
-                let description = match input.get("description") {
-                    None | Some(Value::Null) => "scan-kit MC",
-                    Some(value) => value.as_str().ok_or("description must be a string")?,
-                };
-                options["description"] = json!(description);
+                dose_description(&mut options, input)?;
             }
             // A write tool's dest is a file-write primitive — confine it to
             // the tool's own extension inside a real directory, like the
@@ -559,6 +555,21 @@ fn object_arg(input: &Value, key: &str) -> Result<Value, String> {
     }
 }
 
+/// The top-level `description` arg overrides `options.description` — but
+/// only when actually provided. An absent one must not overwrite a
+/// description the caller already placed in `options`; ExportStage's own
+/// "scan-kit MC" fallback covers the fully-absent case.
+fn dose_description(options: &mut Value, input: &Value) -> Result<(), String> {
+    let Some(value) = input.get("description").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let description = value
+        .as_str()
+        .ok_or_else(|| "description must be a string".to_owned())?;
+    options["description"] = json!(description);
+    Ok(())
+}
+
 fn color4(value: Option<&Value>, key: &str, fallback: [f32; 4]) -> Result<[f32; 4], String> {
     let Some(value) = value else {
         return Ok(fallback);
@@ -672,6 +683,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("description"), "{err}");
+    }
+
+    #[test]
+    fn an_absent_top_level_description_keeps_options_description() {
+        // The tool used to write the "scan-kit MC" default over
+        // options.description whenever the top-level arg was absent —
+        // silently replacing the caller's own description in the DICOM.
+        let mut options = json!({"description": "QA run 7"});
+        dose_description(&mut options, &json!({})).unwrap();
+        assert_eq!(options["description"], "QA run 7");
+        dose_description(&mut options, &json!({"description": null})).unwrap();
+        assert_eq!(options["description"], "QA run 7");
+        dose_description(&mut options, &json!({"description": "top wins"})).unwrap();
+        assert_eq!(options["description"], "top wins");
+        assert!(dose_description(&mut options, &json!({"description": 5})).is_err());
     }
 
     #[test]

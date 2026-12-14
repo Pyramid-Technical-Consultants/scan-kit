@@ -121,8 +121,28 @@ fn timeline_event(message: &str) -> Option<LayerEvent> {
     } else {
         return None;
     };
-    let layer = between(message, "LAYER: ", " ")?.parse().ok()?;
-    let seconds = between(message, "T=", "s")?.trim().parse().ok()?;
+    // "LAYER: " can end the message — between() needs a trailing delimiter,
+    // so read the digit run and require it to end at a space or end-of-line.
+    let layer = {
+        let rest = &message[message.find("LAYER: ")? + "LAYER: ".len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 || !matches!(rest[end..].chars().next(), None | Some(' ')) {
+            return None;
+        }
+        rest[..end].parse().ok()?
+    };
+    // The first "T=" can sit inside another token ("RESULT=2s") — only a
+    // T= at a token boundary is the timestamp.
+    let seconds = message
+        .match_indices("T=")
+        .filter(|(at, _)| *at == 0 || !message.as_bytes()[at - 1].is_ascii_alphanumeric())
+        .find_map(|(at, _)| {
+            between(&message[at..], "T=", "s")
+                .map(str::trim)
+                .and_then(|text| text.parse().ok())
+        })?;
     Some(LayerEvent {
         layer,
         kind: kind.to_owned(),
@@ -164,5 +184,32 @@ mod tests {
         let b = parse_session_log("2026-01-01 00:00:01,000 ERROR [dcs] fault 9\n");
         let diff = compare_templates(&a, &b);
         assert!(diff.iter().any(|row| row.0 == "fault #" && row.3 == 0));
+    }
+
+    #[test]
+    fn a_t_equals_inside_another_token_is_not_the_timestamp() {
+        // "RESULT=2s" contains "T=" — the first-occurrence search used to
+        // read 2.0s as the layer time instead of the real 0.5s.
+        let log = parse_session_log(
+            "2026-01-01 00:00:00,000 INFO [dcs] SCAN EXECUTING LAYER: 3 RESULT=2s T=0.5s\n",
+        );
+        assert_eq!(log.timeline.len(), 1);
+        assert_eq!(log.timeline[0].layer, 3);
+        assert!((log.timeline[0].seconds - 0.5).abs() < 1e-4);
+        // A layer tag at end-of-line has no trailing delimiter — it used to
+        // drop the whole event.
+        let log =
+            parse_session_log("2026-01-01 00:00:00,000 INFO [dcs] SCAN EXECUTING T=1.25s LAYER: 4");
+        assert_eq!(log.timeline.len(), 1);
+        assert_eq!(log.timeline[0].layer, 4);
+        assert!((log.timeline[0].seconds - 1.25).abs() < 1e-4);
+        // A non-digit run or a non-space boundary is still not a layer.
+        for bad in [
+            "SCAN EXECUTING LAYER: x T=1s\n",
+            "SCAN EXECUTING LAYER: 3.5 T=1s\n",
+            "SCAN EXECUTING LAYER: 3x T=1s\n",
+        ] {
+            assert!(parse_session_log(bad).timeline.is_empty(), "{bad}");
+        }
     }
 }

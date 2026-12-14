@@ -330,11 +330,16 @@ impl Reducer {
                 return Err("GPU readback timed out".into());
             }
         }
-        let mapped = job
-            .staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|err| err.to_string())?;
+        // The map already succeeded — leaving the buffer mapped on this
+        // error would fail every later execute's map_async and brick the
+        // reused Job.
+        let mapped = match job.staging.slice(..).get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(err) => {
+                job.staging.unmap();
+                return Err(err.to_string());
+            }
+        };
         let ends = Ends {
             min: f32::from_le_bytes(mapped[0..4].try_into().unwrap()),
             max: f32::from_le_bytes(mapped[4..8].try_into().unwrap()),

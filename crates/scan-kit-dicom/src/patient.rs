@@ -862,8 +862,13 @@ fn image_slices(elems: &[Elem], scale: f32) -> Result<Vec<Slice>, String> {
         return Err(format!("unsupported bits allocated {bits}"));
     }
     // Pixel Representation 1 stores two's-complement samples. Reading those as
-    // unsigned turns a negative HU into a huge positive one.
-    let signed = int_tag(elems, tag(0x0028, 0x0103)).unwrap_or(0) == 1;
+    // unsigned turns a negative HU into a huge positive one. Only 0 and 1
+    // are defined — any other value is corruption, not "unsigned".
+    let signed = match int_tag(elems, tag(0x0028, 0x0103)).unwrap_or(0) {
+        0 => false,
+        1 => true,
+        other => return Err(format!("unsupported pixel representation {other}")),
+    };
     // High Bit marks the sign bit of the stored value — a 12-bit signed
     // sample in a 16-bit slot reads as a large positive without extension.
     // bits - 1 underflows i32 on a corrupt Bits Allocated — clamp first.
@@ -3057,6 +3062,27 @@ mod tests {
         assert!((slices[0].values[0] + 1000.0).abs() < 1e-3);
         assert!((slices[0].spacing_x - 2.0).abs() < 1e-4);
         assert!((slices[1].origin[2] - 12.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_corrupt_pixel_representation_errors_instead_of_decoding_unsigned() {
+        // Pixel Representation is defined as 0 or 1. A corrupt 7 used to
+        // fall through `== 1` to unsigned — a negative sample then decoded
+        // as a huge positive HU.
+        for rep in [2u16, 7] {
+            let mut bytes = Vec::new();
+            us(&mut bytes, 0x0028, 0x0010, 1).unwrap();
+            us(&mut bytes, 0x0028, 0x0011, 1).unwrap();
+            ds(&mut bytes, 0x0028, 0x0030, &[1.0, 1.0]).unwrap();
+            ds(&mut bytes, 0x0020, 0x0032, &[0.0, 0.0, 0.0]).unwrap();
+            us(&mut bytes, 0x0028, 0x0100, 16).unwrap();
+            us(&mut bytes, 0x0028, 0x0103, rep).unwrap();
+            ow(&mut bytes, 0x7FE0, 0x0010, &[0xFFFF]).unwrap();
+            match image_slices(&parse_dataset(&bytes).unwrap(), 1.0) {
+                Err(err) => assert!(err.contains("pixel representation"), "{rep}: {err}"),
+                Ok(_) => panic!("pixel representation {rep} decoded as unsigned"),
+            }
+        }
     }
 
     // [req:SK-SFTW-039]

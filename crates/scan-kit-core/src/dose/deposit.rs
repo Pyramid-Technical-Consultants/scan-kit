@@ -339,7 +339,16 @@ pub fn dose_frame(
         .filter(|spot| spot.z0.is_finite())
         .map(|spot| spot.z0)
         .fold(f32::MAX, f32::min);
-    if deepest != f32::MAX && shape[2] == MAX_CELLS && origin[2] > deepest + voxel * 0.5 {
+    // An explicit phantom's floor is physical: the lattice deep end IS the
+    // phantom bottom, so a beam tail hanging below it deposits in air, not
+    // truncated dose. The error is only for a phantom the cell budget
+    // actually cropped — or an auto-sized grid with no floor at all.
+    let phantom_covers = phantom_mm > 0.0 && floor.is_some_and(|f| origin[2] <= f + voxel * 0.5);
+    if deepest != f32::MAX
+        && shape[2] == MAX_CELLS
+        && !phantom_covers
+        && origin[2] > deepest + voxel * 0.5
+    {
         return Err(format!(
             "the dose lattice cannot hold this beam at {voxel} mm voxels —              the depth span exceeds the {MAX_CELLS}-cell budget and the distal              beam end would be silently truncated. Coarsen the voxels or              reduce the phantom thickness."
         ));
@@ -1721,6 +1730,34 @@ mod tests {
             message.contains("voxels"),
             "error must name the actionable fix: {message}"
         );
+    }
+
+    #[test]
+    fn a_shoot_through_beam_on_an_exact_fit_phantom_is_not_an_error() {
+        // 512 mm of phantom at 1 mm voxels fills the depth budget exactly.
+        // A beam ranging past the phantom floor deposits nothing below it —
+        // there is no phantom there — so the "cannot hold this beam" error
+        // must not fire on the exact fit.
+        let frame = dose_frame(
+            WATER,
+            &[Pencil {
+                x: 0.0,
+                y: 0.0,
+                sx: 3.0,
+                sy: 3.0,
+                energy: 400.0,
+                amount: 0.1,
+            }],
+            Quantity::Dose,
+            1.0,
+            0.0,
+            512.0,
+            1.0,
+            2.0e-8,
+            10.0,
+            0.0,
+        );
+        assert!(frame.is_ok(), "exact-fit phantom rejected: {frame:?}");
     }
 
     #[test]

@@ -676,36 +676,14 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
             let storage = Path::new(path);
-            // Match load_columns - a bad path or session id is an error,
-            // not a successful empty answer.
-            if !storage.exists() {
-                return Err(InvokeError::Message(format!(
-                    "{} does not exist",
-                    storage.display()
-                )));
-            }
-            if !discover::session_directory(storage, session_id).exists() {
-                return Err(InvokeError::Message(format!(
-                    "no session {session_id} under {path}"
-                )));
-            }
+            require_session(storage, session_id, path)?;
             Ok(load_timeslice_columns(storage, session_id))
         }
         "scan_kit_channel_catalog" => {
             let path = required_str(input, "path")?;
             let session_id = required_str(input, "session_id")?;
             let storage = Path::new(path);
-            if !storage.exists() {
-                return Err(InvokeError::Message(format!(
-                    "{} does not exist",
-                    storage.display()
-                )));
-            }
-            if !discover::session_directory(storage, session_id).exists() {
-                return Err(InvokeError::Message(format!(
-                    "no session {session_id} under {path}"
-                )));
-            }
+            require_session(storage, session_id, path)?;
             Ok(json!({ "channels": channel_catalog(storage, session_id) }))
         }
         "scan_kit_analysis_scene" => {
@@ -1672,6 +1650,30 @@ fn database_path(input: &Value) -> Result<PathBuf, InvokeError> {
             "db_path must be a non-empty string".to_owned(),
         )),
     }
+}
+
+/// A bad path or session id is an error, not a successful empty answer.
+/// Archives never resolve through session_directory — a zip names its
+/// session by the tree it wraps, a tar by its filename stem; the same
+/// archive_identity proof session_storage_paths uses before trusting one.
+fn require_session(storage: &Path, session_id: &str, path: &str) -> Result<(), InvokeError> {
+    if !storage.exists() {
+        return Err(InvokeError::Message(format!(
+            "{} does not exist",
+            storage.display()
+        )));
+    }
+    let known = if storage.is_dir() {
+        discover::session_directory(storage, session_id).exists()
+    } else {
+        discover::archive_identity(storage).is_some_and(|(id, _)| id == session_id)
+    };
+    if !known {
+        return Err(InvokeError::Message(format!(
+            "no session {session_id} under {path}"
+        )));
+    }
+    Ok(())
 }
 
 fn required_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, InvokeError> {
@@ -2690,6 +2692,56 @@ Layer delivery: 27/27
             );
             assert!(result.is_err(), "{tool} reported success on a bad session");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_archived_session_answers_the_timeslice_tools() {
+        // `path` may name the archive itself. The gate resolved it through
+        // session_directory — a directory-only probe — so every zip storage
+        // errored "no session" even though the readers handle archives.
+        let root = workspace("zip-session");
+        let zip = root.join("sess.zip");
+        discover::write_zip(
+            &zip,
+            &[
+                ("sess/input_map.csv", b"energy,charge_req\n70,1\n90,2\n"),
+                (
+                    "sess/000_timeslice_data_device_units.csv",
+                    b"r_ic1_current_dose,rci_in_trigger,ic1_peak_amplitude_x,ic1_peak_amplitude_y,ic2_peak_amplitude_x,ic2_peak_amplitude_y,position_error_x,field_x,field_y,c_x,r_xV\n1,1,2,2,1,1,0.01,0.1,0.2,0.3,0.4\n2,1,3,3,1,1,0.02,0.2,0.3,0.4,0.5\n",
+                ),
+            ],
+        )
+        .unwrap();
+        let zip_arg = zip.to_string_lossy().into_owned();
+        let loaded = invoke(
+            "scan_kit_load_timeslice",
+            &json!({"path": &zip_arg, "session_id": "sess"}),
+        )
+        .unwrap();
+        let names: Vec<&str> = loaded["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"r_ic1_current_dose"), "{names:?}");
+        let catalog = invoke(
+            "scan_kit_channel_catalog",
+            &json!({"path": &zip_arg, "session_id": "sess"}),
+        )
+        .unwrap();
+        assert!(
+            !catalog["channels"].as_array().unwrap().is_empty(),
+            "zip session produced no channels"
+        );
+        // A session the archive does not wrap is still an error, not an
+        // empty answer.
+        let missing = invoke(
+            "scan_kit_load_timeslice",
+            &json!({"path": &zip_arg, "session_id": "ghost"}),
+        );
+        assert!(missing.is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
