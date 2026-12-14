@@ -115,16 +115,29 @@ pub(super) struct BeamHeader {
 }
 
 pub(super) fn parse_beam_header(line: &str) -> Result<BeamHeader, String> {
-    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    let mut parts: Vec<&str> = line.split(',').map(str::trim).collect();
     if parts.first().copied() != Some("Beam") {
         return Err("PLD file must start with a Beam header line".into());
+    }
+    // A trailing comma leaves empty tokens that would shift the tail
+    // anchors — the MU fields anchor on the last three real fields.
+    while parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
     }
     if parts.len() < 10 {
         return Err("PLD Beam header is missing required fields".into());
     }
     // The format defines total MU, cumulative weight, and layer count as the
     // last three fields — fixed indices misread any variant with extra
-    // metadata columns.
+    // metadata columns. The count is the anchor's keystone and must be an
+    // integer: appended columns fail loudly here instead of silently
+    // scaling every spot's charge by a shifted ratio.
+    // ponytail: a numeric column appended after the count still parses as a
+    // count — cross-checking it against the Layer lines would close that,
+    // but hand-written PLDs can carry a sloppy count.
+    if parts[parts.len() - 1].parse::<u64>().is_err() {
+        return Err("PLD Beam header layer count must be an integer".into());
+    }
     let total_mu = parse_pld_float(parts[parts.len() - 3], "beam total MU")?;
     let cumulative = parse_pld_float(parts[parts.len() - 2], "cumulative meterset weight")?;
     if !total_mu.is_finite() || !cumulative.is_finite() || total_mu <= 0.0 || cumulative <= 0.0 {
@@ -214,5 +227,25 @@ Element,-0,0,3",
         let spots = parse_pld(&text, 4.0).unwrap();
         assert_eq!(spots.len(), 1);
         assert_eq!(spots[0].charge, 10.0);
+    }
+
+    #[test]
+    fn a_trailing_comma_does_not_shift_the_beam_mu_anchors() {
+        // A dangling comma leaves an empty last token; the anchors must
+        // still land on total MU and cumulative weight — not the layer
+        // count. weight 5 of cumulative 5 is the whole 10 MU.
+        for suffix in [",", ",,"] {
+            let text = format!(
+                "Beam,meta,meta,meta,meta,meta,meta,10,5,1{suffix}\nLayer,Spot1,100,10,4\nElement,0,0,5"
+            );
+            let spots = parse_pld(&text, 4.0).unwrap();
+            assert_eq!(spots.len(), 1);
+            assert_eq!(spots[0].charge, 10.0);
+        }
+        // Appended text after the count fails loudly rather than scaling
+        // every spot by a shifted ratio.
+        let bad =
+            "Beam,meta,meta,meta,meta,meta,meta,10,5,1,extra\nLayer,Spot1,100,10,4\nElement,0,0,5";
+        assert!(parse_pld(bad, 4.0).is_err());
     }
 }

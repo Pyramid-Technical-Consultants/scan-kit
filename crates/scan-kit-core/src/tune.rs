@@ -452,7 +452,12 @@ fn tune_offset(
     params: &Value,
     session_label: &str,
 ) -> Result<(String, Vec<String>, Vec<String>, Vec<Vec<Value>>, bool), String> {
-    let mode = text(params, "optimize_method", "median");
+    let mode = choice_param(
+        params,
+        "optimize_method",
+        "median",
+        &["median", "weighted_average", "min_max_midpoint"],
+    )?;
     let mut warnings = Vec::new();
     let mut rows = Vec::new();
     let mut updates = 0;
@@ -480,6 +485,15 @@ fn tune_offset(
         let correction = reduce(&errors, &spots.weight, &mode);
         if !correction.is_finite() {
             warnings.push(format!("Could not compute offset correction for {device}."));
+            continue;
+        }
+        // tune_distance rejects a fitted bias past 100 mm as implausible;
+        // the spot correction gets the same gate — a corrupt measurement
+        // must not write a wild zero offset into the XML.
+        if correction.abs() > 100.0 {
+            warnings.push(format!(
+                "{device}: offset correction {correction:.3} mm is implausible; left unchanged."
+            ));
             continue;
         }
         let Ok(old) = chamber.children[offset_index].text.trim().parse::<f64>() else {
@@ -803,12 +817,18 @@ fn tune_kmu(
     params: &Value,
     session_label: &str,
 ) -> Result<(String, Vec<String>, Vec<String>, Vec<Vec<Value>>, bool), String> {
-    let primary = match text(params, "primary_ic", "ic1").as_str() {
+    let primary_ic = choice_param(params, "primary_ic", "ic1", &["ic1", "ic2", "ic3"])?;
+    let primary = match primary_ic.as_str() {
         "ic2" => 1,
         "ic3" => 2,
         _ => 0,
     };
-    let mode = text(params, "primary_mode", "unchanged");
+    let mode = choice_param(
+        params,
+        "primary_mode",
+        "unchanged",
+        &["unchanged", "known_mu", "percent"],
+    )?;
     let known = number(params, "known_mu", f64::NAN)?;
     let percent = number(params, "percent", 0.0)?;
     let mut warnings = Vec::new();
@@ -1652,12 +1672,30 @@ fn number(params: &Value, key: &str, fallback: f64) -> Result<f64, String> {
     }
 }
 
-fn text(params: &Value, key: &str, fallback: &str) -> String {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or(fallback)
-        .to_owned()
+/// A catalog `choice` param: absent falls back, anything else must be one of
+/// the declared values — a typo errors instead of sliding into a `_` arm.
+fn choice_param(
+    params: &Value,
+    key: &str,
+    fallback: &str,
+    valid: &[&str],
+) -> Result<String, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(fallback.to_owned()),
+        Some(value) => {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("{key} must be a string"))?;
+            if valid.contains(&value) {
+                Ok(value.to_owned())
+            } else {
+                Err(format!(
+                    "{key} must be one of {}; got {value:?}",
+                    valid.join(", ")
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1975,6 +2013,106 @@ mod tests {
         let summary = result["summary"].as_str().unwrap();
         assert!(summary.contains("Max correction: 0.400 mm"));
         assert!(result["xml"].as_str().unwrap().contains("0.6"));
+    }
+
+    #[test]
+    fn an_unknown_choice_param_is_rejected() {
+        // optimize_method, primary_ic, and primary_mode are catalog choices —
+        // a typo must error, not fall through a `_` arm into a silent default.
+        let offset_xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_Y"/>
+              <zero_offset_at_iso_mm>1.0</zero_offset_at_iso_mm>
+            </ion_chamber></devices>
+        "#;
+        let err = run_tune(
+            "position_offset_tuning",
+            offset_xml,
+            &empty_spots(),
+            &json!({"optimize_method": "medain"}),
+            "one session",
+        )
+        .expect_err("a misspelled reducer must not become the median");
+        assert!(err.contains("optimize_method"), "{err}");
+        // Valid choices and absent params keep their fallbacks.
+        assert!(run_tune(
+            "position_offset_tuning",
+            offset_xml,
+            &empty_spots(),
+            &json!({"optimize_method": "weighted_average"}),
+            "one session",
+        )
+        .is_ok());
+
+        let kmu_xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_X"/>
+              <gain_conversion in_units="MU" K_MU="2"/>
+            </ion_chamber></devices>
+        "#;
+        for (params, key) in [
+            (json!({"primary_ic": "ic9"}), "primary_ic"),
+            (json!({"primary_mode": "pct"}), "primary_mode"),
+        ] {
+            let err = run_tune(
+                "kmu_tuning",
+                kmu_xml,
+                &empty_spots(),
+                &params,
+                "one session",
+            )
+            .expect_err("a misspelled choice must not silently default");
+            assert!(err.contains(key), "{err}");
+        }
+        assert!(run_tune(
+            "kmu_tuning",
+            kmu_xml,
+            &empty_spots(),
+            &json!({"primary_ic": "ic2", "primary_mode": "percent", "percent": 2.0}),
+            "one session",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_implausible_offset_correction_is_not_written() {
+        // A corrupt spot measurement must not write a wild zero offset —
+        // the same 100 mm gate tune_distance applies to its fitted bias.
+        let xml = r#"
+            <devices><ion_chamber>
+              <device name="IC_1_Y"/>
+              <zero_offset_at_iso_mm>1.0</zero_offset_at_iso_mm>
+            </ion_chamber></devices>
+        "#;
+        let spots = TuneSpots {
+            energy: vec![100.0, 100.0, 100.0],
+            weight: vec![],
+            plan_x: vec![],
+            plan_y: vec![0.0, 0.0, 0.0],
+            measured: [vec![], vec![500.0, 500.0, 500.0], vec![], vec![]],
+            error: [vec![], vec![], vec![], vec![]],
+            sigma: [vec![], vec![], vec![], vec![]],
+            mu: [vec![], vec![], vec![]],
+            charge: vec![],
+        };
+        let result = run_tune(
+            "position_offset_tuning",
+            xml,
+            &spots,
+            &json!({}),
+            "one session",
+        )
+        .unwrap();
+        assert_eq!(result["changed"], false);
+        assert!(result["xml"]
+            .as_str()
+            .unwrap()
+            .contains("<zero_offset_at_iso_mm>1.0</zero_offset_at_iso_mm>"));
+        assert!(result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("implausible")));
     }
 
     #[test]
