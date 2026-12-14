@@ -2177,13 +2177,26 @@ impl ExportStage {
                     // so no other in-process export could have committed dest
                     // meanwhile — the file there is this export's own
                     // artifact and the cleanup cannot hit a replacement.
-                    let _ = std::fs::remove_file(&self.dest);
+                    let mut artifacts = vec![PathBuf::from(&self.dest)];
                     if !self.dose && value.get("dvh_csv").is_some() {
                         // finish_patient_report also commits a *_dvh.csv
                         // sidecar — a cancelled report can't leave it
                         // orphaned to pair with a different later PDF.
-                        let sidecar = crate::present::dvh_sidecar(Path::new(&self.dest));
-                        let _ = std::fs::remove_file(&sidecar);
+                        artifacts.push(crate::present::dvh_sidecar(Path::new(&self.dest)));
+                    }
+                    // A removal that fails (a reader's lock, ACLs) leaves a
+                    // complete artifact at dest — indistinguishable from a
+                    // committed export — so name it instead of reporting a
+                    // clean cancel.
+                    for artifact in artifacts {
+                        if let Err(err) = std::fs::remove_file(&artifact) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                return self.fail(format!(
+                                    "cancelled, but {} could not be removed: {err}",
+                                    artifact.display()
+                                ));
+                            }
+                        }
                     }
                     self.report.phase = Phase::Cancelled;
                     return Poll::Cancelled;
