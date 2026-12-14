@@ -300,11 +300,14 @@ thread_local! {
 }
 
 pub(super) fn layer_energies(energy: &[f32]) -> Vec<f32> {
+    // Energies past the 400 MeV table top clamp to it — the same ceiling
+    // csda_range_mm's log_interp applies — rather than dropping the pencil
+    // onto a much lower layer (a 600 MeV beam depositing a 100 MeV curve).
     let raw: Vec<f64> = energy
         .iter()
         .copied()
-        .filter(|e| e.is_finite() && *e > 1.0 && *e <= 400.0)
-        .map(f64::from)
+        .filter(|e| e.is_finite() && *e > 1.0)
+        .map(|e| f64::from(e.min(400.0)))
         .collect();
     if raw.is_empty() {
         return vec![100.0];
@@ -610,5 +613,17 @@ mod tests {
         let again = build_kernel(WATER, &[150.0], 0.0);
         assert_ne!(narrow.zmin, wide.zmin);
         assert_eq!(narrow.cdf, again.cdf);
+    }
+
+    #[test]
+    fn energies_past_the_table_top_clamp_to_the_top_layer() {
+        // A >400 MeV pencil used to fall out of the layer list entirely —
+        // mono-energetic it deposited the 100 MeV fallback curve, mixed it
+        // rode the deepest present layer, both ~10x too shallow.
+        assert_eq!(super::layer_energies(&[600.0]), vec![400.0]);
+        let mixed = super::layer_energies(&[150.0, 600.0]);
+        assert_eq!(mixed.len(), 2, "{mixed:?}");
+        assert!((mixed[0] - 150.0).abs() < 0.2, "{mixed:?}");
+        assert!((mixed[1] - 400.0).abs() < 0.2, "{mixed:?}");
     }
 }
