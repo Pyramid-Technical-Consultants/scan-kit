@@ -323,6 +323,11 @@ fn pairs(text: &str) -> Result<(Vec<f64>, Vec<f64>), String> {
         ) else {
             return Err(format!("malformed table line {line:?}"));
         };
+        // A third field means the row shifted — keeping the first two would
+        // silently mis-assign the pair.
+        if parts.next().is_some() {
+            return Err(format!("malformed table line {line:?}"));
+        }
         if !a.is_finite() || !b.is_finite() {
             return Err(format!("non-finite table line {line:?}"));
         }
@@ -482,5 +487,14 @@ mod tests {
         assert!(err.contains("malformed"), "{err}");
         let err = CtCalibration::parse("bad", density, "-950 40.5\n0 41\n").unwrap_err();
         assert!(err.contains("integer"), "{err}");
+    }
+
+    #[test]
+    fn a_third_column_is_malformed_not_dropped() {
+        // A column-shifted row used to keep its first two fields and
+        // silently mis-assign the pair.
+        let err = pairs("-1000 0.001 7\n0 1\n").unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+        assert!(pairs("-1000 0.001\n0 1 # air\n").is_ok());
     }
 }

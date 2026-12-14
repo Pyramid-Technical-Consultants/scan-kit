@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::discover;
 use super::marks::{labeled, pick};
-use super::tables::{interlock_sigma_mm, spot_table};
+use super::tables::{interlock_sigma_mm, quoted_value_end, spot_table};
 
 const MARK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const FALLBACK_SIGMA: f32 = 4.0;
@@ -1747,7 +1747,9 @@ fn sigma_at(
 ) -> f32 {
     if interlock {
         if let Some(mm) = interlock_sigma_mm(xml, device, f64::from(energy)) {
-            if mm.is_finite() && mm > 0.2 {
+            // Same usability bound usable_sigma applies — a corrupt devices.xml
+            // sigma must not blow the lattice out to the 512³ cap either.
+            if mm.is_finite() && (0.2..=100.0).contains(&mm) {
                 return mm as f32;
             }
         }
@@ -1755,7 +1757,7 @@ fn sigma_at(
     values
         .get(i)
         .copied()
-        .filter(|v| v.is_finite() && *v > 0.2)
+        .filter(|v| usable_sigma(*v))
         .unwrap_or(FALLBACK_SIGMA)
 }
 
@@ -1966,13 +1968,15 @@ fn read_kmu(root: &Path, session: &str) -> f32 {
 
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let key = format!("{name}=");
-    let mut offset = 0;
-    while let Some(pos) = tag[offset..].find(&key) {
-        let at = offset + pos;
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
         // A whole attribute boundary — `name=` must not match the tail of
-        // `long_name=` or `machine-name=`.
-        if at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace() {
-            let rest = tag[at + key.len()..].trim_start();
+        // `long_name=` or `machine-name=`, and quoted values are skipped
+        // whole so the same text inside one cannot match either.
+        if (i == 0 || bytes[i - 1].is_ascii_whitespace()) && bytes[i..].starts_with(key.as_bytes())
+        {
+            let rest = tag[i + key.len()..].trim_start();
             // Single-quoted values parse too (tables::xml_attr).
             if let Some(&quote) = rest.as_bytes().first() {
                 if quote == b'"' || quote == b'\'' {
@@ -1983,7 +1987,11 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
                 }
             }
         }
-        offset = at + 1;
+        i = if bytes[i] == b'=' {
+            quoted_value_end(bytes, i)
+        } else {
+            i + 1
+        };
     }
     None
 }
@@ -2214,7 +2222,9 @@ fn y_name(quantity: Quantity) -> &'static str {
 mod tests {
     use scan_kit_core::{dose_frame, water, McResult, Pencil, Quantity, Volume};
 
-    use super::{difference, iso_positions, lattice_planes, next_preview_voxel, read_kmu};
+    use super::{
+        difference, iso_positions, lattice_planes, next_preview_voxel, read_kmu, sigma_at,
+    };
 
     #[test]
     fn an_off_axis_field_keeps_its_offset() {
@@ -2258,6 +2268,50 @@ mod tests {
         .unwrap();
         assert_eq!(read_kmu(&root, "s1"), 2.5e-8);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn kmu_ignores_an_attribute_inside_a_quoted_value() {
+        // note="see K_MU='9'" used to answer K_MU=9 — the chamber gain then
+        // read a comment's digits instead of the real attribute.
+        let root = std::env::temp_dir().join(format!(
+            "scan-kit-kmu-quote-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir = root.join("s1").join("config").join("map2map");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("devices.xml"),
+            "<ion_chamber><device name=\"IC_1_X\"/>\
+             <gain_conversion in_units=\"MU\" note=\"see K_MU='9' units\" K_MU=\"1.5\"/></ion_chamber>",
+        )
+        .unwrap();
+        assert_eq!(read_kmu(&root, "s1"), 1.5);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_corrupt_sigma_falls_back_like_the_column_filter() {
+        // ic1_sig_x reaches pencils_from raw — usable_sigma's ceiling must
+        // hold here too or the lattice fills toward the 512³ cap.
+        let values = [f32::NAN, 150.0, 6.0];
+        assert_eq!(sigma_at(&values, 0, 100.0, "", "IC_1_X", false), 4.0);
+        assert_eq!(sigma_at(&values, 1, 100.0, "", "IC_1_X", false), 4.0);
+        assert_eq!(sigma_at(&values, 2, 100.0, "", "IC_1_X", false), 6.0);
+        // The devices.xml interlock path gets the same bound.
+        let band = |k0: &str| {
+            format!(
+                "<device name=\"IC_1_X\"/>\
+                 <beam_sigma_conversions in_units=\"MEV\" out_units=\"mm\" \
+                 min_energy=\"0\" max_energy=\"300\" K0=\"{k0}\" K1=\"0\" K2=\"0\" K3=\"0\"/>"
+            )
+        };
+        assert_eq!(sigma_at(&[], 0, 100.0, &band("500"), "IC_1_X", true), 4.0);
+        assert_eq!(sigma_at(&[], 0, 100.0, &band("3"), "IC_1_X", true), 3.0);
     }
 
     #[test]

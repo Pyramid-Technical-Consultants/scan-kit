@@ -352,14 +352,13 @@ fn parse_npy(bytes: &[u8]) -> Result<Npy, String> {
     // Anchor on the key, not one exact serialization — a non-NumPy writer
     // may emit `"fortran_order": True` or `'fortran_order' : True`, and a
     // Fortran-order array read as C-order is a silent transposition.
-    if let Some((_, rest)) = header.split_once("fortran_order") {
+    if let Ok(rest) = value_at(header, "fortran_order") {
         // Fail closed — NumPy treats any truthy literal as Fortran order,
         // so anything not an explicit False is rejected, not pattern-matched.
         // The value follows the key's ':'. A quoted 'False' is a truthy
         // string to NumPy — still Fortran order — and 'Falsehood' must not
         // pass on its prefix either.
-        let after = rest.split_once(':').map(|(_, tail)| tail).unwrap_or("");
-        let value = after.trim_start();
+        let value = rest.trim_start();
         if value.starts_with('\'') || value.starts_with('"') {
             return Err("fortran npy".into());
         }
@@ -380,15 +379,45 @@ fn parse_npy(bytes: &[u8]) -> Result<Npy, String> {
 // NumPy parses the header with ast.literal_eval, so either quote char and
 // optional whitespace around the colon are spec-valid.
 fn value_at<'a>(header: &'a str, key: &str) -> Result<&'a str, String> {
-    let single = format!("'{key}'");
-    let double = format!("\"{key}\"");
-    let (_, rest) = header
-        .split_once(&single)
-        .or_else(|| header.split_once(&double))
-        .ok_or_else(|| format!("npy {key}"))?;
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(':').ok_or_else(|| format!("npy {key}"))?;
-    Ok(rest.trim_start())
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            // A quoted span is a dict key only when ':' follows its close —
+            // the same text inside a value is data, not a key.
+            let (close, next) = quoted_span(bytes, i);
+            let mut j = next;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' && &header[i + 1..close] == key {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                return Ok(&header[k..]);
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    Err(format!("npy {key}"))
+}
+
+/// (index of the closing quote, index just past it) for the quoted span
+/// opening at `start`; an unterminated span ends at the header's end.
+fn quoted_span(bytes: &[u8], start: usize) -> (usize, usize) {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return (i, i + 1),
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), bytes.len())
 }
 
 fn quoted(header: &str, key: &str) -> Result<String, String> {
@@ -680,6 +709,34 @@ mod tests {
             "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 2), }"
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn a_key_inside_a_quoted_value_is_not_a_key() {
+        // 'shape': (9, 9) inside the descr string used to answer the shape
+        // lookup — the array then claimed the wrong dims.
+        let make = |header: &str| {
+            let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+            bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            bytes
+        };
+        let npy = parse_npy(&make(
+            "{'descr': \"a 'shape': (9, 9) b\", 'fortran_order': False, 'shape': (2, 2), }",
+        ))
+        .unwrap();
+        assert_eq!(npy.shape, vec![2, 2]);
+        // 'fortran_order' text inside a value can neither fake C order nor
+        // hide real Fortran order.
+        assert!(parse_npy(&make(
+            "{'descr': \"x fortran_order': True y\", 'fortran_order': False, 'shape': (1,), }"
+        ))
+        .is_ok());
+        assert!(parse_npy(&make(
+            "{'descr': \"x fortran_order': False y\", 'fortran_order': True, 'shape': (1,), }"
+        ))
+        .is_err());
     }
 
     #[test]

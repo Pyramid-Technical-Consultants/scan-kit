@@ -4576,22 +4576,49 @@ fn expected_mm(bands: &[Band], device: &str, energy: f64) -> Option<f64> {
     sigma.is_finite().then_some(sigma)
 }
 
+/// Index to resume an attribute scan at after the `=` at `eq`: past the
+/// quoted value it introduces, or `eq + 1` when it introduces none. `name=`
+/// text inside the quotes is data, not an attribute.
+pub(crate) fn quoted_value_end(bytes: &[u8], eq: usize) -> usize {
+    let mut i = eq + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+        return eq + 1;
+    }
+    let quote = bytes[i];
+    i += 1;
+    while i < bytes.len() && bytes[i] != quote {
+        i += 1;
+    }
+    (i + 1).min(bytes.len())
+}
+
 fn xml_attr(tag: &str, name: &str) -> Option<String> {
     // Attributes are whitespace-separated — without the boundary "name="
-    // matches inside "long_name=".
+    // matches inside "long_name=", and quoted values are skipped whole so
+    // the same text inside one cannot match either.
     let key = format!("{name}=");
-    let at = tag
-        .match_indices(&key)
-        .find(|(at, _)| *at > 0 && tag.as_bytes()[at - 1].is_ascii_whitespace())
-        .map(|(at, _)| at)?
-        + key.len();
-    let rest = tag[at..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i > 0 && bytes[i - 1].is_ascii_whitespace() && bytes[i..].starts_with(key.as_bytes()) {
+            let rest = tag[i + key.len()..].trim_start();
+            let quote = rest.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let body = &rest[1..];
+            return Some(body.split(quote).next()?.to_string());
+        }
+        i = if bytes[i] == b'=' {
+            quoted_value_end(bytes, i)
+        } else {
+            i + 1
+        };
     }
-    let body = &rest[1..];
-    Some(body.split(quote).next()?.to_string())
+    None
 }
 
 fn header_base(name: &str) -> &str {
@@ -5304,25 +5331,11 @@ fn read_more(file: &mut std::fs::File, newlines: usize, bytes_per_row: usize) ->
     loop {
         match file.read(&mut tmp) {
             Ok(0) => {
-                // The file clock can reach the write head mid-row: an
-                // unterminated final line is a fragment of a row still
-                // being written, not data. Parsing it publishes fabricated
-                // values, and the EOF mark would settle the file with the
-                // corrupt row cached. Rewind to the last full line like
-                // the error arm below; the next poll completes the row.
-                if !buf.is_empty() && !buf.ends_with(b"\n") {
-                    let cut = buf
-                        .iter()
-                        .rposition(|byte| *byte == b'\n')
-                        .map(|at| at + 1)
-                        .unwrap_or(0);
-                    let extra = buf.len() - cut;
-                    buf.truncate(cut);
-                    if extra > 0 {
-                        let _ = file.seek(SeekFrom::Current(-(extra as i64)));
-                    }
-                    return (buf, false);
-                }
+                // EOF ends the file even mid-line: the unterminated tail is
+                // the last row, not a fragment. Rewinding it retried forever
+                // on a finished file — tail.done never set and the row never
+                // emitted. A file still being appended re-reads whole under
+                // its new stamp on the next poll.
                 return (buf, true);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -6428,9 +6441,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unterminated_final_row_is_not_folded_at_eof() {
-        // A live file read at the write head mid-row must not publish the
-        // fragment as a complete row or mark the file done.
+    fn an_unterminated_final_row_is_emitted_at_eof() {
+        // A finished file's last line has no newline — it is still a row.
+        // Rewinding it retried forever: tail.done never set and the row
+        // never emitted.
         let dir = std::env::temp_dir().join(format!("sk_tail_eof_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6438,9 +6452,10 @@ mod tests {
         std::fs::write(&path, "a,b\n1,2\n3,45").unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         let (buf, eof) = read_more(&mut file, 10, 64);
-        assert!(!eof, "an unterminated final row is not the end of the file");
-        assert_eq!(buf, b"a,b\n1,2\n");
-        // The writer completes the row — the next poll reads it whole.
+        assert!(eof, "EOF is final even without a trailing newline");
+        assert_eq!(buf, b"a,b\n1,2\n3,45");
+        // A file still being written re-reads whole under its new stamp —
+        // the next poll sees the completed row.
         use std::io::Write as _;
         let mut out = std::fs::OpenOptions::new()
             .append(true)
@@ -6448,9 +6463,10 @@ mod tests {
             .unwrap();
         out.write_all(b"6\n").unwrap();
         drop(out);
+        let mut file = std::fs::File::open(&path).unwrap();
         let (buf, eof) = read_more(&mut file, 10, 64);
         assert!(eof);
-        assert_eq!(buf, b"3,456\n");
+        assert_eq!(buf, b"a,b\n1,2\n3,456\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6553,6 +6569,20 @@ b,2
         assert_eq!(xml_attr(tag, "name").as_deref(), Some("IC_1_X"));
         let tag = "beam_sigma_conversions SIGMA_K0=\"9\" K0=\"1\"";
         assert_eq!(xml_attr(tag, "K0").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn xml_attr_ignores_a_key_inside_a_quoted_value() {
+        // note="see K0='9'" used to answer K0=9 — the sigma polynomial then
+        // ran on a comment's digits instead of the real coefficient, and a
+        // name= decoy renamed the device every band lookup missed.
+        let tag = "device note=\"see name='decoy'\" name=\"IC_1_X\"";
+        assert_eq!(xml_attr(tag, "name").as_deref(), Some("IC_1_X"));
+        let xml = "<device name=\"IC_1_X\"/>\
+                   <beam_sigma_conversions in_units=\"MEV\" out_units=\"mm\" \
+                   note=\"see K0='9' units\" min_energy=\"0\" max_energy=\"300\" \
+                   K0=\"2\" K1=\"0\" K2=\"0\" K3=\"0\"/>";
+        assert_eq!(interlock_sigma_mm(xml, "IC_1_X", 100.0), Some(2.0));
     }
 
     #[test]
