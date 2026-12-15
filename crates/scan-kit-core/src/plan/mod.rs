@@ -732,7 +732,9 @@ fn validate_weight_range(params: &Value) -> Vec<String> {
     if !errors.is_empty() {
         return errors;
     }
-    if number(params, "spot_weight_max_mu", 0.0) < number(params, "spot_weight_min_mu", 0.0) {
+    // Same fallbacks the generator uses — validating against 0.0 accepts an
+    // inverted range the consumer will happily emit.
+    if number(params, "spot_weight_max_mu", 0.1) < number(params, "spot_weight_min_mu", 0.002) {
         return vec![
             "Maximum Weight (MU) must be greater than or equal to Minimum Weight (MU).".into(),
         ];
@@ -741,8 +743,8 @@ fn validate_weight_range(params: &Value) -> Vec<String> {
 }
 
 fn validate_variance(value: Option<&Value>) -> Vec<String> {
-    // The consumer defaults null, like the bounded floats do.
-    if value.is_some_and(Value::is_null) {
+    // The consumer defaults an absent key to 10.0, like the bounded floats.
+    if value.is_none_or(Value::is_null) {
         return Vec::new();
     }
     let Some(number) = value.and_then(Value::as_f64) else {
@@ -1618,6 +1620,51 @@ mod tests {
                 "spot_weight_method": "random_total_variance",
                 "spot_weight_total_mu": 1.0,
                 "spot_weight_variance_pct": null,
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn an_absent_variance_uses_the_default_like_the_consumer() {
+        // Same contract as the null case: the generator defaults an absent
+        // key to 10%, so validation must not demand a number.
+        let errors = validate_plan(
+            "zero_field",
+            &serde_json::json!({
+                "selected_energies": [100.0],
+                "spots_per_layer": 100,
+                "spot_weight_method": "random_total_variance",
+                "spot_weight_total_mu": 1.0,
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn the_weight_range_check_uses_the_consumer_defaults() {
+        // max=0.001 with min absent generates uniform(0.002, 0.001) — every
+        // spot exceeds the declared maximum. Validation must reject it.
+        let errors = validate_plan(
+            "zero_field",
+            &serde_json::json!({
+                "selected_energies": [100.0],
+                "spots_per_layer": 2,
+                "spot_weight_method": "random_range",
+                "spot_weight_max_mu": 0.001,
+            }),
+        );
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("greater than or equal")), "{errors:?}");
+        // min=0.05 with max absent generates uniform(0.05, 0.1) — valid.
+        let errors = validate_plan(
+            "zero_field",
+            &serde_json::json!({
+                "selected_energies": [100.0],
+                "spots_per_layer": 2,
+                "spot_weight_method": "random_range",
+                "spot_weight_min_mu": 0.05,
             }),
         );
         assert!(errors.is_empty(), "{errors:?}");
