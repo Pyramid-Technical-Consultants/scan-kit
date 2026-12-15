@@ -279,7 +279,9 @@ export function ConfigTuning({
       stamp: JSON.stringify({
         workflow: workflow.id,
         params,
-        sessions: sessionIds.join("|"),
+        // An array, not join("|") — a session id may itself contain '|'
+        // (sftp libraries allow it), which would collide two selections.
+        sessions: sessionIds,
         folder,
         xml,
         form: formValue,

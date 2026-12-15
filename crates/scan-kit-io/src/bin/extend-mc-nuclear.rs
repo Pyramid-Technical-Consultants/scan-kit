@@ -45,6 +45,13 @@ fn tokens(text: &str) -> Vec<Vec<String>> {
     out
 }
 
+/// A missing field is a truncated table, not a panic.
+fn field(t: &[String], i: usize) -> Result<&str, String> {
+    t.get(i)
+        .map(String::as_str)
+        .ok_or_else(|| "truncated table".to_string())
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).or_else(|_| {
         let bytes = fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
@@ -94,13 +101,15 @@ fn parse_elastic(text: &str) -> Result<Vec<ElasticBlock>, String> {
     while i < lines.len() {
         match lines[i][0].as_str() {
             "Energy" => blocks.push(ElasticBlock {
-                energy: lines[i][1].parse().map_err(|_| "bad Energy")?,
+                energy: field(&lines[i], 1)?.parse().map_err(|_| "bad Energy")?,
                 sigma: 0.0,
                 angles: Vec::new(),
             }),
             "Cross_section" => {
                 if let Some(b) = blocks.last_mut() {
-                    b.sigma = lines[i][1].parse().map_err(|_| "bad Cross_section")?;
+                    b.sigma = field(&lines[i], 1)?
+                        .parse()
+                        .map_err(|_| "bad Cross_section")?;
                 }
             }
             "Differential_cross_section" => {
@@ -110,8 +119,8 @@ fn parse_elastic(text: &str) -> Result<Vec<ElasticBlock>, String> {
                             .get(i + k)
                             .ok_or_else(|| "truncated elastic table".to_string())?;
                         b.angles.push((
-                            row[0].parse().map_err(|_| "bad angle")?,
-                            row[1].parse().map_err(|_| "bad angle value")?,
+                            field(row, 0)?.parse().map_err(|_| "bad angle")?,
+                            field(row, 1)?.parse().map_err(|_| "bad angle value")?,
                         ));
                     }
                     i += 36;
@@ -177,7 +186,7 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
         let t = &lines[i];
         match t[0].as_str() {
             "Energy" => blocks.push(InelasticBlock {
-                energy: t[1].parse().map_err(|_| "bad Energy")?,
+                energy: field(t, 1)?.parse().map_err(|_| "bad Energy")?,
                 sigma: 0.0,
                 mult: [0.0; 3],
                 recoil: 0.0,
@@ -185,7 +194,7 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
             }),
             "Cross_section" => {
                 if let Some(b) = blocks.last_mut() {
-                    b.sigma = t[1].parse().map_err(|_| "bad Cross_section")?;
+                    b.sigma = field(t, 1)?.parse().map_err(|_| "bad Cross_section")?;
                 }
             }
             "Multiplicity" => {
@@ -194,13 +203,13 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
                         .iter()
                         .position(|&x| x == t.get(1).map_or("", String::as_str))
                     {
-                        b.mult[s] = t[2].parse().map_err(|_| "bad Multiplicity")?;
+                        b.mult[s] = field(t, 2)?.parse().map_err(|_| "bad Multiplicity")?;
                     }
                 }
             }
             "Energy_fraction_recoils" => {
                 if let Some(b) = blocks.last_mut() {
-                    b.recoil = t[1].parse().map_err(|_| "bad recoil")?;
+                    b.recoil = field(t, 1)?.parse().map_err(|_| "bad recoil")?;
                 }
             }
             "Differential_cross_section" => {
@@ -208,7 +217,7 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
                     .iter()
                     .position(|&x| x == t.get(1).map_or("", String::as_str))
                     .ok_or_else(|| format!("unknown species in {t:?}"))?;
-                let n: usize = t[2].parse().map_err(|_| "bad row count")?;
+                let n: usize = field(t, 2)?.parse().map_err(|_| "bad row count")?;
                 let mut rows = Vec::with_capacity(n);
                 for r in 0..n {
                     let row = lines
@@ -216,11 +225,13 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
                         .ok_or_else(|| "truncated inelastic table".to_string())?;
                     let mut angular = [0.0f64; 13];
                     for k in 0..13 {
-                        angular[k] = row[2 + k].parse().map_err(|_| "bad angular value")?;
+                        angular[k] = field(row, 2 + k)?
+                            .parse()
+                            .map_err(|_| "bad angular value")?;
                     }
                     rows.push(SpectrumRow {
-                        energy: row[0].parse().map_err(|_| "bad row energy")?,
-                        intensity: row[1].parse().map_err(|_| "bad row intensity")?,
+                        energy: field(row, 0)?.parse().map_err(|_| "bad row energy")?,
+                        intensity: field(row, 1)?.parse().map_err(|_| "bad row intensity")?,
                         angular,
                     });
                 }
@@ -399,4 +410,21 @@ fn main() -> Result<(), String> {
     }
     println!("extended {extended_count} elements into {}", dst.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_tables_error_instead_of_panicking() {
+        // Each of these panicked on index-out-of-bounds before `field`.
+        assert!(parse_elastic("Energy 100\nCross_section\nEnergy 200\n").is_err());
+        assert!(parse_elastic("Energy 100\nDifferential_cross_section\n1.0\n").is_err());
+        assert!(parse_inelastic("Energy 100\nMultiplicity proton\n").is_err());
+        assert!(parse_inelastic("Energy 100\nDifferential_cross_section\n").is_err());
+        assert!(
+            parse_inelastic("Energy 100\nDifferential_cross_section proton 1\n1.0 1.0\n").is_err()
+        );
+    }
 }

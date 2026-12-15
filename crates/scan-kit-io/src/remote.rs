@@ -522,9 +522,12 @@ mod net {
     ) -> Result<Option<Vec<u8>>, String> {
         let sftp = fs.sftp()?;
         // stat/list treat symlinks as absent, but open() follows them
-        // server-side — a symlinked marker file must not be served.
+        // server-side — a symlinked marker file must not be served. The
+        // lstat size doubles as the under-delivery check below.
+        let mut remote_size = None;
         match sftp.lstat(Path::new(path)) {
             Ok(stat) if stat.file_type().is_symlink() => return Ok(None),
+            Ok(stat) => remote_size = stat.size,
             Err(err) if missing_sftp(&err) => return Ok(None),
             _ => {}
         }
@@ -559,6 +562,14 @@ mod net {
                 .map_err(|err| err.to_string())?;
                 if bytes.len() as u64 > MAX_OBJECT_BYTES {
                     return Err(format!("{path} is bigger than {MAX_OBJECT_BYTES} bytes"));
+                }
+                // Same rule copy_to applies: a clean close mid-transfer is
+                // indistinguishable from EOF — under-delivery is corruption.
+                // (< not !=: a still-capturing session legitimately grows.)
+                if let Some(size) = remote_size {
+                    if (bytes.len() as u64) < size {
+                        return Err(format!("{path} truncated: {} of {size} bytes", bytes.len()));
+                    }
                 }
                 Ok(Some(bytes))
             }
@@ -1527,8 +1538,10 @@ mod net {
             }
             let bytes = http_get(&self.url, &self.username, &self.password)?;
             // A close-delimited or truncated body has no Content-Length
-            // contract — compare against HEAD like sftp/ftp do.
-            if let Ok(Some(stat)) = self.stat(path) {
+            // contract — compare against HEAD like sftp/ftp do. A failed
+            // HEAD must not skip the check: that is exactly when a truncated
+            // body needs catching.
+            if let Some(stat) = self.stat(path)? {
                 if stat.size > 0 && (bytes.len() as u64) < stat.size {
                     return Err(format!(
                         "{path} truncated: {} of {} bytes",
@@ -2011,6 +2024,37 @@ mod tests {
         let mut head_fs = connect(&head_spec, "").unwrap();
         let missing = head_fs.stat("/root").unwrap().unwrap();
         assert_eq!(missing.size, 0);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn an_http_copy_fails_when_the_head_probe_fails() {
+        // GET serves the archive but HEAD answers 500 — the truncation check
+        // must not be silently skipped on a probe error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let count = sock.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..count]).to_string();
+                let response: &[u8] = if request.starts_with("HEAD") {
+                    b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                };
+                let _ = sock.write_all(response);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/archive.bin");
+        let spec = remote(&url, Scheme::Http, "127.0.0.1", Some(port));
+        let mut fs = connect(&spec, "").unwrap();
+        let dest = std::env::temp_dir().join(format!("scan-kit-http-head-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(fs.copy_to("/root", &dest.join("archive.bin")).is_err());
         let _ = fs::remove_dir_all(&dest);
     }
 

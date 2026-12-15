@@ -198,11 +198,18 @@ fn devices(
         // and its path lands in the request line. An IP literal only, and
         // no .. or query steering — a hostile map must not proxy internal
         // reads into the session zip.
-        let host_ip = host
-            .trim()
+        // Check the authority the fetches will actually dial: parse_host
+        // strips userinfo, so a raw-field check misses "public:port@internal".
+        let Ok(authority) = scan_kit_core::normalize_host(&host) else {
+            warnings.push(format!(
+                "{client} has an untrusted device address — skipped"
+            ));
+            continue;
+        };
+        let host_ip = authority
             .rsplit_once(':')
             .map(|(head, _)| head)
-            .unwrap_or_else(|| host.trim());
+            .unwrap_or(authority.as_str());
         // A literal still permits steering reads at hosts that can never
         // be a device file server: link-local (the 169.254.169.254-style
         // metadata endpoint), unspecified, or multicast. Loopback is left
@@ -1412,12 +1419,28 @@ fn write_input_map(
     // The upload-time snapshot is the plan the device actually received —
     // the user can edit the CSV in place between upload and download, so
     // re-reading the file here would record the wrong plan in the artifact.
-    // The path re-read only serves a download after a reconnect, where no
-    // snapshot exists.
+    // After a reconnect there is no snapshot: the device's own copy is the
+    // delivered plan, so it outranks the local re-read.
     let snapshot = plan_csv.map(<[u8]>::to_vec);
-    let bytes = snapshot
-        .or_else(|| {
-            plan_path.filter(|path| path.is_file()).map(|path| {
+    let device_plan = || {
+        device_file_url(rci_host, "/root/config/control/control_points.csv")
+            .ok()
+            .and_then(|url| runner::http(&url, "GET", None).ok())
+            .filter(|bytes| !bytes.is_empty())
+    };
+    let (bytes, label) = if let Some(bytes) = snapshot {
+        (
+            bytes,
+            plan_path
+                .map(|path| format!("{}", path.display()))
+                .unwrap_or_else(|| "uploaded plan".into()),
+        )
+    } else if let Some(bytes) = device_plan() {
+        (bytes, "device control_points.csv".to_owned())
+    } else {
+        let bytes = plan_path
+            .filter(|path| path.is_file())
+            .map(|path| {
                 std::fs::File::open(path)
                     .map_err(|err| err.to_string())
                     .and_then(|mut file| {
@@ -1432,11 +1455,14 @@ fn write_input_map(
                         Vec::new()
                     })
             })
-        })
-        .unwrap_or_default();
-    let label = plan_path
-        .map(|path| format!("{}", path.display()))
-        .unwrap_or_else(|| "uploaded plan".into());
+            .unwrap_or_default();
+        (
+            bytes,
+            plan_path
+                .map(|path| format!("{}", path.display()))
+                .unwrap_or_else(|| "uploaded plan".into()),
+        )
+    };
     if let Some(mut sheet) = parse_sheet(&bytes).filter(|_| !bytes.is_empty()) {
         // "Truncated" also fires when an authored plan lacks a trailing
         // newline - warn on real truncation but still prefer it over
@@ -2486,6 +2512,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnected_download_records_the_device_plan_not_the_edited_file() {
+        // plan_csv lives only in Live — after a reconnect the local file
+        // re-read used to win over the device's own copy, recording a plan
+        // the user edited after uploading.
+        let host = serve(HashMap::from([(
+            "/root/config/control/control_points.csv",
+            "energy,x\n70,2\n",
+        )]));
+        let tmp = std::env::temp_dir().join(format!(
+            "scan-kit-inputmap-re-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("plan.csv");
+        std::fs::write(&path, b"energy,x\n100,1\n").unwrap();
+        let dir = tmp.join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_input_map(&host, Some(&path), None, None, &dir, &mut Vec::new()).unwrap();
+        let written = std::fs::read_to_string(dir.join("input_map.csv")).unwrap();
+        assert!(written.contains("70"), "device plan missing: {written}");
+        assert!(!written.contains("100"), "edited file leaked in: {written}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn a_plan_without_layer_id_does_not_fake_complete_delivery() {
         // No plan layer column exists at all — substituting delivered as
         // planned would print n/n for an interrupted delivery.
@@ -2805,9 +2860,11 @@ mod tests {
         let spot = std::fs::read_to_string(dir.join("spot_data.csv")).unwrap();
         assert!(spot.contains("c_current_rci"));
         assert!(spot.contains("ic1_total_dose_spot_raw"));
+        // No local plan exists in this capture — the device copy wins and
+        // gets the same delivered_* enrichment a local plan would.
         assert_eq!(
             std::fs::read_to_string(dir.join("input_map.csv")).unwrap(),
-            "spot_no,layer_id,energy\n1,0,70\n"
+            "spot_no,layer_id,energy,delivered_spot_no,delivered_layer_id\n1,0,70,1,0\n"
         );
         let info: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("session_info.json")).unwrap())
@@ -2871,6 +2928,35 @@ mod tests {
         let err = capture(&host, &Map::new(), None, None, &dir, &mut |_, _| true).unwrap_err();
         assert!(err.contains("no session"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_userinfo_smuggle_in_the_device_address_is_rejected() {
+        // server_ip_address is remote-supplied; "public:port@internal" used
+        // to pass the raw-field check while fetches dialed the post-@ host.
+        let host = serve(HashMap::from([
+            (
+                "/io/rci/map_manager/children.json",
+                r#"{"name":"map_manager","device_ix256_1_client":{}}"#,
+            ),
+            (
+                "/io/rci/map_manager/device_ix256_1_client/device_path/value.json",
+                r#""ix256""#,
+            ),
+            (
+                "/io/rci/map_manager/device_ix256_1_client/websocket_client/server_ip_address/value.json",
+                r#""192.0.2.1:9@169.254.169.254""#,
+            ),
+        ]));
+        let mut warnings = Vec::new();
+        let found = devices(&host, &mut warnings, &mut |_, _| true).unwrap();
+        assert_eq!(found.len(), 1, "RCI only — the smuggled device is skipped");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("untrusted device address")),
+            "{warnings:?}"
+        );
     }
 
     /// Serve a route table on a loopback port. A `__HOST__` token in a body is
