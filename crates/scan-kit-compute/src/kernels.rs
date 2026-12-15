@@ -13,7 +13,11 @@ struct Grid { origin: vec3<f32>, spacing: vec3<f32>, size: vec3<u32> }
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&spots)) { return; }
     let spot = spots[id.x];
-    if (!(spot.sigma > 0.0)) { return; }
+    // !(x > 0) also rejects NaN; !(w >= 0) rejects NaN and negative weights
+    // (a negative splat contributes zero anyway). NaN positions would make
+    // the i32 center conversion indeterminate.
+    if (!(spot.sigma > 0.0) || !(spot.weight >= 0.0) || !(spot.x == spot.x)
+        || !(spot.y == spot.y) || !(spot.z == spot.z)) { return; }
     // sigma=inf or spacing=0 would saturate u32() and wrap reach*2 into a
     // ~4e9-iteration loop; the splat never needs a 64-voxel reach anyway.
     let reach_x = min(u32(ceil(3.0 * spot.sigma / grid.spacing.x)), 64u);
@@ -37,7 +41,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let delta = p - vec3<f32>(spot.x, spot.y, spot.z);
                 let value = spot.weight * exp(-dot(delta, delta) * inv);
                 let index = u32(ix) + grid.size.x * (u32(iy) + grid.size.y * u32(iz));
-                atomicAdd(&dose[index], u32(max(value, 0.0) * 1000.0));
+                // clamp keeps the u32() conversion in range for huge weights.
+                atomicAdd(&dose[index], u32(clamp(value, 0.0, 4294967.0) * 1000.0));
             }
         }
     }
