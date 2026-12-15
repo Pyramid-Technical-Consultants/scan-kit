@@ -269,6 +269,34 @@ pub fn read_status(has_plan: bool, dest: &str) -> Result<Value, String> {
     Ok(view_of(live, has_plan, dest))
 }
 
+enum LoadPoll {
+    /// Keep polling; `armed` may have been set.
+    Poll,
+    /// Success observed — armed first, or the settle window elapsed.
+    Done,
+    /// A real device error code.
+    Fail(i64),
+}
+
+/// One `points_load_state` poll. A success left over from the previous load
+/// must not pass this upload — it only counts once a non-success state was
+/// seen (`armed`) or the settle window elapsed. Success itself is never an
+/// error: erroring on a stale 2 made the first leftover read fatal.
+fn load_state_poll(code: Option<i64>, armed: &mut bool, settle_passed: bool) -> LoadPoll {
+    if code.is_some() && code != Some(LOAD_STATE_SUCCESS) {
+        *armed = true;
+    }
+    if code == Some(LOAD_STATE_SUCCESS) && (*armed || settle_passed) {
+        return LoadPoll::Done;
+    }
+    match code {
+        Some(code) if code != 0 && code != 1 && code != LOAD_STATE_SUCCESS => {
+            LoadPoll::Fail(code)
+        }
+        _ => LoadPoll::Poll,
+    }
+}
+
 pub fn upload(db: &Path, csv_path: &Path) -> Result<Value, String> {
     let _upload = acquire(&UPLOAD_BUSY, "an upload is already in progress")?;
     if !csv_path.is_file() {
@@ -384,16 +412,12 @@ pub fn upload(db: &Path, csv_path: &Path) -> Result<Value, String> {
                 .filter(|value| value.fract() == 0.0)
                 .map(|value| value as i64)
         };
-        if code.is_some() && code != Some(LOAD_STATE_SUCCESS) {
-            armed = true;
-        }
-        if code == Some(LOAD_STATE_SUCCESS) && (armed || Instant::now() >= settle) {
-            break;
-        }
-        if let Some(code) = code {
-            if code != 0 && code != 1 {
+        match load_state_poll(code, &mut armed, Instant::now() >= settle) {
+            LoadPoll::Done => break,
+            LoadPoll::Fail(code) => {
                 return Err(format!("points_load_state error: {code}"));
             }
+            LoadPoll::Poll => {}
         }
         if Instant::now() >= deadline {
             return Err("timed out waiting for points_load_state success".into());
@@ -1592,6 +1616,44 @@ mod tests {
     // Tests that install a Live (or assert on catalog()'s live() view) must
     // not overlap — a parallel Live leaks connected:true into them.
     static LIVE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_stale_load_state_success_polls_instead_of_erroring() {
+        let mut armed = false;
+        // Leftover success from the previous upload inside the settle window:
+        // keep polling, never fail.
+        assert!(matches!(
+            load_state_poll(Some(LOAD_STATE_SUCCESS), &mut armed, false),
+            LoadPoll::Poll
+        ));
+        assert!(!armed);
+        // Past the settle window an unarmed success completes the wait.
+        assert!(matches!(
+            load_state_poll(Some(LOAD_STATE_SUCCESS), &mut armed, true),
+            LoadPoll::Done
+        ));
+        // A real transition arms, then success completes.
+        let mut armed = false;
+        assert!(matches!(
+            load_state_poll(Some(0), &mut armed, false),
+            LoadPoll::Poll
+        ));
+        assert!(armed);
+        assert!(matches!(
+            load_state_poll(Some(LOAD_STATE_SUCCESS), &mut armed, false),
+            LoadPoll::Done
+        ));
+        // Genuine error codes still fail.
+        let mut armed = false;
+        assert!(matches!(
+            load_state_poll(Some(3), &mut armed, false),
+            LoadPoll::Fail(3)
+        ));
+        assert!(matches!(
+            load_state_poll(None, &mut armed, false),
+            LoadPoll::Poll
+        ));
+    }
 
     #[test]
     fn http_get_reads_a_content_length_body() {
