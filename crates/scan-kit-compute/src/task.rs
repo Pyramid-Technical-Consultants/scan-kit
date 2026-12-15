@@ -1950,11 +1950,19 @@ impl Stage for CopyStage {
     fn poll(&mut self, _budget: Duration, cancel: &Cancel) -> Poll<Vec<u8>> {
         if cancel.is_cancelled() {
             self.shared.stop.store(true, Ordering::SeqCst);
-            // Detach rather than join  a stalled share must not block
-            // the cancel call.
-            self.worker.take();
-            self.report.phase = Phase::Cancelled;
-            return Poll::Cancelled;
+            // A finished worker already committed (or failed) — fall through
+            // to the join so a completed copy reports Ready instead of a
+            // cancel over an artifact that exists. An unfinished one
+            // detaches: a stalled share must not block the cancel call.
+            if self
+                .worker
+                .as_ref()
+                .is_none_or(|worker| !worker.is_finished())
+            {
+                self.worker.take();
+                self.report.phase = Phase::Cancelled;
+                return Poll::Cancelled;
+            }
         }
         if self.worker.is_none() {
             let dest = self.dest.clone();
@@ -3233,6 +3241,26 @@ mod tests {
         });
         assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_finished_copy_reports_ready_despite_a_late_cancel() {
+        // The zip commits inside the worker; a cancel that lands after the
+        // worker finished must not report Cancelled over the artifact.
+        let mut stage = CopyStage::new("unused-dest".into());
+        stage.worker = Some(std::thread::spawn(|| Ok(vec![4, 5, 6])));
+        for _ in 0..10_000 {
+            if stage.worker.as_ref().unwrap().is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let cancel = Cancel::new();
+        cancel.cancel();
+        match stage.poll(Duration::from_millis(1), &cancel) {
+            Poll::Ready(bytes) => assert_eq!(bytes, vec![4, 5, 6]),
+            other => panic!("a committed copy must not report cancelled: {other:?}"),
+        }
     }
 
     #[test]
