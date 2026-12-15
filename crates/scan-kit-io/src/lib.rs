@@ -1238,10 +1238,13 @@ pub fn index_library(
     // committed scan or skip the publish above: demote to retry-next-scan.
     // Prefetch the legacy JSON before the locked apply — same stalled-
     // share rule as the invoke arms.
-    if is_local {
-        let legacy = store::legacy_files(Path::new(&root));
+    // smb:// opens as Opened::Local too, but `root` stays the URL — the
+    // walkable path is the UNC inside Opened. Reading legacy JSON off the
+    // URL string finds nothing and stamps the done-flags anyway.
+    if let location::Opened::Local(dir) = &opened {
+        let legacy = store::legacy_files(dir);
         store::locked(|| {
-            let _ = import_legacy(conn, lib_id, Path::new(&root), Some(&legacy));
+            let _ = import_legacy(conn, lib_id, dir, Some(&legacy));
             let _ = backfill_blank_notes(conn, lib_id, legacy.notes());
             Ok(())
         })?;
