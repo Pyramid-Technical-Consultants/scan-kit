@@ -586,10 +586,13 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             let db = database_path(input)?;
             let root = library_root(path).map_err(InvokeError::Message)?;
             // Prefetch the legacy JSON before STORE_LOCK — a stalled share
-            // must not hold the process mutex.
-            let legacy = store::legacy_files(Path::new(&root));
+            // must not hold the process mutex. Remote roots (smb included)
+            // have no local legacy tree: the canonical URL is not a path,
+            // and import_legacy is gated off for them inside the store.
+            let legacy = (!location::is_remote_location(&root))
+                .then(|| store::legacy_files(Path::new(&root)));
             with_store(&db, |conn| {
-                set_note(conn, &root, session_id, note, Some(&legacy))
+                set_note(conn, &root, session_id, note, legacy.as_ref())
             })
             .map_err(InvokeError::Message)?;
             Ok(json!({ "session_id": session_id, "note": note.trim() }))
@@ -616,9 +619,10 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             // note/selection/hidden survive the failed delete. Nothing
             // found at all is not a successful delete either.
             if errors.is_empty() && !paths.is_empty() {
-                let legacy = store::legacy_files(Path::new(&root));
+                let legacy = (!location::is_remote_location(&root))
+                    .then(|| store::legacy_files(Path::new(&root)));
                 with_store(&db, |conn| {
-                    let lib_id = store::prepare_library(conn, &root, Some(&legacy))?;
+                    let lib_id = store::prepare_library(conn, &root, legacy.as_ref())?;
                     store::delete_session(conn, lib_id, session_id)
                 })
                 .map_err(InvokeError::Message)?;
@@ -631,9 +635,10 @@ pub fn invoke(name: &str, input: &Value) -> Result<Value, InvokeError> {
             let session_ids = required_strings(input, "session_ids")?;
             let db = database_path(input)?;
             let root = library_root(path).map_err(InvokeError::Message)?;
-            let legacy = store::legacy_files(Path::new(&root));
+            let legacy = (!location::is_remote_location(&root))
+                .then(|| store::legacy_files(Path::new(&root)));
             with_store(&db, |conn| {
-                let stored = set_selected(conn, &root, &session_ids, Some(&legacy))?;
+                let stored = set_selected(conn, &root, &session_ids, legacy.as_ref())?;
                 Ok(json!({ "session_ids": stored }))
             })
             .map_err(InvokeError::Message)
