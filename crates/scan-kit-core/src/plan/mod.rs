@@ -1654,9 +1654,12 @@ mod tests {
                 "spot_weight_max_mu": 0.001,
             }),
         );
-        assert!(errors
-            .iter()
-            .any(|error| error.contains("greater than or equal")), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("greater than or equal")),
+            "{errors:?}"
+        );
         // min=0.05 with max absent generates uniform(0.05, 0.1) — valid.
         let errors = validate_plan(
             "zero_field",

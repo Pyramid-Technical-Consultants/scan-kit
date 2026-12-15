@@ -2952,7 +2952,9 @@ mod tests {
         let found = devices(&host, &mut warnings, &mut |_, _| true).unwrap();
         assert_eq!(found.len(), 1, "RCI only — the smuggled device is skipped");
         assert!(
-            warnings.iter().any(|w| w.contains("untrusted device address")),
+            warnings
+                .iter()
+                .any(|w| w.contains("untrusted device address")),
             "{warnings:?}"
         );
     }

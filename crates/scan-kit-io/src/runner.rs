@@ -290,9 +290,7 @@ fn load_state_poll(code: Option<i64>, armed: &mut bool, settle_passed: bool) -> 
         return LoadPoll::Done;
     }
     match code {
-        Some(code) if code != 0 && code != 1 && code != LOAD_STATE_SUCCESS => {
-            LoadPoll::Fail(code)
-        }
+        Some(code) if code != 0 && code != 1 && code != LOAD_STATE_SUCCESS => LoadPoll::Fail(code),
         _ => LoadPoll::Poll,
     }
 }

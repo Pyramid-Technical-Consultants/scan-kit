@@ -568,10 +568,7 @@ mod net {
                 // (< not !=: a still-capturing session legitimately grows.)
                 if let Some(size) = remote_size {
                     if (bytes.len() as u64) < size {
-                        return Err(format!(
-                            "{path} truncated: {} of {size} bytes",
-                            bytes.len()
-                        ));
+                        return Err(format!("{path} truncated: {} of {size} bytes", bytes.len()));
                     }
                 }
                 Ok(Some(bytes))
@@ -2055,8 +2052,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/archive.bin");
         let spec = remote(&url, Scheme::Http, "127.0.0.1", Some(port));
         let mut fs = connect(&spec, "").unwrap();
-        let dest =
-            std::env::temp_dir().join(format!("scan-kit-http-head-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("scan-kit-http-head-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         assert!(fs.copy_to("/root", &dest.join("archive.bin")).is_err());
         let _ = fs::remove_dir_all(&dest);

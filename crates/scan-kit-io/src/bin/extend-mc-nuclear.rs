@@ -46,7 +46,7 @@ fn tokens(text: &str) -> Vec<Vec<String>> {
 }
 
 /// A missing field is a truncated table, not a panic.
-fn field<'a>(t: &'a [String], i: usize) -> Result<&'a str, String> {
+fn field(t: &[String], i: usize) -> Result<&str, String> {
     t.get(i)
         .map(String::as_str)
         .ok_or_else(|| "truncated table".to_string())
@@ -101,9 +101,7 @@ fn parse_elastic(text: &str) -> Result<Vec<ElasticBlock>, String> {
     while i < lines.len() {
         match lines[i][0].as_str() {
             "Energy" => blocks.push(ElasticBlock {
-                energy: field(&lines[i], 1)?
-                    .parse()
-                    .map_err(|_| "bad Energy")?,
+                energy: field(&lines[i], 1)?.parse().map_err(|_| "bad Energy")?,
                 sigma: 0.0,
                 angles: Vec::new(),
             }),
@@ -122,9 +120,7 @@ fn parse_elastic(text: &str) -> Result<Vec<ElasticBlock>, String> {
                             .ok_or_else(|| "truncated elastic table".to_string())?;
                         b.angles.push((
                             field(row, 0)?.parse().map_err(|_| "bad angle")?,
-                            field(row, 1)?
-                                .parse()
-                                .map_err(|_| "bad angle value")?,
+                            field(row, 1)?.parse().map_err(|_| "bad angle value")?,
                         ));
                     }
                     i += 36;
@@ -198,9 +194,7 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
             }),
             "Cross_section" => {
                 if let Some(b) = blocks.last_mut() {
-                    b.sigma = field(t, 1)?
-                        .parse()
-                        .map_err(|_| "bad Cross_section")?;
+                    b.sigma = field(t, 1)?.parse().map_err(|_| "bad Cross_section")?;
                 }
             }
             "Multiplicity" => {
@@ -209,17 +203,13 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
                         .iter()
                         .position(|&x| x == t.get(1).map_or("", String::as_str))
                     {
-                        b.mult[s] = field(t, 2)?
-                            .parse()
-                            .map_err(|_| "bad Multiplicity")?;
+                        b.mult[s] = field(t, 2)?.parse().map_err(|_| "bad Multiplicity")?;
                     }
                 }
             }
             "Energy_fraction_recoils" => {
                 if let Some(b) = blocks.last_mut() {
-                    b.recoil = field(t, 1)?
-                        .parse()
-                        .map_err(|_| "bad recoil")?;
+                    b.recoil = field(t, 1)?.parse().map_err(|_| "bad recoil")?;
                 }
             }
             "Differential_cross_section" => {
@@ -240,12 +230,8 @@ fn parse_inelastic(text: &str) -> Result<Vec<InelasticBlock>, String> {
                             .map_err(|_| "bad angular value")?;
                     }
                     rows.push(SpectrumRow {
-                        energy: field(row, 0)?
-                            .parse()
-                            .map_err(|_| "bad row energy")?,
-                        intensity: field(row, 1)?
-                            .parse()
-                            .map_err(|_| "bad row intensity")?,
+                        energy: field(row, 0)?.parse().map_err(|_| "bad row energy")?,
+                        intensity: field(row, 1)?.parse().map_err(|_| "bad row intensity")?,
                         angular,
                     });
                 }
@@ -438,8 +424,7 @@ mod tests {
         assert!(parse_inelastic("Energy 100\nMultiplicity proton\n").is_err());
         assert!(parse_inelastic("Energy 100\nDifferential_cross_section\n").is_err());
         assert!(
-            parse_inelastic("Energy 100\nDifferential_cross_section proton 1\n1.0 1.0\n")
-                .is_err()
+            parse_inelastic("Energy 100\nDifferential_cross_section proton 1\n1.0 1.0\n").is_err()
         );
     }
 }
